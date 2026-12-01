@@ -12,14 +12,14 @@ workflows:
         - 'actions/setup-node@v4.4.0'
         - 'actions/upload-artifact@v4.6.2'
         - 'azure/setup-helm@v4.3.1'
-        - 'crate-ci/typos@v1'
+        - 'crate-ci/typos@v1.53.0'
         - 'dorny/paths-filter@v3.0.4'
         - 'dtolnay/rust-toolchain@master'
         - 'swatinem/rust-cache@v2.7.7'
         - 'taiki-e/install-action@v2.90.11'
     '.github/workflows/ci-push.yml':
         - 'actions/checkout@v4.4.0'
-        - 'crate-ci/typos@v1'
+        - 'crate-ci/typos@v1.53.0'
         - 'dtolnay/rust-toolchain@master'
         - 'rui314/setup-mold@v1'
         - 'swatinem/rust-cache@v2.7.7'
@@ -44,7 +44,7 @@ workflows:
         - 'taiki-e/install-action@v2.90.11'
     '.github/workflows/pr-title-spell-check.yml':
         - 'actions/checkout@v4.4.0'
-        - 'crate-ci/typos@v1'
+        - 'crate-ci/typos@v1.53.0'
 dependencies:
     'actions/checkout@v4.4.0':
         ref: 'v4.4.0'
@@ -83,9 +83,9 @@ dependencies:
         commit: 'sha1-1a275c3b69536ee54be43f2070a358922e12c8d4'
         owner_id: 6844498
         repo_id: 210310251
-    'crate-ci/typos@v1':
-        ref: 'v1'
-        commit: 'sha1-53821664afd79bb88fcdd22fdc2f49d8d3f6cac9'
+    'crate-ci/typos@v1.53.0':
+        ref: 'v1.53.0'
+        commit: 'sha1-530a344fe896d73d3051f14d9985d10463c95fba'
         owner_id: 36412122
         repo_id: 181782286
     'docker/build-push-action@v5.4.0':
