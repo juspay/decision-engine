@@ -15,13 +15,13 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: true
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 jobs:
   create-tag:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag_name: ${{ steps.create_tag.outputs.tag_name }}
       short_sha: ${{ steps.create_tag.outputs.short_sha }}
@@ -30,8 +30,9 @@ jobs:
       built_at: ${{ steps.create_tag.outputs.built_at }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Create nightly tag
@@ -155,15 +156,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -171,7 +173,7 @@ jobs:
 
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}/postgres
           tags: |
@@ -179,7 +181,7 @@ jobs:
             type=raw,value=nightly-latest,enable=${{ needs.create-tag.outputs.is_main == 'true' }}
 
       - name: Build and push Postgres Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v5.4.0
         with:
           context: .
           file: Dockerfile.postgres
@@ -213,15 +215,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -229,7 +232,7 @@ jobs:
 
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -237,7 +240,7 @@ jobs:
             type=raw,value=nightly-latest,enable=${{ needs.create-tag.outputs.is_main == 'true' }}
 
       - name: Build and push MySQL Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v5.4.0
         with:
           context: .
           file: Dockerfile
@@ -262,37 +265,41 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch manifest
+        env:
+          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
+          REPOSITORY: ${{ github.repository }}
+          IS_MAIN: ${{ needs.create-tag.outputs.is_main }}
         run: |
-          TAG_NAME="${{ needs.create-tag.outputs.tag_name }}"
-
           # Create manifest for nightly tag
-          docker buildx imagetools create --tag ghcr.io/${{ github.repository }}/postgres:${TAG_NAME} \
-            ghcr.io/${{ github.repository }}/postgres:${TAG_NAME}-linux-amd64 \
-            ghcr.io/${{ github.repository }}/postgres:${TAG_NAME}-linux-arm64
+          docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}" \
+            "ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}-linux-amd64" \
+            "ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}-linux-arm64"
 
           # Create manifest for nightly-latest (main builds only)
-          if [[ "${{ needs.create-tag.outputs.is_main }}" == "true" ]]; then
-            docker buildx imagetools create --tag ghcr.io/${{ github.repository }}/postgres:nightly-latest \
-              ghcr.io/${{ github.repository }}/postgres:${TAG_NAME}-linux-amd64 \
-              ghcr.io/${{ github.repository }}/postgres:${TAG_NAME}-linux-arm64
+          if [[ "${IS_MAIN}" == "true" ]]; then
+            docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}/postgres:nightly-latest" \
+              "ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}-linux-amd64" \
+              "ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}-linux-arm64"
           fi
 
           # Flat alias on the root image for single-repository registries
           # (e.g. a central ECR repo), where the sub-image name has to be
           # folded into the tag: decision-engine:postgres-<tag>
-          docker buildx imagetools create --tag ghcr.io/${{ github.repository }}:postgres-${TAG_NAME} \
-            ghcr.io/${{ github.repository }}/postgres:${TAG_NAME}-linux-amd64 \
-            ghcr.io/${{ github.repository }}/postgres:${TAG_NAME}-linux-arm64
+          docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}:postgres-${TAG_NAME}" \
+            "ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}-linux-amd64" \
+            "ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}-linux-arm64"
 
   create-mysql-manifest:
     needs: [create-tag, build-mysql-image]
@@ -302,29 +309,33 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch manifest
+        env:
+          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
+          REPOSITORY: ${{ github.repository }}
+          IS_MAIN: ${{ needs.create-tag.outputs.is_main }}
         run: |
-          TAG_NAME="${{ needs.create-tag.outputs.tag_name }}"
-          
           # Create manifest for nightly tag
-          docker buildx imagetools create --tag ghcr.io/${{ github.repository }}:${TAG_NAME} \
-            ghcr.io/${{ github.repository }}:${TAG_NAME}-linux-amd64 \
-            ghcr.io/${{ github.repository }}:${TAG_NAME}-linux-arm64
+          docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}:${TAG_NAME}" \
+            "ghcr.io/${REPOSITORY}:${TAG_NAME}-linux-amd64" \
+            "ghcr.io/${REPOSITORY}:${TAG_NAME}-linux-arm64"
           
           # Create manifest for nightly-latest (main builds only)
-          if [[ "${{ needs.create-tag.outputs.is_main }}" == "true" ]]; then
-            docker buildx imagetools create --tag ghcr.io/${{ github.repository }}:nightly-latest \
-              ghcr.io/${{ github.repository }}:${TAG_NAME}-linux-amd64 \
-              ghcr.io/${{ github.repository }}:${TAG_NAME}-linux-arm64
+          if [[ "${IS_MAIN}" == "true" ]]; then
+            docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}:nightly-latest" \
+              "ghcr.io/${REPOSITORY}:${TAG_NAME}-linux-amd64" \
+              "ghcr.io/${REPOSITORY}:${TAG_NAME}-linux-arm64"
           fi
 
   build-groovy-image:
@@ -335,16 +346,18 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v3.7.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -352,7 +365,7 @@ jobs:
 
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}/groovy-runner
           tags: |
@@ -360,7 +373,7 @@ jobs:
             type=raw,value=nightly-latest,enable=${{ needs.create-tag.outputs.is_main == 'true' }}
 
       - name: Build and push Groovy Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v5.4.0
         with:
           context: .
           file: groovy.Dockerfile
@@ -374,14 +387,15 @@ jobs:
           cache-to: type=gha,scope=nightly-groovy,mode=max
 
       - name: Create flat alias tag
+        env:
+          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          TAG_NAME="${{ needs.create-tag.outputs.tag_name }}"
-
           # Flat alias on the root image for single-repository registries
           # (e.g. a central ECR repo), where the sub-image name has to be
           # folded into the tag: decision-engine:groovy-runner-<tag>
-          docker buildx imagetools create --tag ghcr.io/${{ github.repository }}:groovy-runner-${TAG_NAME} \
-            ghcr.io/${{ github.repository }}/groovy-runner:${TAG_NAME}
+          docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}:groovy-runner-${TAG_NAME}" \
+            "ghcr.io/${REPOSITORY}/groovy-runner:${TAG_NAME}"
 
   create-release:
     needs: [create-tag, create-postgres-manifest, create-mysql-manifest, build-groovy-image]
@@ -392,46 +406,61 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ needs.create-tag.outputs.tag_name }}
-          name: Nightly Build ${{ needs.create-tag.outputs.tag_name }}
-          body: |
-            ## Nightly Build - ${{ needs.create-tag.outputs.tag_name }}
-            
-            **Commit:** ${{ needs.create-tag.outputs.short_sha }}
-            **Built:** ${{ needs.create-tag.outputs.built_at }}
-            
-            ### Docker Images
-            This release includes the following Docker images:
-            - `ghcr.io/${{ github.repository }}/postgres:${{ needs.create-tag.outputs.tag_name }}`
-            - `ghcr.io/${{ github.repository }}:${{ needs.create-tag.outputs.tag_name }}`
-            - `ghcr.io/${{ github.repository }}/groovy-runner:${{ needs.create-tag.outputs.tag_name }}`
-
-            All images are also available with the `nightly-latest` tag.
-
-            Flat aliases on the root image (for copying into single-repository registries such as ECR, where source and destination `repo:tag` can then be identical):
-            - `ghcr.io/${{ github.repository }}:postgres-${{ needs.create-tag.outputs.tag_name }}`
-            - `ghcr.io/${{ github.repository }}:groovy-runner-${{ needs.create-tag.outputs.tag_name }}`
-            
-            ### Usage
-            ```bash
-            # Pull specific nightly version
-            docker pull ghcr.io/${{ github.repository }}:${{ needs.create-tag.outputs.tag_name }}
-            
-            # Pull latest nightly
-            docker pull ghcr.io/${{ github.repository }}:nightly-latest
-            ```
-            
-            ---
-            *This is an automated nightly build. Use at your own risk.*
-          draft: false
-          prerelease: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
+          SHORT_SHA: ${{ needs.create-tag.outputs.short_sha }}
+          BUILT_AT: ${{ needs.create-tag.outputs.built_at }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # Quoted heredoc keeps the markdown backticks literal, sed fills the placeholders
+          cat > release-notes.md <<'TEMPLATE'
+          ## Nightly Build - @TAG@
+
+          **Commit:** @SHA@
+          **Built:** @BUILT@
+
+          ### Docker Images
+          This release includes the following Docker images:
+          - `ghcr.io/@REPO@/postgres:@TAG@`
+          - `ghcr.io/@REPO@:@TAG@`
+          - `ghcr.io/@REPO@/groovy-runner:@TAG@`
+
+          All images are also available with the `nightly-latest` tag.
+
+          Flat aliases on the root image (for copying into single-repository registries such as ECR, where source and destination `repo:tag` can then be identical):
+          - `ghcr.io/@REPO@:postgres-@TAG@`
+          - `ghcr.io/@REPO@:groovy-runner-@TAG@`
+
+          ### Usage
+          ```bash
+          # Pull specific nightly version
+          docker pull ghcr.io/@REPO@:@TAG@
+
+          # Pull latest nightly
+          docker pull ghcr.io/@REPO@:nightly-latest
+          ```
+
+          ---
+          *This is an automated nightly build. Use at your own risk.*
+          TEMPLATE
+          sed -i \
+            -e "s|@TAG@|${TAG_NAME}|g" \
+            -e "s|@SHA@|${SHORT_SHA}|g" \
+            -e "s|@BUILT@|${BUILT_AT}|g" \
+            -e "s|@REPO@|${REPOSITORY}|g" \
+            release-notes.md
+          # --target pins the release to this commit, the tag job runs later
+          gh release create "${TAG_NAME}" \
+            --title "Nightly Build ${TAG_NAME}" \
+            --notes-file release-notes.md \
+            --target "${GITHUB_SHA}" \
+            --prerelease
 
   push-tag:
     needs: [create-tag, create-postgres-manifest, create-mysql-manifest, build-groovy-image, create-release]
@@ -447,12 +476,18 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Re-create and push tag to remote
+        env:
+          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
+          SHORT_SHA: ${{ needs.create-tag.outputs.short_sha }}
+          PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG_NAME="${{ needs.create-tag.outputs.tag_name }}"
-          SHORT_SHA="${{ needs.create-tag.outputs.short_sha }}"
+          # Checkout stores no credentials, so authenticate the remote explicitly
+          PUSH_URL="https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           
           # Configure git
           git config user.name "github-actions[bot]"
@@ -469,12 +504,12 @@ jobs:
           
           # Push tag to remote (force push to handle updates)
           echo "Pushing tag ${TAG_NAME} to remote..."
-          if git ls-remote --tags origin | grep -q "refs/tags/${TAG_NAME}$"; then
+          if git ls-remote --tags "${PUSH_URL}" | grep -q "refs/tags/${TAG_NAME}$"; then
             echo "⚠ Tag exists remotely. Force-pushing to update..."
-            git push --force origin "${TAG_NAME}"
+            git push --force "${PUSH_URL}" "${TAG_NAME}"
           else
             echo "✓ Pushing new tag..."
-            git push origin "${TAG_NAME}"
+            git push "${PUSH_URL}" "${TAG_NAME}"
           fi
           echo "✓ Tag pushed successfully!"
 
@@ -486,13 +521,17 @@ jobs:
     if: success()
     steps:
       - name: Check build status
+        env:
+          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
+          REPOSITORY: ${{ github.repository }}
+          IS_MAIN: ${{ needs.create-tag.outputs.is_main }}
         run: |
           echo "Nightly build completed successfully!"
-          echo "Tag: ${{ needs.create-tag.outputs.tag_name }}"
-          if [[ "${{ needs.create-tag.outputs.is_main }}" == "true" ]]; then
-            echo "Release: https://github.com/${{ github.repository }}/releases/tag/${{ needs.create-tag.outputs.tag_name }}"
+          echo "Tag: ${TAG_NAME}"
+          if [[ "${IS_MAIN}" == "true" ]]; then
+            echo "Release: https://github.com/${REPOSITORY}/releases/tag/${TAG_NAME}"
           fi
           echo "Images are available at:"
-          echo "  - ghcr.io/${{ github.repository }}/postgres:${{ needs.create-tag.outputs.tag_name }}"
-          echo "  - ghcr.io/${{ github.repository }}:${{ needs.create-tag.outputs.tag_name }}"
-          echo "  - ghcr.io/${{ github.repository }}/groovy-runner:${{ needs.create-tag.outputs.tag_name }}"
+          echo "  - ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}"
+          echo "  - ghcr.io/${REPOSITORY}:${TAG_NAME}"
+          echo "  - ghcr.io/${REPOSITORY}/groovy-runner:${TAG_NAME}"
