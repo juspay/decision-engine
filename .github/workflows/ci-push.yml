@@ -9,6 +9,8 @@ on:
     types:
       - checks_requested
 
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -42,9 +44,13 @@ jobs:
   formatting:
     name: Check formatting
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
@@ -59,6 +65,8 @@ jobs:
   check-msrv:
     name: Check compilation on MSRV toolchain
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
 
     env:
       RUSTFLAGS: "-D warnings"
@@ -71,7 +79,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install mold linker
         uses: rui314/setup-mold@v1
@@ -80,15 +90,16 @@ jobs:
           make-default: true
 
       - name: Get rust version from Cargo.toml
+        id: rust_version
         shell: bash
         run: |
           rust_version=$(yq -oy '.package.rust-version' Cargo.toml)
-          echo "rust_version=${rust_version}" >> $GITHUB_ENV
+          echo "rust_version=${rust_version}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "${{ env.rust_version }}"
+          toolchain: "${{ steps.rust_version.outputs.rust_version }}"
 
       - name: Install native deps for rdkafka
         run: |
@@ -111,13 +122,13 @@ jobs:
         run: .github/scripts/install-jq.sh
 
       - name: Install cargo-hack
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-hack
           checksum: true
 
       - name: Install just
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: just
           checksum: true
@@ -138,6 +149,8 @@ jobs:
   test:
     name: Run tests on stable toolchain
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
 
     env:
       RUSTFLAGS: "-D warnings"
@@ -150,7 +163,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install mold linker
         uses: rui314/setup-mold@v1
@@ -180,7 +195,7 @@ jobs:
           checksum: true
 
       - name: Install just
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: just
           checksum: true
@@ -216,9 +231,13 @@ jobs:
   typos:
     name: Spell check
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Spell check
-        uses: crate-ci/typos@v1
+        uses: crate-ci/typos@v1.53.0

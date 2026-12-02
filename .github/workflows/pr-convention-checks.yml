@@ -30,6 +30,8 @@ jobs:
   pr_title_conventional_commit_check:
     name: Verify PR title follows conventional commit standards
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Install Rust
@@ -37,7 +39,7 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cocogitto
           checksum: true
