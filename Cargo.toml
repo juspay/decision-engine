@@ -55,7 +55,7 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
 zstd = { version = "0.13.4", optional = true }
 
 async-bb8-diesel = { git = "https://github.com/jarnura/async-bb8-diesel", rev = "53b4ab901aab7635c8215fd1c2d542c8db443094" }
-redis_interface = { git = "https://github.com/juspay/hyperswitch.git", rev = "d334307d8ff77090e7734dee0266454c4859cde1", default-features = false, features = ["fred"] }
+redis_interface = { git = "https://github.com/juspay/hyperswitch.git", rev = "4544b1d31a0c0d9665057afd137c62d2c1f5d538", default-features = false, features = ["fred"] }
 # Tokio Dependencies
 tokio = { version = "1.44.2", features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
