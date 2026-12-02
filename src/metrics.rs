@@ -130,11 +130,12 @@ pub static ANALYTICS_KAFKA_DELIVERY_LATENCY_HISTOGRAM: LazyLock<HistogramVec> =
         )
     });
 
-pub static CARD_INFO_LOOKUP_FAILURE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
+/// Count of failed outgoing calls to other services (e.g. `service="hyperswitch"` with `api="card_info"` or `api="gsm_lookup"`), grouped by what failed: `error_code` is the HTTP status or `TIMEOUT` / `REQUEST_ERROR` / `PARSE_ERROR`, `upstream_code` and `error_message` come from the upstream's error body when it has one. Only failures are counted, never successes.
+pub static OUTGOING_CALL_FAILURE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     CounterVec::new(
-        "card_info_lookup_failures_total",
-        "Count of failed outbound card-info (BIN) lookups grouped by error code, upstream error code and error message",
-        &["error_code", "upstream_code", "error_message"],
+        "outgoing_call_failures_total",
+        "Count of failed outgoing calls grouped by service, api, error code, upstream error code and error message",
+        &["service", "api", "error_code", "upstream_code", "error_message"],
     )
 });
 
