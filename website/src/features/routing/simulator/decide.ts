@@ -4,6 +4,7 @@ import {
   DecideGatewayResponse,
   DecideRequest,
   DecideResponse,
+  GsmInfo,
   VolumeSteerInfo,
 } from '../../../types/api'
 import { apiFetch } from '../../../lib/api'
@@ -72,6 +73,14 @@ export function connectorIdentifier(connector: DecideConnector): string {
   return connector.merchant_connector_id
     ? `${connector.connector}:${connector.merchant_connector_id}`
     : connector.connector
+}
+
+// The best connector a retryable failure's `gsm_info` suggests retrying on, as a `gateway` identifier.
+// Reads an entry sent either as a `/decide` connector object or as an identifier string.
+export function smartRetryGateway(gsmInfo: GsmInfo | null | undefined): string | undefined {
+  const best = gsmInfo?.decision === 'retry' ? gsmInfo.retryConnectors?.[0] : undefined
+  if (!best) return undefined
+  return typeof best === 'string' ? best : connectorIdentifier(best)
 }
 
 // The approach a row records when the rule layer set the order and success rate did not run.

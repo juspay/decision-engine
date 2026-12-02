@@ -3838,6 +3838,12 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "The body could not be parsed, or `gateway` and `attemptedConnector` name different connectors (`CONNECTOR_MISMATCH`)."
+          },
+          "422": {
+            "description": "`attemptedConnector` names a connector `/decide` did not offer the payment (`CONNECTOR_NOT_OFFERED`); the message lists the connectors it offered."
           }
         },
         "security": [
@@ -6166,9 +6172,20 @@
         "type": "object",
         "required": [
           "merchantId",
-          "gateway",
           "paymentId",
           "status"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "gateway"
+            ]
+          },
+          {
+            "required": [
+              "attemptedConnector"
+            ]
+          }
         ],
         "properties": {
           "merchantId": {
@@ -6177,7 +6194,16 @@
           },
           "gateway": {
             "type": "string",
-            "example": "stripe"
+            "example": "stripe:mca_stripe",
+            "description": "The connector the outcome is for: `name:merchant_connector_id`, or the bare name for a connector without an account. Required unless `attemptedConnector` is sent; when both are sent they must name the same connector. Not checked against the payment's decision."
+          },
+          "attemptedConnector": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/DecideConnector"
+              }
+            ],
+            "description": "The connector account the payment was attempted on, copied from the `connectors` of the payment's `/decide` response. When the payment has a stored decision with a connector list, the update is accepted only for a connector that decision offered: another account, a bare name, or a connector it did not offer is refused with 422 `CONNECTOR_NOT_OFFERED`. A payment without a stored decision (routed by its rule with rule-routed scoring off, or past its scoring-context TTL), or whose decision cannot be read, is not checked and is answered as a `gateway` update would be."
           },
           "paymentId": {
             "type": "string",
@@ -6316,7 +6342,7 @@
               "object",
               "null"
             ],
-            "description": "GSM lookup result. Present only when `errorInfo` was supplied and a matching rule was found, matched on the connector name in `gateway`. For `decision: retry`, `retryConnectors` lists the `connector:merchant_connector_id` identifiers to retry on, best current success rate first, excluding the failed connector and any already reported for this payment; it is `[]` when every eligible connector has been tried, and `null` for `do_default`."
+            "description": "GSM lookup result. Present only when `errorInfo` was supplied and a matching rule was found, matched on the connector name in `gateway`. For `decision: retry`, `retryConnectors` lists the connectors to retry on as `{connector, merchant_connector_id}` objects, the shape `attemptedConnector` takes, best current success rate first, excluding the failed connector and any already reported for this payment; it is `[]` when every eligible connector has been tried, and `null` for `do_default`."
           }
         }
       },

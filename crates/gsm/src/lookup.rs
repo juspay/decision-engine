@@ -67,6 +67,5 @@ pub fn lookup_from_error_info<S: GsmLookup>(
         standardised_code: rule.standardised_code.clone(),
         description: rule.description.clone(),
         user_guidance_message: rule.user_guidance_message.clone(),
-        retry_connectors: None,
     })
 }

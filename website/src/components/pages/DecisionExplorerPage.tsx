@@ -18,6 +18,7 @@ import { apiErrorStatus, apiPost, fetcher } from '../../lib/api'
 import { CHART_TOOLTIP_ITEM_STYLE, CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from '../../lib/chartStyles'
 import { DecideGatewayResponse, GatewayConnector, MultiObjectiveInfo, PaymentAuditEvent, PaymentAuditResponse, RankedPsp, UpdateScoreResponse } from '../../types/api'
 import { ROUTING_APPROACH_COLORS } from '../../lib/constants'
+import { smartRetryGateway } from '../../features/routing/simulator/decide'
 import { useDynamicRoutingConfig } from '../../hooks/useDynamicRoutingConfig'
 import { useDebitRoutingFlag } from '../../hooks/useDebitRoutingFlag'
 import { FEATURE_FLAGS } from '../../lib/featureFlags'
@@ -1434,7 +1435,7 @@ export function DecisionExplorerPage() {
       })
 
       // Smart retry: a retryable failure is retried on DE's best remaining connector (retryConnectors is best SR first).
-      const retryGateway = scoreRes.gsm_info?.decision === 'retry' ? scoreRes.gsm_info.retryConnectors?.[0] : undefined
+      const retryGateway = smartRetryGateway(scoreRes.gsm_info)
       if (smartRetryEnabled && gsmScoringFilterEnabled && singleRunOutcome === 'FAILURE' && retryGateway) {
         await apiPost('/update-gateway-score', {
           merchantId: effectiveMerchantId,
@@ -1599,7 +1600,7 @@ export function DecisionExplorerPage() {
           let retryStatus: TransactionOutcome | undefined
 
           // Smart retry: a retryable failure is retried on DE's best remaining connector (retryConnectors is best SR first).
-          const retryTarget = scoreRes.gsm_info?.decision === 'retry' ? scoreRes.gsm_info.retryConnectors?.[0] : undefined
+          const retryTarget = smartRetryGateway(scoreRes.gsm_info)
           if (smartRetryEnabled && gsmScoringFilterEnabled && outcome === 'FAILURE' && retryTarget) {
             retryGateway = retryTarget
             const retryGwRate = getGwSuccessRate(retryGateway)

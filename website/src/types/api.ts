@@ -852,7 +852,9 @@ export interface GsmInfo {
   stepUpPossible: boolean
   clearPanPossible: boolean
   alternateNetworkPossible: boolean
-  retryConnectors: string[] | null
+  // Objects in the `/decide` connector shape; a backend still on the earlier format sends
+  // `connector:merchant_connector_id` strings instead.
+  retryConnectors: (DecideConnector | string)[] | null
   unifiedCode: string | null
   unifiedMessage: string | null
   errorCategory: string | null
