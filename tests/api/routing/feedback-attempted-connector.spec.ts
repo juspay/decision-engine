@@ -110,7 +110,7 @@ test.describe('Feedback with attemptedConnector (API)', () => {
     expect(failed.status).toBe(200)
     expect(failed.body.gsm_info?.decision).toBe('retry')
     // The other connectors the decision offered, never the one that failed.
-    expect([...failed.body.gsm_info.retryConnectors].sort()).toEqual([identifierOf(checkout), identifierOf(stripe)])
+    expect(failed.body.gsm_info.retryConnectors.map(identifierOf).sort()).toEqual([identifierOf(checkout), identifierOf(stripe)])
 
     const retried = await feedback(api, merchant.id, body.payment_id, {
       attemptedConnector: stripe, isSmartRetry: true,
@@ -126,7 +126,7 @@ test.describe('Feedback with attemptedConnector (API)', () => {
       gateway: identifierOf(adyen), errorInfo: retryableFailure,
     }, 'AUTHORIZATION_FAILED')
     expect(failed.status).toBe(200)
-    expect([...failed.body.gsm_info.retryConnectors].sort()).toEqual([identifierOf(checkout), identifierOf(stripe)])
+    expect(failed.body.gsm_info.retryConnectors.map(identifierOf).sort()).toEqual([identifierOf(checkout), identifierOf(stripe)])
   })
 
   test('checks against the payment\'s latest decision', async ({ api, merchant }) => {

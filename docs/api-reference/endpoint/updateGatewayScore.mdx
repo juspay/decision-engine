@@ -124,9 +124,10 @@ The connector comes from `gateway`, so `errorInfo` does not repeat it; a `connec
 
 When `gsm_info.decision` is `retry`, `gsm_info.retryConnectors` lists the connectors to retry the
 payment on, best current success rate first: those `/decide` found eligible for this payment, without
-the one that just failed or any already reported for it. Entries are `connector:merchant_connector_id`,
-the identifiers `/decide` returns; report the retry attempt with that exact `gateway` and
-`isSmartRetry: true`. It is `[]` when every eligible connector has been tried, and `null` for `do_default`.
+the one that just failed or any already reported for it. Entries are `{connector, merchant_connector_id}`
+objects, the shape `/decide` returns connectors in; report the retry attempt by sending the entry back
+as `attemptedConnector` with `isSmartRetry: true`. It is `[]` when every eligible connector has been
+tried, and `null` for `do_default`.
 
 ```json
 {
@@ -139,7 +140,10 @@ the identifiers `/decide` returns; report the retry attempt with that exact `gat
     "stepUpPossible": false,
     "clearPanPossible": false,
     "alternateNetworkPossible": false,
-    "retryConnectors": ["worldpay:mca_wp", "adyen:mca_ad"],
+    "retryConnectors": [
+      { "connector": "worldpay", "merchant_connector_id": "mca_wp" },
+      { "connector": "adyen", "merchant_connector_id": "mca_ad" }
+    ],
     "unifiedCode": "UE_3000",
     "unifiedMessage": "Technical issue with PSP",
     "errorCategory": null,

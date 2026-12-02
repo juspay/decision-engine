@@ -333,7 +333,19 @@ pub struct UpdateScoreResponse {
     /// GSM lookup result. Present only when `errorInfo` was supplied in the request
     /// and a matching rule was found in the GSM store.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gsm_info: Option<GsmInfo>,
+    pub gsm_info: Option<UpdateScoreGsmInfo>,
+}
+
+/// `gsm_info` on `/update-gateway-score`: the matched GSM rule plus the connectors to retry on.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScoreGsmInfo {
+    #[serde(flatten)]
+    pub rule: GsmInfo,
+    /// `null` for `do_default`; for `retry`, the connectors to retry on, best first (`[]` when all
+    /// were tried), in the shape `attemptedConnector` takes.
+    #[serde(default)]
+    pub retry_connectors: Option<Vec<crate::types::decide::DecideConnector>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -674,7 +686,8 @@ impl crate::analytics::payload::ApiEventPayload for UpdateScorePayload {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::UpdateScorePayload;
+    use super::{GsmInfo, UpdateScoreGsmInfo, UpdateScorePayload};
+    use crate::types::decide::DecideConnector;
 
     // `errorInfo` no longer carries the connector; one older callers still send is ignored.
     #[test]
@@ -751,5 +764,38 @@ mod tests {
         }))
         .expect_err("an unknown attemptedConnector field");
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    // `gsm_info` keeps the rule's fields at its top level, with retry connectors as `/decide` connectors.
+    #[test]
+    fn gsm_info_lists_retry_connectors_as_decide_connectors() {
+        let info = UpdateScoreGsmInfo {
+            rule: GsmInfo {
+                decision: "retry".to_string(),
+                step_up_possible: false,
+                clear_pan_possible: false,
+                alternate_network_possible: false,
+                unified_code: Some("UE_3000".to_string()),
+                unified_message: None,
+                error_category: None,
+                standardised_code: None,
+                description: None,
+                user_guidance_message: None,
+            },
+            retry_connectors: Some(vec![
+                DecideConnector::from_identifier("worldpay:mca_wp"),
+                DecideConnector::from_identifier("adyen"),
+            ]),
+        };
+        let json = serde_json::to_value(&info).expect("gsm_info serializes");
+        assert_eq!(json["decision"], "retry");
+        assert_eq!(json["unifiedCode"], "UE_3000");
+        assert_eq!(
+            json["retryConnectors"],
+            serde_json::json!([
+                { "connector": "worldpay", "merchant_connector_id": "mca_wp" },
+                { "connector": "adyen", "merchant_connector_id": null },
+            ])
+        );
     }
 }

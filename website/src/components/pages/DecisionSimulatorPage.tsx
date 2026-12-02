@@ -27,7 +27,7 @@ import {
 import { CHART_TOOLTIP_ITEM_STYLE, CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from '../../lib/chartStyles'
 import { BlockedCommitment, DecideGatewayResponse, GatewayConnector, MultiObjectiveInfo, PaymentAuditEvent, PaymentAuditResponse, RankedPsp, RoutingEvent, RoutingEventType, UpdateScoreResponse } from '../../types/api'
 import { ROUTING_APPROACH_COLORS } from '../../lib/constants'
-import { RULE_DECIDED_APPROACH, SIMULATION_ENDPOINTS, SimulationEndpoint, decideSimulatedPayment, savedSimulationEndpoint, simulatedDecisionFromDecideGateway } from '../../features/routing/simulator/decide'
+import { RULE_DECIDED_APPROACH, SIMULATION_ENDPOINTS, SimulationEndpoint, decideSimulatedPayment, savedSimulationEndpoint, simulatedDecisionFromDecideGateway, smartRetryGateway } from '../../features/routing/simulator/decide'
 import { useDynamicRoutingConfig } from '../../hooks/useDynamicRoutingConfig'
 import { useDebitRoutingFlag } from '../../hooks/useDebitRoutingFlag'
 import {
@@ -2297,7 +2297,7 @@ export function DecisionSimulatorPage() {
       })
 
       // Smart retry: a retryable failure is retried on DE's best remaining connector (retryConnectors is best SR first).
-      const retryGateway = scoreRes.gsm_info?.decision === 'retry' ? scoreRes.gsm_info.retryConnectors?.[0] : undefined
+      const retryGateway = smartRetryGateway(scoreRes.gsm_info)
       if (smartRetryEnabled && gsmScoringFilterEnabled && singleRunOutcome === 'FAILURE' && retryGateway) {
         await apiPost('/update-gateway-score', {
           merchantId: effectiveMerchantId,
@@ -2591,7 +2591,7 @@ export function DecisionSimulatorPage() {
       let retryStatus: TransactionOutcome | undefined
 
       // A retryable failure is retried on DE's best remaining connector (retryConnectors is best SR first).
-      const retryTarget = scoreRes.gsm_info?.decision === 'retry' ? scoreRes.gsm_info.retryConnectors?.[0] : undefined
+      const retryTarget = smartRetryGateway(scoreRes.gsm_info)
       if (retryable && retryTarget) {
         retryGateway = retryTarget
         const retrySuccess = drawSuccess(retryGateway)

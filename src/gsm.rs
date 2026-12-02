@@ -154,7 +154,6 @@ impl From<HyperswitchGsmResponse> for GsmInfo {
             standardised_code: rule.standardised_code,
             description: rule.description,
             user_guidance_message: rule.user_guidance_message,
-            retry_connectors: None,
         }
     }
 }
@@ -274,7 +273,6 @@ mod tests {
         assert_eq!(info.decision, "retry");
         assert!(info.step_up_possible && info.alternate_network_possible);
         assert_eq!(info.unified_code.as_deref(), Some("UE_3000"));
-        assert!(info.retry_connectors.is_none());
 
         let without_feature_data: HyperswitchGsmResponse =
             serde_json::from_value(serde_json::json!({

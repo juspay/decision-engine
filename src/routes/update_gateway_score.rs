@@ -24,7 +24,7 @@ use crate::feedback::gateway_scoring_service::{
     check_and_update_gateway_score_, load_scoring_context, SCORE_UPDATE_SKIPPED,
 };
 use crate::feedback::smart_retry::RetryConnectors;
-use crate::feedback::types::{UpdateScorePayload, UpdateScoreResponse};
+use crate::feedback::types::{UpdateScoreGsmInfo, UpdateScorePayload, UpdateScoreResponse};
 use crate::gsm::{GatewayIdentifier, Gsm};
 use once_cell::sync::Lazy;
 use serde::Serialize;
@@ -209,7 +209,7 @@ pub async fn update_gateway_score(
                 return Err(error_response);
             }
             // GSM (pod rules or a Hyperswitch call) is looked up before responding, only with errorInfo.
-            let mut gsm_info = match payload.error_info.as_ref() {
+            let rule = match payload.error_info.as_ref() {
                 Some(error_info) => {
                     Gsm::source()
                         .find_rule(payload.gateway.connector_name(), error_info)
@@ -218,16 +218,25 @@ pub async fn update_gateway_score(
                 None => None,
             };
             // A retryable failure gets the connectors to retry on, so the caller need not ask again.
-            if let Some(info) = gsm_info.as_mut() {
-                if info.decision == crate::gsm::GsmDecision::Retry.to_string() {
+            let gsm_info = match rule {
+                Some(rule) if rule.decision == crate::gsm::GsmDecision::Retry.to_string() => {
                     let read = match context.take() {
                         Some(read) => read,
                         None => load_scoring_context(&merchant_id, &payment_id).await,
                     };
-                    info.retry_connectors = Some(RetryConnectors::new(&payload).find(&read).await);
+                    let retry_connectors = RetryConnectors::new(&payload).find(&read).await;
                     context = Some(read);
+                    Some(UpdateScoreGsmInfo {
+                        rule,
+                        retry_connectors: Some(retry_connectors),
+                    })
                 }
-            }
+                Some(rule) => Some(UpdateScoreGsmInfo {
+                    rule,
+                    retry_connectors: None,
+                }),
+                None => None,
+            };
             // Marks a response enriched with a GSM rule, like `binEnrichmentFromCardInfo` for card info.
             if gsm_info.is_some() {
                 crate::logger::debug!(

@@ -8,6 +8,7 @@ use crate::feedback::gateway_selection_scoring_v3 as GSSV3;
 use crate::feedback::types::UpdateScorePayload;
 use crate::feedback::utils::{self as Fbu, GatewayScoringType};
 use crate::gsm::GatewayIdentifier;
+use crate::types::decide::DecideConnector;
 use futures::stream::{self, StreamExt};
 
 /// `gsm_info.retryConnectors`: eligible connectors minus the failed and already-tried ones, best SR first.
@@ -23,8 +24,8 @@ impl<'a> RetryConnectors<'a> {
 
     /// The connectors to retry on, from the payment's scoring `context`; empty without a context,
     /// eligible list, or anything left.
-    pub async fn find(&self, context: &ScoringContextRead) -> Vec<String> {
-        match context.found() {
+    pub async fn find(&self, context: &ScoringContextRead) -> Vec<DecideConnector> {
+        let identifiers = match context.found() {
             Some(scoring_data) => {
                 let candidates = self.untried_eligible_connectors(scoring_data).await;
                 if candidates.len() < 2 {
@@ -37,7 +38,11 @@ impl<'a> RetryConnectors<'a> {
                 }
             }
             None => Vec::new(),
-        }
+        };
+        identifiers
+            .iter()
+            .map(|identifier| DecideConnector::from_identifier(identifier))
+            .collect()
     }
 
     /// The eligible connectors other than the failed one and those already tried, in `/decide`'s order.

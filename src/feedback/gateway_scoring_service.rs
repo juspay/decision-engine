@@ -1556,7 +1556,6 @@ mod tests {
             standardised_code: None,
             description: None,
             user_guidance_message: None,
-            retry_connectors: None,
         }
     }
 
