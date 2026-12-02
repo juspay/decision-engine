@@ -231,7 +231,7 @@ where
                 error_info: UnifiedError {
                     code: "INVALID_INPUT".to_string(),
                     user_message: "Invalid request params. Please verify your input.".to_string(),
-                    developer_message: e.to_string(),
+                    developer_message: e.body_text(),
                 },
                 priority_logic_output: None,
                 is_dynamic_mga_enabled: false,

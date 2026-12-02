@@ -77,7 +77,7 @@ pub(crate) fn requested_routing_approach(
         .or_else(|| ranking_algorithm.map(ToString::to_string))
 }
 
-fn request_parse_error_response(error: impl ToString) -> ErrorResponse {
+fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection) -> ErrorResponse {
     ErrorResponse {
         status: "400".to_string(),
         error_code: "400".to_string(),
@@ -88,7 +88,7 @@ fn request_parse_error_response(error: impl ToString) -> ErrorResponse {
         error_info: UnifiedError {
             code: "INVALID_INPUT".to_string(),
             user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: error.to_string(),
+            developer_message: error.body_text(),
         },
         priority_logic_output: None,
         is_dynamic_mga_enabled: false,
