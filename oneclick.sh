@@ -108,7 +108,7 @@ check_and_kill_ports() {
     local pids_to_kill=()
     local ports_in_use=()
     # Infra ports are freed only so Compose can bind them. Without Docker nothing would take them
-    # over, so whatever serves them (e.g. `nix run .#infra`) is left running and reused.
+    # over, so whatever serves them is left running and reused.
     local kill_ports=("${PORTS[@]}")
     if check_docker_daemon; then
         kill_ports+=("${INFRA_PORTS[@]}")
