@@ -165,6 +165,21 @@ pub async fn routing_stats(
         .await
 }
 
+pub async fn transaction_timeline(
+    _state: &crate::app::TenantAppState,
+    query: &AnalyticsQuery,
+    dimension: crate::analytics::models::TimelineDimension,
+) -> Result<crate::analytics::models::AnalyticsTransactionTimelineResponse, error::ApiError> {
+    let global_state = crate::app::APP_STATE
+        .get()
+        .ok_or(error::ApiError::DatabaseError)?;
+    global_state
+        .analytics_runtime
+        .read_store()
+        .transaction_timeline(query, dimension)
+        .await
+}
+
 pub async fn cost_savings(
     _state: &crate::app::TenantAppState,
     query: &AnalyticsQuery,

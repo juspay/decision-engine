@@ -7,7 +7,15 @@ description: "Routing metrics, score snapshots, and operational summaries"
 
 Analytics is the operator-facing view for understanding how routing is behaving in practice.
 
-The page is split into these sections:
+The page opens on the **Transaction story** view: what happened to the merchant's payments, and when.
+
+- A bar per time bucket with the payment count. Green bars are healthy and show nothing on hover; yellow, orange and red bars mark a dip worth attention and explain it on hover (for example "adyen failing · 10% approved · Processor unavailable").
+- **Split by** chooses the attribute to break payments down by (connector, card network, currency, payment method, auth type, …), with a status strip per value.
+- **What happened** lists each incident with a link to the affected payments in Decision Audit.
+
+A bar is only coloured when its approval rate fell further than chance explains (an exact binomial test against the usual rate), so thin traffic doesn't raise false alarms. It also flags rejected API calls, fallback routing, traffic drops and spikes, and payments whose outcome was never reported. Data comes from [`GET /analytics/transaction-timeline`](api-reference/endpoint/analyticsTransactionTimeline).
+
+The other views are split into these sections:
 
 - Overview
 - Gateway Scoring

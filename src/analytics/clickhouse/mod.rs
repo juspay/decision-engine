@@ -121,6 +121,14 @@ impl AnalyticsReadStore for ClickHouseAnalyticsStore {
         endpoints::cost_savings::load(&self.client, query).await
     }
 
+    async fn transaction_timeline(
+        &self,
+        query: &AnalyticsQuery,
+        dimension: TimelineDimension,
+    ) -> Result<AnalyticsTransactionTimelineResponse, ApiError> {
+        endpoints::transaction_timeline::load(&self.client, query, dimension).await
+    }
+
     async fn log_summaries(
         &self,
         query: &AnalyticsQuery,
