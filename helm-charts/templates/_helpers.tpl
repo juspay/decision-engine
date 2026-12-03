@@ -186,8 +186,8 @@ pg_dbname = {{ .Values.postgresql.auth.database | quote }}
 host = {{ include "decision-engine.redisHost" . | quote }}
 port = 6379
 pool_size = 5
-reconnect_max_attempts = 5
-reconnect_delay = 5
+reconnect_max_attempts = 0 # 0 = keep retrying; startup still fails fast
+reconnect_delay = 500     # milliseconds between attempts
 use_legacy_version = false
 stream_read_count = 1
 auto_pipeline = true
