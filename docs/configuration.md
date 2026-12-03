@@ -112,7 +112,10 @@ Controls rate limiting on the delete APIs. `request_count` requests allowed per 
 service_config_redis_prefix = "DE_service_config_"
 service_config_ttl = 300    # Redis TTL for service config entries, in seconds
 invalidation_channel = "decision_engine_invalidate"  # optional, this is the default
+redis_timeout_ms = 300      # optional, this is the default
 ```
+
+`redis_timeout_ms` caps how long a service-config lookup waits on Redis. A read that runs past it is treated as a cache miss and served from the database, so one stalled Redis connection does not hold a routing request until `server.routing_request_timeout_ms` answers it with `504`. A write that runs past it is skipped and logged; the value is written again on the next miss.
 
 #### Cross-pod cache invalidation
 

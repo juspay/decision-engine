@@ -932,11 +932,24 @@ pub struct CacheConfig {
     pub service_config_ttl: i64,
     #[serde(default = "CacheConfig::default_invalidation_channel")]
     pub invalidation_channel: String,
+    /// How long a service-config read or write waits on Redis before giving up. A read that
+    /// gives up falls back to the database, so a stalled Redis connection costs one database
+    /// lookup instead of the whole routing deadline.
+    #[serde(default = "CacheConfig::default_redis_timeout_ms")]
+    pub redis_timeout_ms: u64,
 }
 
 impl CacheConfig {
     fn default_invalidation_channel() -> String {
         "decision_engine_invalidate".to_string()
+    }
+
+    fn default_redis_timeout_ms() -> u64 {
+        300
+    }
+
+    pub fn redis_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.redis_timeout_ms)
     }
 
     pub fn add_prefix(&self, key: &str) -> String {
