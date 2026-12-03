@@ -227,6 +227,20 @@ port = 6379
 
 Redis is required — it's used for caching routing config and service config. For Docker, use the service name as host.
 
+#### Recovering from a failover
+
+```toml
+[redis]
+reconnect_max_attempts = 0       # 0 = keep retrying
+reconnect_delay = 500            # milliseconds between attempts
+unresponsive_timeout = 2         # seconds a connection may go silent before it is replaced
+unresponsive_check_interval = 1  # seconds between those checks
+```
+
+These are the shipped values. A connection that waits more than `unresponsive_timeout` seconds for a reply is closed and reopened, and reconnects keep retrying every `reconnect_delay` milliseconds until Redis answers. Point `host` at the primary endpoint's DNS name, so a reconnect after a failover reaches the new primary. With a limited `reconnect_max_attempts`, a connection that runs out of attempts stays closed until the process restarts.
+
+Each pooled connection logs its errors, unresponsive periods and reconnects under the tag `redis_connection`.
+
 ### Auth
 
 ```toml

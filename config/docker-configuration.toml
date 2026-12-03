@@ -46,7 +46,8 @@ auto_pipeline = true
 disable_auto_backpressure = false
 max_in_flight_commands = 5000
 default_command_timeout = 30
-unresponsive_timeout = 10
+unresponsive_timeout = 2         # seconds a connection may go silent before it is replaced
+unresponsive_check_interval = 1  # seconds between those checks
 max_feed_count = 200
 
 [mem_cache]

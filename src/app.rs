@@ -234,6 +234,7 @@ impl TenantAppState {
             redis_interface::RedisConnectionPool::new_without_event_emitter(&global_config.redis)
                 .await
                 .expect("Failed to create Redis connection Pool");
+        crate::redis::connection_events::log_connection_events(&redis_conn);
 
         Ok(Self {
             db,
