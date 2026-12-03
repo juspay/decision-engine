@@ -320,6 +320,108 @@ pub struct AnalyticsRoutingStatsResponse {
     pub available_filters: RoutingFilterOptions,
 }
 
+/// The payment attribute the transaction timeline splits traffic by. Each maps to one column on
+/// the decision event, so the dimension can never name an arbitrary column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineDimension {
+    #[default]
+    Connector,
+    PaymentMethodType,
+    PaymentMethod,
+    CardNetwork,
+    CardIsIn,
+    Currency,
+    Country,
+    AuthType,
+}
+
+impl TimelineDimension {
+    pub fn from_query(value: Option<&str>) -> Option<Self> {
+        match value.map(str::trim).unwrap_or("connector") {
+            "" | "connector" | "gateway" => Some(Self::Connector),
+            "payment_method_type" => Some(Self::PaymentMethodType),
+            "payment_method" => Some(Self::PaymentMethod),
+            "card_network" => Some(Self::CardNetwork),
+            "card_is_in" => Some(Self::CardIsIn),
+            "currency" => Some(Self::Currency),
+            "country" => Some(Self::Country),
+            "auth_type" => Some(Self::AuthType),
+            _ => None,
+        }
+    }
+
+    /// The decision-event column holding this attribute.
+    pub const fn column(self) -> &'static str {
+        match self {
+            Self::Connector => "gateway",
+            Self::PaymentMethodType => "payment_method_type",
+            Self::PaymentMethod => "payment_method",
+            Self::CardNetwork => "card_network",
+            Self::CardIsIn => "card_is_in",
+            Self::Currency => "currency",
+            Self::Country => "country",
+            Self::AuthType => "auth_type",
+        }
+    }
+}
+
+/// Payments decided in one bucket for one dimension value and one connector, by reported outcome.
+/// `pending` is every decided payment without a success or failure reported for it yet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelinePoint {
+    pub bucket_ms: i64,
+    pub value: String,
+    pub connector: String,
+    pub total: i64,
+    pub success: i64,
+    pub failure: i64,
+    pub pending: i64,
+}
+
+/// A reason the merchant's PSP gave for failed payments in one bucket, value and connector.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelineFailureReason {
+    pub bucket_ms: i64,
+    pub value: String,
+    pub connector: String,
+    pub reason: String,
+    pub count: i64,
+}
+
+/// How decisions in one bucket and value were made (SR, hedging, default fallback, static rule…).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelineApproach {
+    pub bucket_ms: i64,
+    pub value: String,
+    pub routing_approach: String,
+    pub count: i64,
+}
+
+/// Requests the engine rejected in one bucket; these carry no dimension, so they are merchant-wide.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelineApiError {
+    pub bucket_ms: i64,
+    pub route: String,
+    pub error_code: String,
+    pub error_message: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyticsTransactionTimelineResponse {
+    pub merchant_id: String,
+    pub range: String,
+    pub dimension: TimelineDimension,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub bucket_ms: i64,
+    pub points: Vec<TimelinePoint>,
+    pub failure_reasons: Vec<TimelineFailureReason>,
+    pub approaches: Vec<TimelineApproach>,
+    pub api_errors: Vec<TimelineApiError>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyticsAvailableCurrency {
     pub currency: String,

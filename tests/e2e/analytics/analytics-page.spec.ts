@@ -81,11 +81,17 @@ test.describe('Analytics UI', () => {
     await waitForHybridDecisions(api)
 
 
+    // The page opens on the Transaction story, which reads none of the overview endpoints.
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+    await expect(authedPage).not.toHaveURL(/view=/)
+
     const hybridOverview = authedPage.waitForResponse(
       (r) => r.url().includes('/analytics/overview') && r.url().includes('routing_kind=hybrid'),
     )
-    await authedPage.goto('/analytics')
+    await selectAnalyticsView(authedPage, 'Multi Objective')
     await hybridOverview
+    await expect(authedPage).toHaveURL(/view=multi_objective/)
 
     // The rule-based half of the call, which the Auth Rate tab has no card for.
     await expect(authedPage.getByText('Static vs dynamic outcome')).toBeVisible({ timeout: 30_000 })
@@ -94,7 +100,6 @@ test.describe('Analytics UI', () => {
     await expect(authedPage.getByText('/routing/hybrid').first()).toBeVisible()
     await expect(authedPage.getByText('/decide', { exact: true }).first()).toBeVisible()
     await expect(authedPage.getByText('/decide-gateway')).toHaveCount(0)
-    await expect(authedPage).not.toHaveURL(/view=/)
     await selectAnalyticsView(authedPage, 'Auth Rate')
     await expect(authedPage).toHaveURL(/view=auth_rate/)
   })

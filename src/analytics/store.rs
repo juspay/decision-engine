@@ -4,10 +4,11 @@ use crate::analytics::events::{ApiEvent, DomainAnalyticsEvent};
 use crate::analytics::models::{
     AnalyticsCostSavingsResponse, AnalyticsDecisionResponse, AnalyticsGatewayScoresResponse,
     AnalyticsLogSummariesResponse, AnalyticsOverviewResponse, AnalyticsQuery,
-    AnalyticsRoutingStatsResponse, CommitmentAnalytics, CommitmentAnalyticsQuery,
-    CommitmentImpactData, ExperimentResultsQuery, ExperimentResultsResponse,
-    ExperimentTransactionsQuery, ExperimentTransactionsResponse, PaymentAuditFilterOptions,
-    PaymentAuditQuery, PaymentAuditResponse, RoutingEventsQuery, RoutingEventsResponse,
+    AnalyticsRoutingStatsResponse, AnalyticsTransactionTimelineResponse, CommitmentAnalytics,
+    CommitmentAnalyticsQuery, CommitmentImpactData, ExperimentResultsQuery,
+    ExperimentResultsResponse, ExperimentTransactionsQuery, ExperimentTransactionsResponse,
+    PaymentAuditFilterOptions, PaymentAuditQuery, PaymentAuditResponse, RoutingEventsQuery,
+    RoutingEventsResponse, TimelineDimension,
 };
 use crate::error::ApiError;
 
@@ -91,6 +92,13 @@ pub trait AnalyticsReadStore: Send + Sync {
         &self,
         query: &AnalyticsQuery,
     ) -> Result<AnalyticsCostSavingsResponse, ApiError>;
+
+    /// Payments over time split by one attribute and connector, with outcomes and API errors.
+    async fn transaction_timeline(
+        &self,
+        query: &AnalyticsQuery,
+        dimension: TimelineDimension,
+    ) -> Result<AnalyticsTransactionTimelineResponse, ApiError>;
 
     async fn log_summaries(
         &self,
@@ -193,6 +201,14 @@ impl AnalyticsReadStore for UnavailableAnalyticsReadStore {
         &self,
         _query: &AnalyticsQuery,
     ) -> Result<AnalyticsCostSavingsResponse, ApiError> {
+        Err(ApiError::DatabaseError)
+    }
+
+    async fn transaction_timeline(
+        &self,
+        _query: &AnalyticsQuery,
+        _dimension: TimelineDimension,
+    ) -> Result<AnalyticsTransactionTimelineResponse, ApiError> {
         Err(ApiError::DatabaseError)
     }
 

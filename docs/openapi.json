@@ -4109,6 +4109,134 @@
         }
       }
     },
+    "/analytics/transaction-timeline": {
+      "get": {
+        "operationId": "analyticsTransactionTimeline",
+        "tags": [
+          "Analytics"
+        ],
+        "summary": "Transaction timeline",
+        "description": "The merchant's payments over time for the analytics transaction story. Each payment is counted once, in the bucket it was first decided in (/decide-gateway, /decide or /routing/hybrid), under the connector its latest reported outcome names. Points split payments by the chosen dimension value and connector with success / failure / pending counts; failure_reasons carry the PSP error the merchant reported in errorInfo on /update-gateway-score (stored on the outcome event's error_code / error_message columns, so outcomes recorded before that was added carry no reason); approaches count routing approaches (DEFAULT marks fallback routing); api_errors are rejected routing requests, which carry no payment attributes and so are merchant-wide. The bucket size is picked to give about 48 buckets for the window.",
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-tenant-id",
+            "in": "header",
+            "required": true,
+            "description": "Tenant to resolve. The shipped config files define only the \"public\" tenant. No fallback — omitting this fails with TE_03.",
+            "schema": {
+              "type": "string",
+              "default": "public"
+            },
+            "example": "public"
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "description": "15m, 1h, 12h, 1d or 1w; ignored when start_ms and end_ms are both set.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "start_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer" }
+          },
+          {
+            "name": "end_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer" }
+          },
+          {
+            "name": "dimension",
+            "in": "query",
+            "required": false,
+            "description": "Payment attribute to split payments by. Defaults to connector.",
+            "schema": { "type": "string", "enum": ["connector", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] }
+          },
+          {
+            "name": "payment_method_type",
+            "in": "query",
+            "required": false,
+            "description": "Only payments with this value.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "payment_method",
+            "in": "query",
+            "required": false,
+            "description": "Only payments with this value.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "card_network",
+            "in": "query",
+            "required": false,
+            "description": "Only payments with this value.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "card_is_in",
+            "in": "query",
+            "required": false,
+            "description": "Only payments with this value.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "currency",
+            "in": "query",
+            "required": false,
+            "description": "Only payments with this value.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "required": false,
+            "description": "Only payments with this value.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "auth_type",
+            "in": "query",
+            "required": false,
+            "description": "Only payments with this value.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "gateway",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated connectors to keep.",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Transaction timeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsTransactionTimelineResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown dimension"
+          }
+        }
+      }
+    },
     "/analytics/routing-events": {
       "get": {
         "operationId": "analyticsRoutingEvents",
@@ -8889,6 +9017,71 @@
             "type": "integer",
             "format": "int64",
             "example": 7
+          }
+        }
+      },
+      "AnalyticsTransactionTimelineResponse": {
+        "type": "object",
+        "required": ["merchant_id", "range", "dimension", "start_ms", "end_ms", "bucket_ms", "points", "failure_reasons", "approaches", "api_errors"],
+        "properties": {
+          "merchant_id": { "type": "string" },
+          "range": { "type": "string" },
+          "dimension": { "type": "string", "enum": ["connector", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+          "start_ms": { "type": "integer" },
+          "end_ms": { "type": "integer" },
+          "bucket_ms": { "type": "integer", "description": "Bucket size; each bucket_ms below is a multiple of it." },
+          "points": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bucket_ms": { "type": "integer" },
+                "value": { "type": "string", "description": "Dimension value; empty when the payment did not carry it." },
+                "connector": { "type": "string" },
+                "total": { "type": "integer" },
+                "success": { "type": "integer" },
+                "failure": { "type": "integer" },
+                "pending": { "type": "integer", "description": "Decided payments with no success or failure reported yet." }
+              }
+            }
+          },
+          "failure_reasons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bucket_ms": { "type": "integer" },
+                "value": { "type": "string" },
+                "connector": { "type": "string" },
+                "reason": { "type": "string" },
+                "count": { "type": "integer" }
+              }
+            }
+          },
+          "approaches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bucket_ms": { "type": "integer" },
+                "value": { "type": "string" },
+                "routing_approach": { "type": "string" },
+                "count": { "type": "integer" }
+              }
+            }
+          },
+          "api_errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bucket_ms": { "type": "integer" },
+                "route": { "type": "string" },
+                "error_code": { "type": "string" },
+                "error_message": { "type": "string" },
+                "count": { "type": "integer" }
+              }
+            }
           }
         }
       },

@@ -246,6 +246,45 @@ curl "$BASE_URL/analytics/cost-savings?range=1w&currency=USD" \
 
 `currency` is optional — omit it to aggregate across all currencies present in the window.
 
+## Transaction Timeline
+
+Payments over time, split by one payment attribute and the connector, with each payment's outcome and the failure reasons. Powers the dashboard's **Transaction story** view (the default Analytics view), which colours each bar by how unusual its approval rate is and explains the coloured ones on hover.
+
+```bash
+curl "$BASE_URL/analytics/transaction-timeline?range=1h&dimension=card_network" \
+  --header "$AUTH_HEADER" \
+  --header "$TENANT_HEADER"
+```
+
+```json
+{
+  "merchant_id": "merchant_e6c15dc38b30",
+  "range": "1h",
+  "dimension": "card_network",
+  "start_ms": 1796308916867,
+  "end_ms": 1796312516867,
+  "bucket_ms": 120000,
+  "points": [
+    { "bucket_ms": 1796312400000, "value": "AMEX", "connector": "adyen", "total": 6, "success": 4, "failure": 2, "pending": 0 },
+    { "bucket_ms": 1796312400000, "value": "AMEX", "connector": "stripe", "total": 10, "success": 8, "failure": 2, "pending": 0 }
+  ],
+  "failure_reasons": [
+    { "bucket_ms": 1796312400000, "value": "AMEX", "connector": "adyen", "reason": "Insufficient funds", "count": 2 },
+    { "bucket_ms": 1796312400000, "value": "VISA", "connector": "checkout", "reason": "Do not honor", "count": 2 }
+  ],
+  "approaches": [
+    { "bucket_ms": 1796312400000, "value": "AMEX", "routing_approach": "SR_SELECTION_V3_ROUTING", "count": 26 }
+  ],
+  "api_errors": []
+}
+```
+
+- `dimension` (required) is one of `connector`, `payment_method_type`, `payment_method`, `card_network`, `card_is_in`, `currency`, `country`, `auth_type`. Anything else is a `400` listing the valid values.
+- Payments come from `/decide-gateway`, `/decide` and `/routing/hybrid` decisions, counted once per `payment_id` and placed in the bucket of their first decision. Each one's outcome is its latest `/update-gateway-score` status; a payment with no outcome yet counts as `pending`.
+- `failure_reasons` is the `errorInfo` sent with failed `/update-gateway-score` calls (`errorMessage`, else `errorCode`). Outcomes recorded before the reason was stored in its own column carry no reason.
+- `api_errors` counts rejected routing and feedback calls per bucket, by route and error.
+- `bucket_ms` is picked to give about 48 buckets for the window. The other filter parameters (`payment_method_type`, `card_network`, `currency`, …) narrow the decisions counted.
+
 ## Routing Events
 
 Historical feed of routing-relevant state changes — SR leader changes, gateways entering/exiting the multi-objective auth band, and autopilot calibration runs. Powers the dashboard's routing timeline and the simulation UI's "Autopilot Actions" panel.

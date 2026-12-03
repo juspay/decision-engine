@@ -115,6 +115,7 @@
         "api-reference/endpoint/analyticsPaymentAudit",
         "api-reference/endpoint/analyticsPreviewTrace",
         "api-reference/endpoint/analyticsCostSavings",
+        "api-reference/endpoint/analyticsTransactionTimeline",
         "api-reference/endpoint/analyticsRoutingEvents",
         "api-reference/endpoint/analyticsExperimentResults",
         "api-reference/endpoint/analyticsExperimentTransactions"

@@ -1177,3 +1177,61 @@ export interface CommitmentDashboardResponse {
   series: CommitmentSeriesResponse
   audit: CommitmentAuditResponse
 }
+
+// ── Transaction timeline (/analytics/transaction-timeline) ─────────────────────
+
+export type TimelineDimension =
+  | 'connector'
+  | 'payment_method_type'
+  | 'payment_method'
+  | 'card_network'
+  | 'card_is_in'
+  | 'currency'
+  | 'country'
+  | 'auth_type'
+
+export interface TimelinePoint {
+  bucket_ms: number
+  value: string
+  connector: string
+  total: number
+  success: number
+  failure: number
+  pending: number
+}
+
+export interface TimelineFailureReason {
+  bucket_ms: number
+  value: string
+  connector: string
+  reason: string
+  count: number
+}
+
+export interface TimelineApproach {
+  bucket_ms: number
+  value: string
+  routing_approach: string
+  count: number
+}
+
+export interface TimelineApiError {
+  bucket_ms: number
+  route: string
+  error_code: string
+  error_message: string
+  count: number
+}
+
+export interface AnalyticsTransactionTimelineResponse {
+  merchant_id: string
+  range: string
+  dimension: TimelineDimension
+  start_ms: number
+  end_ms: number
+  bucket_ms: number
+  points: TimelinePoint[]
+  failure_reasons: TimelineFailureReason[]
+  approaches: TimelineApproach[]
+  api_errors: TimelineApiError[]
+}

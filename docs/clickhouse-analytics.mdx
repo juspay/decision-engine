@@ -125,6 +125,20 @@ password = "decision_engine"
 
 There is no direct API-server write path to ClickHouse anymore. ClickHouse owns Kafka consumption through the queue tables and materialized views.
 
+### Query memory limits
+
+Analytics reads attach these per-query settings so a shared ClickHouse is not pushed past its memory limit:
+
+| Setting | Value | Applies to |
+|---|---|---|
+| `max_threads` | `2` | every analytics read |
+| `max_bytes_before_external_group_by` | `20000000` | every analytics read |
+| `max_bytes_before_external_sort` | `20000000` | every analytics read |
+| `join_algorithm` | `partial_merge` | reads that join per-payment subqueries (transaction timeline, A/B test results) |
+| `max_bytes_in_join` | `20000000` | the same joins; past it the join spills to disk |
+
+A user whose profile has `readonly=1` refuses per-query settings, so Decision Engine sends none (it logs a warning at startup). Put the same values on that user's server-side profile instead; without the join settings, those joins hold one in-memory row per payment in the window.
+
 ## Retention
 
 The raw analytics tables retain data for 18 months:
