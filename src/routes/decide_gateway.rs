@@ -88,7 +88,7 @@ fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection)
         error_info: UnifiedError {
             code: "INVALID_INPUT".to_string(),
             user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: error.body_text(),
+            developer_message: crate::custom_extractors::json_rejection_message(error),
         },
         priority_logic_output: None,
         is_dynamic_mga_enabled: false,

@@ -86,7 +86,7 @@ fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection)
         error_info: crate::decider::gatewaydecider::types::UnifiedError {
             code: "INVALID_INPUT".to_string(),
             user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: error.body_text(),
+            developer_message: crate::custom_extractors::json_rejection_message(error),
         },
         priority_logic_output: None,
         is_dynamic_mga_enabled: false,
@@ -395,9 +395,9 @@ mod tests {
     use crate::feedback::types::UpdateScorePayload;
     use axum::{body::Body, extract::FromRequest, http::Request};
 
-    // A body that does not parse is answered with serde's reason, not only axum's summary.
+    // A body that does not parse is answered with the field that failed, never the value sent.
     #[tokio::test]
-    async fn a_parse_failure_says_which_field_failed() {
+    async fn a_parse_failure_names_the_field_not_the_value() {
         let body = r#"{"merchantId":"m","gateway":"adyen","gatewayReferenceId":null,
             "status":"SUCCESS","paymentId":"p"}"#;
         let request = Request::builder().body(Body::from(body)).unwrap();
@@ -408,9 +408,6 @@ mod tests {
         let developer_message = super::request_parse_error_response(&error)
             .error_info
             .developer_message;
-        assert!(
-            developer_message.contains("unknown variant `SUCCESS`"),
-            "{developer_message}"
-        );
+        assert_eq!(developer_message, "Invalid value for field `status`");
     }
 }
