@@ -7,6 +7,10 @@ use masking::PeekInterface;
 
 use crate::app::get_tenant_app_state;
 use crate::logger;
+use crate::types::card::card_info_api::{
+    read_body_snippet, record_hyperswitch_call_failure, upstream_error, upstream_request_id,
+    GSM_LOOKUP_API, HYPERSWITCH_OUTGOING_CALL_TAG,
+};
 
 pub use gsm::{options, GsmConfig, GsmDecision, GsmErrorInfo, GsmInfo, GsmOptionRow};
 
@@ -183,7 +187,8 @@ impl HyperswitchGsmSource {
         let cfg = &app_state.config.hyperswitch_service;
         if cfg.api_key.peek().is_empty() {
             logger::warn!(
-                tag = "GSM",
+                tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                api = GSM_LOOKUP_API,
                 "hyperswitch_service.api_key not configured; skipping the Hyperswitch GSM lookup"
             );
             None
@@ -198,15 +203,35 @@ impl HyperswitchGsmSource {
             match tokio::time::timeout(Duration::from_millis(cfg.timeout_ms), call).await {
                 Ok(Ok(response)) => Self::read_gsm_get_response(&url, response).await,
                 Ok(Err(error)) => {
-                    logger::warn!(tag = "GSM", url, error = %error.without_url(), "Hyperswitch GSM request failed");
+                    let error_message = error.without_url().to_string();
+                    logger::warn!(
+                        tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                        api = GSM_LOOKUP_API,
+                        endpoint = url,
+                        error = %error_message,
+                        "Hyperswitch GSM request failed"
+                    );
+                    record_hyperswitch_call_failure(
+                        GSM_LOOKUP_API,
+                        "REQUEST_ERROR",
+                        "",
+                        &error_message,
+                    );
                     None
                 }
                 Err(_) => {
                     logger::warn!(
-                        tag = "GSM",
-                        url,
+                        tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                        api = GSM_LOOKUP_API,
+                        endpoint = url,
                         "Hyperswitch GSM lookup timed out after {}ms",
                         cfg.timeout_ms
+                    );
+                    record_hyperswitch_call_failure(
+                        GSM_LOOKUP_API,
+                        "TIMEOUT",
+                        "",
+                        &format!("no response within {}ms", cfg.timeout_ms),
                     );
                     None
                 }
@@ -214,27 +239,56 @@ impl HyperswitchGsmSource {
         }
     }
 
-    /// Reads `/gsm/get`'s answer: the rule on success, otherwise a logged `None`.
+    /// Reads `/gsm/get`'s answer: the rule on success, otherwise a logged `None`. Every failure
+    /// except a 404 (no rule for this key, an ordinary miss) is counted in `outgoing_call_failures_total`.
     async fn read_gsm_get_response(url: &str, response: reqwest::Response) -> Option<GsmInfo> {
         let status = response.status();
-        match response.error_for_status() {
-            Ok(response) => match response.json::<HyperswitchGsmResponse>().await {
+        let upstream_request_id = upstream_request_id(response.headers());
+        if status.is_success() {
+            match response.json::<HyperswitchGsmResponse>().await {
                 Ok(rule) => Some(rule.into()),
                 Err(error) => {
-                    logger::warn!(tag = "GSM", url, error = %error.without_url(), "Hyperswitch GSM response unreadable");
+                    let error_message = error.without_url().to_string();
+                    logger::warn!(
+                        tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                        api = GSM_LOOKUP_API,
+                        endpoint = url,
+                        upstream_request_id,
+                        error = %error_message,
+                        "Hyperswitch GSM response unreadable"
+                    );
+                    record_hyperswitch_call_failure(
+                        GSM_LOOKUP_API,
+                        "PARSE_ERROR",
+                        "",
+                        &error_message,
+                    );
                     None
                 }
-            },
-            Err(_) => {
-                logger::warn!(
-                    tag = "GSM",
-                    url,
-                    status = status.as_u16(),
-                    "{}",
-                    Self::gsm_get_failure_reason(status)
-                );
-                None
             }
+        } else {
+            let body_snippet = read_body_snippet(response).await;
+            let (upstream_code, upstream_message) = upstream_error(body_snippet.as_deref());
+            logger::warn!(
+                tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                api = GSM_LOOKUP_API,
+                endpoint = url,
+                status = status.as_u16(),
+                upstream_request_id,
+                upstream_code,
+                upstream_message,
+                "{}",
+                Self::gsm_get_failure_reason(status)
+            );
+            if status != reqwest::StatusCode::NOT_FOUND {
+                record_hyperswitch_call_failure(
+                    GSM_LOOKUP_API,
+                    &status.as_u16().to_string(),
+                    &upstream_code,
+                    &upstream_message,
+                );
+            }
+            None
         }
     }
 
