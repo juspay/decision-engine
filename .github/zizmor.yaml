@@ -1,7 +1,0 @@
-rules:
-  dangerous-triggers:
-    ignore:
-      # pull_request_target is needed to read the PR title when a PR first opens
-      # The workflow has no checkout step and never builds pull request code
-      # Anchored file-wide rather than by line because merge-ref drift breaks line anchors
-      - pr-convention-checks.yml

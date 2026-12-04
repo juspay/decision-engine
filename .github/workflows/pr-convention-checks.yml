@@ -1,13 +1,7 @@
 name: Pull Request Convention Checks
 
 on:
-  # This is a dangerous event trigger as it causes the workflow to run in the
-  # context of the target repository.
-  # Avoid checking out the head of the pull request or building code from the
-  # pull request whenever this trigger is used.
-  # Since we do not have a checkout step in this workflow, this is an
-  # acceptable use of this trigger.
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
@@ -45,7 +39,7 @@ jobs:
           checksum: true
 
       - name: Verify PR title follows conventional commit standards
-        if: ${{ github.event_name == 'pull_request_target' }}
+        if: ${{ github.event_name == 'pull_request' }}
         shell: bash
         env:
           TITLE: ${{ github.event.pull_request.title }}
