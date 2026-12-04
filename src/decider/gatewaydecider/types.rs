@@ -1678,6 +1678,35 @@ pub struct ErrorResponse {
     pub is_dynamic_mga_enabled: bool,
 }
 
+impl ErrorResponse {
+    /// 503 `SCORES_UNAVAILABLE`: a routing score could not be read, so no decision is made and
+    /// the caller routes with its own fallback.
+    pub fn scores_unavailable(is_dynamic_mga_enabled: bool) -> Self {
+        crate::logger::error!(
+            tag = "redis_score_unavailable",
+            action = "decision_refused",
+            "Refusing the routing decision: a routing score could not be read"
+        );
+        let message =
+            "Routing scores are temporarily unavailable; route this payment with a fallback.";
+        Self {
+            status: "503".to_string(),
+            error_code: "scores_unavailable".to_string(),
+            error_message: message.to_string(),
+            priority_logic_tag: None,
+            routing_approach: None,
+            filter_wise_gateways: None,
+            error_info: UnifiedError {
+                code: "SCORES_UNAVAILABLE".to_string(),
+                user_message: "Routing scores are temporarily unavailable.".to_string(),
+                developer_message: message.to_string(),
+            },
+            priority_logic_output: None,
+            is_dynamic_mga_enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugFilterEntry {
     pub filterName: String,
@@ -2350,6 +2379,35 @@ pub enum ConfigSource {
     MerchantDefault,
     ServiceConfig,
     REDIS,
+}
+
+/// SR1, SR2 and N for elimination v2, with the dimension they were found for and their source.
+#[derive(Debug)]
+pub struct EliminationV2Inputs {
+    pub sr1: f64,
+    pub sr2: f64,
+    pub n: f64,
+    pub n_prime: Option<f64>,
+    pub payment_method_type: Option<String>,
+    pub payment_method: Option<String>,
+    pub txn_object_type: Option<String>,
+    pub source: ConfigSource,
+}
+
+impl EliminationV2Inputs {
+    /// Values that hold for every dimension of the merchant.
+    pub fn for_all_dimensions(sr1: f64, sr2: f64, n: f64, source: ConfigSource) -> Self {
+        Self {
+            sr1,
+            sr2,
+            n,
+            n_prime: None,
+            payment_method_type: None,
+            payment_method: None,
+            txn_object_type: None,
+            source,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

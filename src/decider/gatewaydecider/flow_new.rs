@@ -678,7 +678,10 @@ pub async fn run_decider_flow(
                 eliminationEnabled,
                 functional_preferred_connector.clone(),
             )
-            .await;
+            .await
+            .map_err(|_| {
+                T::ErrorResponse::scores_unavailable(decider_flow.writer.is_dynamic_mga_enabled)
+            })?;
 
             if let Some(pin) = &functional_preferred_connector {
                 if currentGatewayScoreMap

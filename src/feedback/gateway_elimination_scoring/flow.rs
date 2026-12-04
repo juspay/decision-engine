@@ -58,7 +58,9 @@ use crate::types::merchant::id as Merchant;
 
 use crate::merchant_config_util as MCU;
 
-use crate::decider::gatewaydecider::types::{GatewayScoringData, ScoreKeyType};
+use crate::decider::gatewaydecider::types::{
+    EliminationV2Inputs, GatewayScoringData, ScoreKeyType,
+};
 
 use crate::utils as CUTILS;
 
@@ -828,28 +830,39 @@ pub async fn eliminationV2RewardFactor(
         is_gri_enabled_for_elimination,
         gateway_reference_id.clone(),
     )
-    .await;
+    .await
+    // A failed read counts as not found.
+    .unwrap_or_default();
 
     match sr1_and_sr2_and_n {
-        Some((sr1, sr2, n, n_, m_pmt, m_pm, m_txn_object_type, source)) => {
+        Some(EliminationV2Inputs {
+            sr1,
+            sr2,
+            n,
+            n_prime,
+            payment_method_type,
+            payment_method,
+            txn_object_type,
+            source,
+        }) => {
             logger::info!(
                     "CALCULATING_ALPHA:SR1_SR2_N_PMT_PM_TXNOBJECTTYPE_CONFIGSOURCE {} {} {} {:?} {} {} {} {:?}",
                     sr1,
                     sr2,
                     n,
-                    n_,
-                    m_pmt.unwrap_or_else(|| "Nothing".to_string()),
-                    m_pm.unwrap_or_else(|| "Nothing".to_string()),
-                    m_txn_object_type.unwrap_or_else(|| "Nothing".to_string()),
+                    n_prime,
+                    payment_method_type.as_deref().unwrap_or("Nothing"),
+                    payment_method.as_deref().unwrap_or("Nothing"),
+                    txn_object_type.as_deref().unwrap_or("Nothing"),
                     source,
                 );
+            let alpha = calculate_alpha(sr1, sr2, n, n_prime);
             logger::info!(
                 action = "calculateAlpha",
                 tag = "ALPHA_VALUE",
-                alpha_value = calculate_alpha(sr1, sr2, n, n_),
+                alpha_value = alpha,
             );
-
-            Some(calculate_alpha(sr1, sr2, n, n_))
+            Some(alpha)
         }
         None => {
             logger::info!("ELIMINATION_V2_VALUES_NOT_FOUND:ALPHA:PMT_PM_TXNOBJECTTYPE_SOURCEOBJECT {:?} {:?} {:?} {:?}",
