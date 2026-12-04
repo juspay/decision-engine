@@ -25,6 +25,12 @@ const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:8080'
 const API_BASE_URL_B = process.env.API_BASE_URL_B || 'http://localhost:8099'
 // A third instance with two-factor authentication required, for tests/api/auth/two-factor.spec.ts.
 const API_BASE_URL_2FA = process.env.API_BASE_URL_2FA || 'http://localhost:8097'
+// A fourth instance on a Redis of its own (compose's `redis-outage`), which
+// tests/api/platform/redis-outage.spec.ts pauses and stops. Started in CI; locally only with
+// PW_REDIS_OUTAGE=1, after `docker compose up -d redis-outage`.
+const API_BASE_URL_REDIS_OUTAGE = process.env.API_BASE_URL_REDIS_OUTAGE || 'http://localhost:8096'
+const REDIS_OUTAGE_PORT = process.env.REDIS_OUTAGE_PORT || '6380'
+const START_REDIS_OUTAGE_INSTANCE = !!(process.env.CI || process.env.PW_REDIS_OUTAGE)
 const UI_BASE_URL = process.env.UI_BASE_URL || 'http://localhost:5173'
 
 /**
@@ -92,6 +98,22 @@ const webServer = process.env.PW_NO_WEBSERVER
             '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
         },
       },
+      ...(START_REDIS_OUTAGE_INSTANCE ? [{
+        // The Redis-outage instance. Same database, its own Redis, no background workers.
+        command: './target/debug/open_router',
+        url: `${API_BASE_URL_REDIS_OUTAGE}/health`,
+        reuseExistingServer: !process.env.CI,
+        timeout: 180_000,
+        stdout: 'pipe' as const,
+        stderr: 'pipe' as const,
+        env: {
+          ...(process.env as Record<string, string>),
+          DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_REDIS_OUTAGE).port,
+          DECISION_ENGINE__REDIS__PORT: REDIS_OUTAGE_PORT,
+          DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
+          DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
+        },
+      }] : []),
       {
         command: 'npm --prefix website run dev',
         url: UI_BASE_URL,
