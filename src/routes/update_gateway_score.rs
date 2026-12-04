@@ -75,7 +75,7 @@ struct UpdateGatewayScoreFailureDetail<'a> {
     status: &'a str,
 }
 
-fn request_parse_error_response(error: impl ToString) -> ErrorResponse {
+fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection) -> ErrorResponse {
     ErrorResponse {
         status: "400".to_string(),
         error_code: "400".to_string(),
@@ -86,7 +86,7 @@ fn request_parse_error_response(error: impl ToString) -> ErrorResponse {
         error_info: crate::decider::gatewaydecider::types::UnifiedError {
             code: "INVALID_INPUT".to_string(),
             user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: error.to_string(),
+            developer_message: crate::custom_extractors::json_rejection_message(error),
         },
         priority_logic_output: None,
         is_dynamic_mga_enabled: false,
@@ -433,5 +433,29 @@ pub async fn update_gateway_score(
             .emit();
             Err(error_response)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use crate::custom_extractors::{ScopedJson, ScopedJsonRejection};
+    use crate::feedback::types::UpdateScorePayload;
+    use axum::{body::Body, extract::FromRequest, http::Request};
+
+    // A body that does not parse is answered with the field that failed, never the value sent.
+    #[tokio::test]
+    async fn a_parse_failure_names_the_field_not_the_value() {
+        let body = r#"{"merchantId":"m","gateway":"adyen","gatewayReferenceId":null,
+            "status":"SUCCESS","paymentId":"p"}"#;
+        let request = Request::builder().body(Body::from(body)).unwrap();
+        let error = match ScopedJson::<UpdateScorePayload>::from_request(request, &()).await {
+            Err(ScopedJsonRejection::Parse { error, .. }) => error,
+            other => panic!("expected a parse failure, got {other:?}"),
+        };
+        let developer_message = super::request_parse_error_response(&error)
+            .error_info
+            .developer_message;
+        assert_eq!(developer_message, "Invalid value for field `status`");
     }
 }
