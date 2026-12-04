@@ -279,11 +279,51 @@ curl "$BASE_URL/analytics/transaction-timeline?range=1h&dimension=card_network" 
 }
 ```
 
-- `dimension` (required) is one of `connector`, `payment_method_type`, `payment_method`, `card_network`, `card_is_in`, `currency`, `country`, `auth_type`. Anything else is a `400` listing the valid values.
+- `dimension` (required) is one of `connector`, `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `card_is_in`, `currency`, `country`, `auth_type`. Anything else is a `400` listing the valid values. `sr_dimension` splits by the SR dimension each decision scored in.
+- `sr_dimension` (optional) narrows to the payments decided in one SR dimension, exactly as the dimensions endpoint below lists it, e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`. Split that by `connector` to see whether a dimension is failing on one connector or on all of them.
 - Payments come from `/decide-gateway`, `/decide` and `/routing/hybrid` decisions, counted once per `payment_id` and placed in the bucket of their first decision. Each one's outcome is its latest `/update-gateway-score` status; a payment with no outcome yet counts as `pending`.
 - `failure_reasons` is the `errorInfo` sent with failed `/update-gateway-score` calls (`errorMessage`, else `errorCode`). Outcomes recorded before the reason was stored in its own column carry no reason.
 - `api_errors` counts rejected routing and feedback calls per bucket, by route and error.
 - `bucket_ms` is picked to give about 48 buckets for the window. The other filter parameters (`payment_method_type`, `card_network`, `currency`, …) narrow the decisions counted.
+
+### Transaction Timeline Dimensions
+
+The SR dimensions the merchant's payments were decided in over the window (the `routing_dimension` each decision reports, built from payment method and type plus the fields in the merchant's [SR dimension config](https://github.com/juspay/decision-engine/blob/main/docs/api-reference/endpoint/configSrDimension.mdx)), busiest first, and which splits are worth offering. The dashboard fills its **Dimension** and **Split by** menus from it.
+
+```bash
+curl "$BASE_URL/analytics/transaction-timeline/dimensions?start_ms=1796322808938&end_ms=1796326408938" \
+  --header "$AUTH_HEADER" \
+  --header "$TENANT_HEADER"
+```
+
+```json
+{
+  "merchant_id": "merchant_75c2dcfb51ec",
+  "range": "custom",
+  "start_ms": 1796322808938,
+  "end_ms": 1796326408938,
+  "configured_fields": ["card_network", "currency", "country", "auth_type"],
+  "dimensions": [
+    {
+      "value": "ORDER_PAYMENT, UPI_COLLECT, UPI, INR",
+      "payments": 844,
+      "fixed": { "currency": "INR", "payment_method": "UPI", "payment_method_type": "UPI_COLLECT" },
+      "splits": ["connector"]
+    },
+    {
+      "value": "ORDER_PAYMENT, CREDIT, CARD, VISA, USD, THREE_DS",
+      "payments": 787,
+      "fixed": { "auth_type": "THREE_DS", "card_network": "VISA", "currency": "USD", "payment_method": "CARD", "payment_method_type": "CREDIT" },
+      "splits": ["connector"]
+    }
+  ],
+  "splits": ["connector", "sr_dimension", "payment_method", "payment_method_type", "card_network", "currency"]
+}
+```
+
+- `splits` lists `connector` always, plus every attribute that takes more than one value. An attribute no payment carries (here `country` and `card_is_in`) or that never varies (here `auth_type`) is left out.
+- `fixed` holds the attributes every payment in that dimension shares. The dashboard adds them to "View payments" links, since Decision Audit has no SR dimension filter.
+- Payments decided before decisions recorded their dimension are listed under an empty `value`.
 
 ## Routing Events
 

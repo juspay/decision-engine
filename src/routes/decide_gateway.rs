@@ -47,6 +47,10 @@ struct DecideGatewaySelectionReason<'a> {
 
 #[derive(Debug, Serialize)]
 struct DecideGatewaySuccessDetail<'a> {
+    /// The SR dimension the decision scored in (the response's `routing_dimension`), top-level so
+    /// ClickHouse copies it into the `sr_dimension` column at insert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sr_dimension: Option<&'a str>,
     request: &'a DomainDeciderRequestForApiCallV2,
     response: &'a DecidedGateway,
     score_context: Option<&'a serde_json::Value>,
@@ -164,6 +168,7 @@ pub(crate) async fn run_decider_with_analytics(
                 status: Some("success".to_string()),
                 rule_name: decided_gateway.priority_logic_tag.clone(),
                 details: serialize_details(&DecideGatewaySuccessDetail {
+                    sr_dimension: decided_gateway.routing_dimension.as_deref(),
                     request: &payload,
                     response: &decided_gateway,
                     score_context: decided_gateway.gateway_priority_map.as_ref(),

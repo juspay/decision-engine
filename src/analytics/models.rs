@@ -334,9 +334,25 @@ pub enum TimelineDimension {
     Currency,
     Country,
     AuthType,
+    /// The SR dimension the decision scored in (`routing_dimension`, e.g.
+    /// `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`).
+    SrDimension,
 }
 
 impl TimelineDimension {
+    /// Every split, in the order the dashboard offers them.
+    pub const ALL: [Self; 9] = [
+        Self::Connector,
+        Self::SrDimension,
+        Self::PaymentMethod,
+        Self::PaymentMethodType,
+        Self::CardNetwork,
+        Self::CardIsIn,
+        Self::Currency,
+        Self::Country,
+        Self::AuthType,
+    ];
+
     pub fn from_query(value: Option<&str>) -> Option<Self> {
         match value.map(str::trim).unwrap_or("connector") {
             "" | "connector" | "gateway" => Some(Self::Connector),
@@ -347,6 +363,7 @@ impl TimelineDimension {
             "currency" => Some(Self::Currency),
             "country" => Some(Self::Country),
             "auth_type" => Some(Self::AuthType),
+            "sr_dimension" => Some(Self::SrDimension),
             _ => None,
         }
     }
@@ -362,6 +379,7 @@ impl TimelineDimension {
             Self::Currency => "currency",
             Self::Country => "country",
             Self::AuthType => "auth_type",
+            Self::SrDimension => "sr_dimension",
         }
     }
 }
@@ -413,6 +431,8 @@ pub struct AnalyticsTransactionTimelineResponse {
     pub merchant_id: String,
     pub range: String,
     pub dimension: TimelineDimension,
+    /// The SR dimension the payments were narrowed to, when one was asked for.
+    pub sr_dimension: Option<String>,
     pub start_ms: i64,
     pub end_ms: i64,
     pub bucket_ms: i64,
@@ -420,6 +440,33 @@ pub struct AnalyticsTransactionTimelineResponse {
     pub failure_reasons: Vec<TimelineFailureReason>,
     pub approaches: Vec<TimelineApproach>,
     pub api_errors: Vec<TimelineApiError>,
+}
+
+/// One SR dimension that carried payments in the window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineDimensionOption {
+    /// The dimension as decisions report it, e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`.
+    pub value: String,
+    pub payments: u64,
+    /// Attributes every payment in this dimension shares, e.g. `card_network: VISA`.
+    pub fixed: std::collections::BTreeMap<String, String>,
+    /// The splits worth offering inside it: attributes with more than one value, and connector.
+    pub splits: Vec<TimelineDimension>,
+}
+
+/// What the transaction story can be narrowed to and split by for this merchant and window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyticsTimelineDimensionsResponse {
+    pub merchant_id: String,
+    pub range: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The fields the merchant's SR dimension config adds after payment method and type.
+    pub configured_fields: Vec<String>,
+    /// Dimensions with payments in the window, busiest first.
+    pub dimensions: Vec<TimelineDimensionOption>,
+    /// The splits worth offering across all dimensions.
+    pub splits: Vec<TimelineDimension>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

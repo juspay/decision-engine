@@ -1189,6 +1189,7 @@ export type TimelineDimension =
   | 'currency'
   | 'country'
   | 'auth_type'
+  | 'sr_dimension'
 
 export interface TimelinePoint {
   bucket_ms: number
@@ -1227,6 +1228,8 @@ export interface AnalyticsTransactionTimelineResponse {
   merchant_id: string
   range: string
   dimension: TimelineDimension
+  /** The SR dimension the payments were narrowed to, if any. */
+  sr_dimension: string | null
   start_ms: number
   end_ms: number
   bucket_ms: number
@@ -1234,4 +1237,26 @@ export interface AnalyticsTransactionTimelineResponse {
   failure_reasons: TimelineFailureReason[]
   approaches: TimelineApproach[]
   api_errors: TimelineApiError[]
+}
+
+/** One SR dimension (e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`) that carried payments. */
+export interface TimelineDimensionOption {
+  value: string
+  payments: number
+  /** Attributes every payment in it shares, keyed by column (`card_network`, `currency`, …). */
+  fixed: Record<string, string>
+  /** Splits worth offering inside it. */
+  splits: TimelineDimension[]
+}
+
+export interface AnalyticsTimelineDimensionsResponse {
+  merchant_id: string
+  range: string
+  start_ms: number
+  end_ms: number
+  /** Fields the merchant's SR dimension config adds after payment method and type. */
+  configured_fields: string[]
+  dimensions: TimelineDimensionOption[]
+  /** Splits worth offering across all dimensions. */
+  splits: TimelineDimension[]
 }

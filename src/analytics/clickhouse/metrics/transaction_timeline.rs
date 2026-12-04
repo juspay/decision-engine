@@ -4,15 +4,15 @@
 //! A payment is counted once, in the bucket it was first decided in, under the connector its
 //! latest reported outcome names (falling back to the decided connector while none is reported).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clickhouse::Row;
 use serde::Deserialize;
 
 use crate::analytics::flow::FlowType;
 use crate::analytics::models::{
-    AnalyticsQuery, TimelineApiError, TimelineApproach, TimelineDimension, TimelineFailureReason,
-    TimelinePoint,
+    AnalyticsQuery, TimelineApiError, TimelineApproach, TimelineDimension, TimelineDimensionOption,
+    TimelineFailureReason, TimelinePoint,
 };
 use crate::error::ApiError;
 use crate::feedback::gateway_scoring_service::{txn_failure_states, txn_success_states};
@@ -55,6 +55,10 @@ const BUCKET_STEPS_MS: &[i64] = &[
 /// Grouped rows are capped so a pathological dimension can't flood the response.
 const ROW_LIMIT: u64 = 50_000;
 const ERROR_ROW_LIMIT: u64 = 2_000;
+/// SR dimensions listed per window, busiest first.
+const DIMENSION_LIMIT: u64 = 200;
+/// Distinct values sampled per attribute and dimension: enough to tell one value from several.
+const VALUE_SAMPLE: u32 = 6;
 
 /// The failure reason the merchant reported with the outcome: the PSP message, else its code.
 /// Read from the `error_message` / `error_code` columns `/update-gateway-score` fills, not from
@@ -84,6 +88,44 @@ struct ErrorRow {
     count: u64,
 }
 
+/// One SR dimension's payments, and a sample of the values each attribute takes in it.
+#[derive(Debug, Clone, Deserialize, Row)]
+struct DimensionRow {
+    dimension: String,
+    payments: u64,
+    gateway: Vec<String>,
+    payment_method: Vec<String>,
+    payment_method_type: Vec<String>,
+    card_network: Vec<String>,
+    card_is_in: Vec<String>,
+    currency: Vec<String>,
+    country: Vec<String>,
+    auth_type: Vec<String>,
+}
+
+impl DimensionRow {
+    /// The sampled values of a split's attribute; empty for the SR dimension itself.
+    fn values(&self, split: TimelineDimension) -> &[String] {
+        match split {
+            TimelineDimension::Connector => &self.gateway,
+            TimelineDimension::PaymentMethod => &self.payment_method,
+            TimelineDimension::PaymentMethodType => &self.payment_method_type,
+            TimelineDimension::CardNetwork => &self.card_network,
+            TimelineDimension::CardIsIn => &self.card_is_in,
+            TimelineDimension::Currency => &self.currency,
+            TimelineDimension::Country => &self.country,
+            TimelineDimension::AuthType => &self.auth_type,
+            TimelineDimension::SrDimension => &[],
+        }
+    }
+}
+
+/// The SR dimensions in a window and the splits worth offering across all of them.
+pub struct TimelineDimensions {
+    pub dimensions: Vec<TimelineDimensionOption>,
+    pub splits: Vec<TimelineDimension>,
+}
+
 pub struct TimelineSeries {
     pub points: Vec<TimelinePoint>,
     pub failure_reasons: Vec<TimelineFailureReason>,
@@ -104,14 +146,25 @@ pub async fn load_series(
     client: &clickhouse::Client,
     query: &AnalyticsQuery,
     dimension: TimelineDimension,
+    sr_dimension: Option<&str>,
     window: (i64, i64),
     bucket_ms: i64,
 ) -> Result<TimelineSeries, ApiError> {
     let client = super::super::guard::spilling_join(client);
-    let rows =
-        fetch_all::<GroupRow>(series_query(query, dimension, window, bucket_ms).build(&client))
-            .await?;
+    let rows = fetch_all::<GroupRow>(
+        series_query(query, dimension, sr_dimension, window, bucket_ms).build(&client),
+    )
+    .await?;
     Ok(aggregate(rows))
+}
+
+pub async fn load_dimensions(
+    client: &clickhouse::Client,
+    query: &AnalyticsQuery,
+    window: (i64, i64),
+) -> Result<TimelineDimensions, ApiError> {
+    let rows = fetch_all::<DimensionRow>(dimensions_query(query, window).build(client)).await?;
+    Ok(fold_dimensions(rows))
 }
 
 pub async fn load_api_errors(
@@ -146,20 +199,34 @@ fn predicate_and_binds(filters: &[FilterClause]) -> (String, Vec<BindArg>) {
     (predicate, binds)
 }
 
-fn series_query(
+/// The merchant's decisions in the window, narrowed by the page's filters and SR dimension.
+fn decision_filters(
     query: &AnalyticsQuery,
-    dimension: TimelineDimension,
+    sr_dimension: Option<&str>,
     (start_ms, end_ms): (i64, i64),
-    bucket_ms: i64,
-) -> BoundQueryBuilder {
-    let mut decision_filters = base_window_filters(start_ms, end_ms);
-    decision_filters.extend(merchant_filter(&query.merchant_id));
-    decision_filters.push(FilterClause::raw(format!(
+) -> Vec<FilterClause> {
+    let mut filters = base_window_filters(start_ms, end_ms);
+    filters.extend(merchant_filter(&query.merchant_id));
+    filters.push(FilterClause::raw(format!(
         "flow_type IN {}",
         static_flow_type_in_sql(ALL_DECISION_FLOW_TYPES)
     )));
-    decision_filters.push(FilterClause::raw("payment_id IS NOT NULL"));
-    decision_filters.extend(analytics_dimension_filters(query));
+    filters.push(FilterClause::raw("payment_id IS NOT NULL"));
+    filters.extend(analytics_dimension_filters(query));
+    if let Some(sr_dimension) = sr_dimension {
+        filters.push(FilterClause::eq("sr_dimension", sr_dimension.to_string()));
+    }
+    filters
+}
+
+fn series_query(
+    query: &AnalyticsQuery,
+    dimension: TimelineDimension,
+    sr_dimension: Option<&str>,
+    (start_ms, end_ms): (i64, i64),
+    bucket_ms: i64,
+) -> BoundQueryBuilder {
+    let decision_filters = decision_filters(query, sr_dimension, (start_ms, end_ms));
     let (decision_predicate, mut binds) = predicate_and_binds(&decision_filters);
 
     let mut outcome_filters =
@@ -229,6 +296,74 @@ fn series_query(
     builder.add_order_by(OrderClause::asc("bucket_ms"));
     builder.set_limit(Some(ROW_LIMIT));
     builder
+}
+
+/// Per SR dimension: its payments, and up to [`VALUE_SAMPLE`] distinct values of each attribute.
+fn dimensions_query(query: &AnalyticsQuery, window: (i64, i64)) -> BoundQueryBuilder {
+    let mut builder = BoundQueryBuilder::new(DOMAIN_TABLE);
+    builder.extend_selects([
+        "sr_dimension AS dimension".to_string(),
+        "uniq(payment_id) AS payments".to_string(),
+    ]);
+    for split in TimelineDimension::ALL {
+        if split == TimelineDimension::SrDimension {
+            continue;
+        }
+        let column = split.column();
+        builder.add_select(format!(
+            "groupUniqArrayIf({VALUE_SAMPLE})(assumeNotNull({column}), ifNull({column}, '') != '') \
+             AS {column}"
+        ));
+    }
+    builder.extend_filters(decision_filters(query, None, window));
+    builder.add_group_by("dimension");
+    builder.add_order_by(OrderClause::desc("payments"));
+    builder.set_limit(Some(DIMENSION_LIMIT));
+    builder
+}
+
+/// The splits worth offering for a set of sampled values: connector always, and every other
+/// attribute that takes more than one value (one value splits nothing; none means unused).
+fn splits_for(values: impl Fn(TimelineDimension) -> usize) -> Vec<TimelineDimension> {
+    TimelineDimension::ALL
+        .into_iter()
+        .filter(|split| match split {
+            TimelineDimension::Connector => true,
+            _ => values(*split) > 1,
+        })
+        .collect()
+}
+
+fn fold_dimensions(rows: Vec<DimensionRow>) -> TimelineDimensions {
+    let mut union: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    let mut dimensions = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut fixed = BTreeMap::new();
+        for split in TimelineDimension::ALL {
+            let values = row.values(split);
+            if split != TimelineDimension::Connector {
+                if let [only] = values {
+                    fixed.insert(split.column().to_string(), only.clone());
+                }
+            }
+            union
+                .entry(split.column())
+                .or_default()
+                .extend(values.iter().cloned());
+        }
+        dimensions.push(TimelineDimensionOption {
+            value: row.dimension.clone(),
+            payments: row.payments,
+            fixed,
+            splits: splits_for(|split| row.values(split).len()),
+        });
+    }
+    let dimension_count = rows.len();
+    let splits = splits_for(|split| match split {
+        TimelineDimension::SrDimension => dimension_count,
+        _ => union.get(split.column()).map_or(0, BTreeSet::len),
+    });
+    TimelineDimensions { dimensions, splits }
 }
 
 fn errors_query(
@@ -413,6 +548,7 @@ mod tests {
         let sql = series_query(
             &analytics_query(),
             TimelineDimension::Currency,
+            None,
             (0, 86_400_000),
             1_800_000,
         )
@@ -430,6 +566,7 @@ mod tests {
         let sql = series_query(
             &analytics_query(),
             TimelineDimension::Connector,
+            None,
             (0, 86_400_000),
             1_800_000,
         )
@@ -443,11 +580,103 @@ mod tests {
         let sql = series_query(
             &analytics_query(),
             TimelineDimension::Connector,
+            None,
             (0, 86_400_000),
             1_800_000,
         )
         .sql();
         assert!(sql.contains("connector AS value"));
+    }
+
+    #[test]
+    fn an_sr_dimension_narrows_the_decisions_only() {
+        let builder = series_query(
+            &analytics_query(),
+            TimelineDimension::Connector,
+            Some("ORDER_PAYMENT, CREDIT, CARD, VISA, USD"),
+            (0, 86_400_000),
+            1_800_000,
+        );
+        let sql = builder.sql();
+        let (decisions, outcomes) = sql.split_once("LEFT JOIN").expect("outcome join");
+        assert!(decisions.contains("sr_dimension = ?"));
+        assert!(!outcomes.contains("sr_dimension"));
+        assert!(!sql.contains("details"));
+    }
+
+    #[test]
+    fn the_sr_dimension_split_reads_its_column() {
+        let sql = series_query(
+            &analytics_query(),
+            TimelineDimension::SrDimension,
+            None,
+            (0, 86_400_000),
+            1_800_000,
+        )
+        .sql();
+        assert!(sql.contains("argMax(ifNull(sr_dimension, ''), created_at_ms) AS dim_value"));
+    }
+
+    #[test]
+    fn the_dimensions_query_samples_each_attribute_without_details() {
+        let sql = dimensions_query(&analytics_query(), (0, 86_400_000)).sql();
+        assert!(sql.contains("sr_dimension AS dimension"));
+        assert!(sql.contains(
+            "groupUniqArrayIf(6)(assumeNotNull(country), ifNull(country, '') != '') AS country"
+        ));
+        assert!(sql.contains("'decide_gateway_decision'"));
+        assert!(sql.contains("GROUP BY dimension"));
+        assert!(!sql.contains("details"));
+    }
+
+    fn dimension_row(dimension: &str, payments: u64, networks: &[&str]) -> DimensionRow {
+        let values = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        DimensionRow {
+            dimension: dimension.to_string(),
+            payments,
+            gateway: values(&["stripe", "adyen"]),
+            payment_method: values(&["CARD"]),
+            payment_method_type: values(&["CREDIT"]),
+            card_network: values(networks),
+            card_is_in: Vec::new(),
+            currency: values(&["USD"]),
+            country: Vec::new(),
+            auth_type: values(&["THREE_DS", "NO_THREE_DS"]),
+        }
+    }
+
+    #[test]
+    fn splits_offer_only_attributes_with_more_than_one_value() {
+        let found = fold_dimensions(vec![
+            dimension_row("ORDER_PAYMENT, CREDIT, CARD, VISA, USD", 90, &["VISA"]),
+            dimension_row("ORDER_PAYMENT, CREDIT, CARD, AMEX, USD", 10, &["AMEX"]),
+        ]);
+
+        let visa = &found.dimensions[0];
+        assert_eq!(visa.payments, 90);
+        // Inside one dimension the network is fixed, so it is not a split; auth type varies.
+        assert_eq!(
+            visa.splits,
+            vec![TimelineDimension::Connector, TimelineDimension::AuthType]
+        );
+        assert_eq!(
+            visa.fixed.get("card_network").map(String::as_str),
+            Some("VISA")
+        );
+        assert_eq!(visa.fixed.get("currency").map(String::as_str), Some("USD"));
+        assert!(!visa.fixed.contains_key("country"));
+
+        // Across both, the network varies and there are two dimensions to compare; no payment has
+        // a country or BIN, so neither is offered.
+        assert_eq!(
+            found.splits,
+            vec![
+                TimelineDimension::Connector,
+                TimelineDimension::SrDimension,
+                TimelineDimension::CardNetwork,
+                TimelineDimension::AuthType,
+            ]
+        );
     }
 
     #[test]
@@ -459,6 +688,10 @@ mod tests {
         assert_eq!(
             TimelineDimension::from_query(Some("card_network")),
             Some(TimelineDimension::CardNetwork)
+        );
+        assert_eq!(
+            TimelineDimension::from_query(Some("sr_dimension")),
+            Some(TimelineDimension::SrDimension)
         );
         assert_eq!(TimelineDimension::from_query(Some("details")), None);
     }

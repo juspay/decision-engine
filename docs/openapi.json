@@ -4160,8 +4160,8 @@
             "name": "dimension",
             "in": "query",
             "required": false,
-            "description": "Payment attribute to split payments by. Defaults to connector.",
-            "schema": { "type": "string", "enum": ["connector", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] }
+            "description": "Payment attribute to split payments by. Defaults to connector. sr_dimension splits by the SR dimension each decision scored in.",
+            "schema": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] }
           },
           {
             "name": "payment_method_type",
@@ -4218,6 +4218,13 @@
             "required": false,
             "description": "Comma-separated connectors to keep.",
             "schema": { "type": "string" }
+          },
+          {
+            "name": "sr_dimension",
+            "in": "query",
+            "required": false,
+            "description": "Only payments decided in this SR dimension, exactly as /analytics/transaction-timeline/dimensions lists it (e.g. \"ORDER_PAYMENT, CREDIT, CARD, VISA, USD\").",
+            "schema": { "type": "string" }
           }
         ],
         "responses": {
@@ -4233,6 +4240,68 @@
           },
           "400": {
             "description": "Unknown dimension"
+          }
+        }
+      }
+    },
+    "/analytics/transaction-timeline/dimensions": {
+      "get": {
+        "operationId": "analyticsTransactionTimelineDimensions",
+        "tags": [
+          "Analytics"
+        ],
+        "summary": "Transaction timeline dimensions",
+        "description": "The SR dimensions the merchant's payments were decided in over the window (the routing_dimension each /decide-gateway, /decide or /routing/hybrid decision reports), busiest first, and the splits worth offering: connector always, plus every attribute that takes more than one value. An attribute no payment carries (for example country) is never offered. Payments decided before decisions recorded their dimension are listed under an empty dimension.",
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-tenant-id",
+            "in": "header",
+            "required": true,
+            "description": "Tenant to resolve. The shipped config files define only the \"public\" tenant. No fallback — omitting this fails with TE_03.",
+            "schema": {
+              "type": "string",
+              "default": "public"
+            },
+            "example": "public"
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "description": "15m, 1h, 12h, 1d or 1w; ignored when start_ms and end_ms are both set.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "start_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer" }
+          },
+          {
+            "name": "end_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dimensions and splits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsTimelineDimensionsResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -9020,13 +9089,55 @@
           }
         }
       },
+      "AnalyticsTimelineDimensionsResponse": {
+        "type": "object",
+        "required": ["merchant_id", "range", "start_ms", "end_ms", "configured_fields", "dimensions", "splits"],
+        "properties": {
+          "merchant_id": { "type": "string" },
+          "range": { "type": "string" },
+          "start_ms": { "type": "integer" },
+          "end_ms": { "type": "integer" },
+          "configured_fields": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Fields the merchant's SR dimension config (/config-sr-dimension) adds after payment method and type."
+          },
+          "dimensions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["value", "payments", "fixed", "splits"],
+              "properties": {
+                "value": { "type": "string", "description": "The SR dimension as decisions report it; empty for payments with none recorded." },
+                "payments": { "type": "integer" },
+                "fixed": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" },
+                  "description": "Attributes every payment in this dimension shares, keyed by column (card_network, currency, …)."
+                },
+                "splits": {
+                  "type": "array",
+                  "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+                  "description": "Splits worth offering inside this dimension."
+                }
+              }
+            }
+          },
+          "splits": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+            "description": "Splits worth offering across all dimensions."
+          }
+        }
+      },
       "AnalyticsTransactionTimelineResponse": {
         "type": "object",
         "required": ["merchant_id", "range", "dimension", "start_ms", "end_ms", "bucket_ms", "points", "failure_reasons", "approaches", "api_errors"],
         "properties": {
           "merchant_id": { "type": "string" },
           "range": { "type": "string" },
-          "dimension": { "type": "string", "enum": ["connector", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+          "sr_dimension": { "type": "string", "nullable": true, "description": "The SR dimension the payments were narrowed to, when sr_dimension was sent." },
+          "dimension": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
           "start_ms": { "type": "integer" },
           "end_ms": { "type": "integer" },
           "bucket_ms": { "type": "integer", "description": "Bucket size; each bucket_ms below is a multiple of it." },

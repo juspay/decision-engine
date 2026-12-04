@@ -1,5 +1,6 @@
 use crate::analytics::models::{
-    AnalyticsQuery, AnalyticsTransactionTimelineResponse, TimelineDimension,
+    AnalyticsQuery, AnalyticsTimelineDimensionsResponse, AnalyticsTransactionTimelineResponse,
+    TimelineDimension,
 };
 use crate::analytics::service::format_range;
 use crate::error::ApiError;
@@ -11,13 +12,21 @@ pub async fn load(
     client: &clickhouse::Client,
     query: &AnalyticsQuery,
     dimension: TimelineDimension,
+    sr_dimension: Option<&str>,
 ) -> Result<AnalyticsTransactionTimelineResponse, ApiError> {
     let (start_ms, end_ms) = effective_window_bounds(query);
     let bucket_ms = transaction_timeline::bucket_size_ms(start_ms, end_ms);
     let window = (start_ms, end_ms);
 
     let (series, api_errors) = futures::try_join!(
-        transaction_timeline::load_series(client, query, dimension, window, bucket_ms),
+        transaction_timeline::load_series(
+            client,
+            query,
+            dimension,
+            sr_dimension,
+            window,
+            bucket_ms
+        ),
         transaction_timeline::load_api_errors(client, query, window, bucket_ms),
     )?;
 
@@ -25,6 +34,7 @@ pub async fn load(
         merchant_id: query.merchant_id.clone(),
         range: format_range(query),
         dimension,
+        sr_dimension: sr_dimension.map(str::to_string),
         start_ms,
         end_ms,
         bucket_ms,
@@ -32,5 +42,23 @@ pub async fn load(
         failure_reasons: series.failure_reasons,
         approaches: series.approaches,
         api_errors,
+    })
+}
+
+pub async fn load_dimensions(
+    client: &clickhouse::Client,
+    query: &AnalyticsQuery,
+    configured_fields: Vec<String>,
+) -> Result<AnalyticsTimelineDimensionsResponse, ApiError> {
+    let (start_ms, end_ms) = effective_window_bounds(query);
+    let found = transaction_timeline::load_dimensions(client, query, (start_ms, end_ms)).await?;
+    Ok(AnalyticsTimelineDimensionsResponse {
+        merchant_id: query.merchant_id.clone(),
+        range: format_range(query),
+        start_ms,
+        end_ms,
+        configured_fields,
+        dimensions: found.dimensions,
+        splits: found.splits,
     })
 }

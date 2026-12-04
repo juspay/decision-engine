@@ -10,7 +10,8 @@ import {
   buildSliceStory,
   DIMENSION_OPTIONS,
   groupEpisodes,
-  displayValue,
+  displayDimensionValue,
+  formatSrDimension,
   formatRate,
   SEVERITY_COLOR,
   SEVERITY_LABEL,
@@ -23,7 +24,13 @@ import {
   type Severity,
   type SliceStory,
 } from '../../lib/transactionStory'
-import type { AnalyticsRangeValue, AnalyticsTransactionTimelineResponse, TimelineDimension } from '../../types/api'
+import type {
+  AnalyticsRangeValue,
+  AnalyticsTimelineDimensionsResponse,
+  AnalyticsTransactionTimelineResponse,
+  TimelineDimension,
+  TimelineDimensionOption,
+} from '../../types/api'
 import { Card, CardBody, CardHeader } from '../ui/Card'
 import { SelectMenu } from '../ui/SelectMenu'
 import { ErrorMessage } from '../ui/ErrorMessage'
@@ -43,13 +50,73 @@ const AUDIT_PARAM: Partial<Record<TimelineDimension, string>> = {
   auth_type: 'auth_type',
 }
 
-function timelineUrl(range: AnalyticsRangeValue, window: TimeWindow | undefined, dimension: TimelineDimension) {
-  const params = new URLSearchParams({ range: range === 'custom' ? '1h' : range, dimension })
+/** Attributes a dimension can pin that the audit page also filters on (same names there). */
+const AUDIT_SCOPE_KEYS = ['payment_method', 'payment_method_type', 'card_network', 'currency', 'auth_type']
+
+/** The "Dimension" menu's entry for every dimension at once. */
+const ALL_DIMENSIONS = '__all__'
+
+function windowParams(range: AnalyticsRangeValue, window: TimeWindow | undefined) {
+  const params = new URLSearchParams({ range: range === 'custom' ? '1h' : range })
   if (window) {
     params.set('start_ms', String(window.start_ms))
     params.set('end_ms', String(window.end_ms))
   }
+  return params
+}
+
+function timelineUrl(
+  range: AnalyticsRangeValue,
+  window: TimeWindow | undefined,
+  dimension: TimelineDimension,
+  srDimension: string | null,
+  filters: Record<string, string> = {},
+) {
+  const params = windowParams(range, window)
+  params.set('dimension', dimension)
+  if (srDimension !== null) params.set('sr_dimension', srDimension)
+  for (const [key, value] of Object.entries(filters)) params.set(key, value)
   return `/analytics/transaction-timeline?${params.toString()}`
+}
+
+/** The parts of a dimension the timeline can filter and split by; each is also its column name. */
+const COMPONENT_SPLITS: TimelineDimension[] = [
+  'payment_method',
+  'payment_method_type',
+  'card_network',
+  'card_is_in',
+  'currency',
+  'country',
+  'auth_type',
+]
+
+/**
+ * The components of `selected` worth splitting by: those with a sibling dimension, one that
+ * matches it on every other component and differs on this one (DEBIT vs CREDIT for the same
+ * network and currency). A component with no sibling would draw a single strip.
+ */
+function componentsWithSiblings(selected: TimelineDimensionOption, all: TimelineDimensionOption[]): TimelineDimension[] {
+  return COMPONENT_SPLITS.filter((component) => {
+    const own = selected.fixed[component]
+    if (own === undefined) return false
+    return all.some(
+      (other) =>
+        other.fixed[component] !== undefined &&
+        other.fixed[component] !== own &&
+        Object.entries(selected.fixed).every(([key, value]) => key === component || other.fixed[key] === value),
+    )
+  })
+}
+
+/** `selected` with one component left open: its other components, as timeline filters. */
+function siblingFilters(selected: TimelineDimensionOption, open: TimelineDimension): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(selected.fixed).filter(([key]) => key !== open && COMPONENT_SPLITS.includes(key as TimelineDimension)),
+  )
+}
+
+function dimensionsUrl(range: AnalyticsRangeValue, window: TimeWindow | undefined) {
+  return `/analytics/transaction-timeline/dimensions?${windowParams(range, window).toString()}`
 }
 
 function formatTick(ms: number, bucketMs: number, spanMs: number) {
@@ -338,6 +405,7 @@ function auditLink(
   dimension: TimelineDimension,
   focus: string | null,
   bucketMs: number,
+  scope: Record<string, string> = {},
 ): { href: string; label: string } | null {
   const isDip = incident.key === 'volume:drop'
   if (!isDip && incident.payments === 0) return null
@@ -360,6 +428,10 @@ function auditLink(
   if (param && value !== null && value !== undefined && value !== '' && !(param === 'gateway' && incident.connector)) {
     params.set(param, value)
   }
+  // The audit page has no SR dimension filter, so pin the attributes the dimension fixes instead.
+  for (const key of AUDIT_SCOPE_KEYS) {
+    if (scope[key] && !params.has(key)) params.set(key, scope[key])
+  }
   return { href: `/audit?${params.toString()}`, label }
 }
 
@@ -369,14 +441,16 @@ function IncidentLinks({
   focus,
   bucketMs,
   onHighlight,
+  scopeFor,
 }: {
   incident: Incident
   dimension: TimelineDimension
   focus: string | null
   bucketMs: number
   onHighlight: (value: string | null) => void
+  scopeFor: (value: string | null) => Record<string, string>
 }) {
-  const link = auditLink(incident, dimension, focus, bucketMs)
+  const link = auditLink(incident, dimension, focus, bucketMs, scopeFor(incident.value ?? focus))
   return (
     <div className="mt-1 flex flex-wrap gap-3 text-[12px] font-medium">
       {link ? (
@@ -386,7 +460,7 @@ function IncidentLinks({
       ) : null}
       {incident.value !== undefined && incident.value !== focus ? (
         <button type="button" onClick={() => onHighlight(incident.value ?? null)} className="text-[#2563eb] hover:underline dark:text-[#60a5fa]">
-          Focus on {displayValue(incident.value)}
+          Focus on {displayDimensionValue(dimension, incident.value)}
         </button>
       ) : null}
       {incident.connector !== undefined && dimension === 'connector' && incident.connector !== focus ? (
@@ -404,12 +478,14 @@ function IncidentFeed({
   focus,
   bucketMs,
   onHighlight,
+  scopeFor,
 }: {
   episodes: Episode[]
   dimension: TimelineDimension
   focus: string | null
   bucketMs: number
   onHighlight: (value: string | null) => void
+  scopeFor: (value: string | null) => Record<string, string>
 }) {
   if (!episodes.length) {
     return (
@@ -449,7 +525,14 @@ function IncidentFeed({
                 ))}
               </ul>
             ) : null}
-            <IncidentLinks incident={episode.primary} dimension={dimension} focus={focus} bucketMs={bucketMs} onHighlight={onHighlight} />
+            <IncidentLinks
+              incident={episode.primary}
+              dimension={dimension}
+              focus={focus}
+              bucketMs={bucketMs}
+              onHighlight={onHighlight}
+              scopeFor={scopeFor}
+            />
           </div>
         </li>
       ))}
@@ -546,15 +629,67 @@ export function TransactionStory({
   window: TimeWindow | undefined
   refreshToken: number
 }) {
-  const [dimension, setDimension] = useState<TimelineDimension>('connector')
+  const [splitChoice, setSplitChoice] = useState<TimelineDimension>('connector')
+  const [srDimension, setSrDimension] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
-  const key = window ? [timelineUrl(range, window, dimension), refreshToken] as const : null
-  const timeline = useSWR<AnalyticsTransactionTimelineResponse>(key, ([url]: readonly [string, number]) => fetcher<AnalyticsTransactionTimelineResponse>(url), {
-    keepPreviousData: true,
-    revalidateOnFocus: false,
-  })
-  const data = timeline.data?.dimension === dimension ? timeline.data : undefined
+
+  // The dimensions the merchant's payments fell into, and which splits carry more than one value.
+  const options = useSWR<AnalyticsTimelineDimensionsResponse>(
+    window ? [dimensionsUrl(range, window), refreshToken] as const : null,
+    ([url]: readonly [string, number]) => fetcher<AnalyticsTimelineDimensionsResponse>(url),
+    { keepPreviousData: true, revalidateOnFocus: false },
+  )
+  const dimensionOptions = options.data?.dimensions ?? []
+  const selectedDimension: TimelineDimensionOption | undefined =
+    srDimension === null ? undefined : dimensionOptions.find((option) => option.value === srDimension)
+  // Without the options (still loading, or unavailable) every split stays on offer.
+  // Inside a dimension: connector, plus each component that has sibling dimensions to compare with.
+  const availableSplits: TimelineDimension[] = options.data
+    ? selectedDimension
+      ? ['connector', ...componentsWithSiblings(selectedDimension, dimensionOptions)]
+      : srDimension === null
+        ? options.data.splits
+        : ['connector']
+    : DIMENSION_OPTIONS.map((option) => option.value).filter((value) => value !== 'sr_dimension')
+  const dimension: TimelineDimension = availableSplits.includes(splitChoice) ? splitChoice : 'connector'
+  // Splitting a dimension by one of its components compares it with its siblings: every other
+  // component stays fixed (as filters) and the chosen one varies, so "DEBIT · MASTERCARD · USD"
+  // split by card network shows MASTERCARD, VISA and AMEX for DEBIT · USD.
+  const siblingMode = selectedDimension !== undefined && dimension !== 'connector'
+  const requestFilters = siblingMode && selectedDimension ? siblingFilters(selectedDimension, dimension) : {}
+  const requestSrDimension = siblingMode ? null : srDimension
+
+  const requestUrl = window ? timelineUrl(range, window, dimension, requestSrDimension, requestFilters) : null
+  const timeline = useSWR<AnalyticsTransactionTimelineResponse & { requestUrl: string }>(
+    requestUrl ? [requestUrl, refreshToken] as const : null,
+    ([url]: readonly [string, number]) =>
+      fetcher<AnalyticsTransactionTimelineResponse>(url).then((response) => ({ ...response, requestUrl: url })),
+    { keepPreviousData: true, revalidateOnFocus: false },
+  )
+  // Only the answer to the current request: the previous one is kept while the next loads.
+  const data = timeline.data && timeline.data.requestUrl === requestUrl ? timeline.data : undefined
   const dimensionMeta = DIMENSION_OPTIONS.find((option) => option.value === dimension) ?? DIMENSION_OPTIONS[0]
+  const splitItems = DIMENSION_OPTIONS.filter((option) => availableSplits.includes(option.value)).map((option) => ({
+    value: option.value,
+    label: option.label,
+  }))
+  const dimensionItems = [
+    { value: ALL_DIMENSIONS, label: 'All dimensions' },
+    ...dimensionOptions.map((option) => ({
+      value: option.value,
+      label: formatSrDimension(option.value),
+      title: `${option.payments.toLocaleString()} payments`,
+    })),
+  ]
+  /** Attributes to pin on audit links: the selected dimension's, or a dimension strip's own. */
+  const scopeFor = (value: string | null): Record<string, string> => {
+    if (siblingMode) return requestFilters
+    const strip = dimension === 'sr_dimension' && value !== null ? dimensionOptions.find((option) => option.value === value) : undefined
+    return { ...(selectedDimension?.fixed ?? {}), ...(strip?.fixed ?? {}) }
+  }
+  /** Start a sibling comparison focused on the selected dimension's own value. */
+  const focusOwnValue = (split: TimelineDimension, option: TimelineDimensionOption | undefined) =>
+    setFocus(option && split !== 'connector' ? option.fixed[split] ?? null : null)
 
   const computed = useMemo(() => {
     if (!data) return null
@@ -571,7 +706,22 @@ export function TransactionStory({
     return { values, focusValue, slice, allSeverity: worstSeverity(allSlice.buckets), strips, episodes }
   }, [data, dimension, focus])
 
-  const subject = computed?.focusValue != null ? `${dimensionMeta.label}: ${displayValue(computed.focusValue)}` : 'All payments'
+  const openNoun = DIMENSION_OPTIONS.find((option) => option.value === dimension)?.noun ?? dimension
+  const scopeLabel =
+    srDimension === null
+      ? 'All payments'
+      : siblingMode && selectedDimension
+        ? formatSrDimension(
+            srDimension
+              .split(', ')
+              .map((part) => (part === selectedDimension.fixed[dimension] ? `any ${openNoun}` : part))
+              .join(', '),
+          )
+        : formatSrDimension(srDimension)
+  const subject =
+    computed?.focusValue != null
+      ? `${srDimension === null ? '' : `${scopeLabel} · `}${dimensionMeta.label}: ${displayDimensionValue(dimension, computed.focusValue)}`
+      : scopeLabel
   const windowLabel = formatWindowLabel(range, range === 'custom' ? window : undefined)
 
   return (
@@ -585,15 +735,27 @@ export function TransactionStory({
                 Payments per interval, coloured by health.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {timeline.isValidating && data ? <Spinner size={14} /> : null}
+              {dimensionOptions.length > 0 ? (
+                <SelectMenu
+                  label="Dimension"
+                  items={dimensionItems}
+                  value={srDimension ?? ALL_DIMENSIONS}
+                  onSelect={(next) => {
+                    const chosen = next === ALL_DIMENSIONS ? null : next
+                    setSrDimension(chosen)
+                    focusOwnValue(splitChoice, dimensionOptions.find((option) => option.value === chosen))
+                  }}
+                />
+              ) : null}
               <SelectMenu
                 label="Split by"
-                items={DIMENSION_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
+                items={splitItems}
                 value={dimension}
                 onSelect={(next) => {
-                  setDimension(next)
-                  setFocus(null)
+                  setSplitChoice(next)
+                  focusOwnValue(next, selectedDimension)
                 }}
               />
             </div>
@@ -620,7 +782,7 @@ export function TransactionStory({
                     onClick={() => setFocus(strip.value)}
                     severity={worstSeverity(strip.story.buckets)}
                   >
-                    {displayValue(strip.value)}
+                    {displayDimensionValue(dimension, strip.value)}
                     <span className={`ml-1.5 tabular-nums ${MUTED}`}>{formatRate(strip.authRate)}</span>
                   </FocusChip>
                 ))}
@@ -656,7 +818,7 @@ export function TransactionStory({
               {computed.strips.map((strip) => (
                 <DimensionStrip
                   key={strip.value}
-                  label={displayValue(strip.value)}
+                  label={displayDimensionValue(dimension, strip.value)}
                   story={strip.story}
                   selected={computed.focusValue === strip.value}
                   onSelect={() => setFocus(computed.focusValue === strip.value ? null : strip.value)}
@@ -684,6 +846,7 @@ export function TransactionStory({
                 bucketMs={data!.bucket_ms}
                 focus={computed.focusValue}
                 onHighlight={(value) => setFocus(value)}
+                scopeFor={scopeFor}
               />
             </CardBody>
           </Card>

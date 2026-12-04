@@ -115,11 +115,22 @@ export const DIMENSION_OPTIONS: { value: TimelineDimension; label: string; noun:
   { value: 'country', label: 'Country', noun: 'country' },
   { value: 'auth_type', label: 'Authentication type', noun: 'authentication type' },
   { value: 'card_is_in', label: 'Card BIN', noun: 'card BIN' },
+  { value: 'sr_dimension', label: 'Dimension', noun: 'dimension' },
 ]
 
 const UNKNOWN_VALUE_LABEL = 'Not provided'
 export function displayValue(value: string) {
   return value === '' ? UNKNOWN_VALUE_LABEL : value
+}
+
+/** An SR dimension as a short label: `ORDER_PAYMENT, CREDIT, CARD, VISA` → `ORDER_PAYMENT · CREDIT · CARD · VISA`. */
+export function formatSrDimension(value: string) {
+  return value === '' ? 'No dimension recorded' : value.split(', ').join(' · ')
+}
+
+/** A value of `dimension` as the page shows it. */
+export function displayDimensionValue(dimension: TimelineDimension, value: string) {
+  return dimension === 'sr_dimension' ? formatSrDimension(value) : displayValue(value)
 }
 
 // Thresholds, in percentage points below the usual approval rate.
@@ -479,7 +490,7 @@ export function buildSliceStory(
           severity,
           value,
           payments: perBucketValue.get(bucketMs)?.get(value)?.failure ?? 0,
-          title: `${displayValue(value)} down to ${pct(segmentRate)}`,
+          title: `${displayDimensionValue(dimension, value)} down to ${pct(segmentRate)}`,
           detail: `Usually ${pct(baseline)}${reason ? ` · ${reason.reason}` : ''}${pooledNote(segment.buckets)}`,
         })
       }

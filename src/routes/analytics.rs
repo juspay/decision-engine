@@ -10,8 +10,9 @@ use crate::analytics::{
     payment_audit_filter_options as fetch_payment_audit_filter_options,
     preview_trace as fetch_preview_trace, routing_events as fetch_routing_events,
     routing_stats as fetch_routing_stats, transaction_timeline as fetch_transaction_timeline,
-    AnalyticsQuery, AuthBandSpec, ExperimentResultsQuery, ExperimentTransactionsQuery,
-    PaymentAuditQuery, RoutingEventsQuery,
+    transaction_timeline_dimensions as fetch_transaction_timeline_dimensions, AnalyticsQuery,
+    AuthBandSpec, ExperimentResultsQuery, ExperimentTransactionsQuery, PaymentAuditQuery,
+    RoutingEventsQuery,
 };
 use crate::custom_extractors::{AuthenticatedAnalyticsContext, Json, TenantStateResolver};
 use crate::error;
@@ -57,6 +58,8 @@ pub struct AnalyticsQueryParams {
     pub payment_fields: Option<String>,
     /// Transaction timeline only: the attribute to split payments by (default `connector`).
     pub dimension: Option<String>,
+    /// Transaction timeline only: narrow to the payments decided in this SR dimension.
+    pub sr_dimension: Option<String>,
 }
 
 fn analytics_query_from_params(
@@ -142,6 +145,10 @@ pub fn serve() -> axum::Router<Arc<crate::tenant::GlobalAppState>> {
         .route("/routing-stats", metered!(get, routing_stats))
         .route("/cost-savings", metered!(get, cost_savings))
         .route("/transaction-timeline", metered!(get, transaction_timeline))
+        .route(
+            "/transaction-timeline/dimensions",
+            metered!(get, transaction_timeline_dimensions),
+        )
         .route("/routing-events", metered!(get, routing_events))
         .route("/log-summaries", metered!(get, log_summaries))
         .route("/payment-audit", metered!(get, payment_audit))
@@ -229,12 +236,31 @@ pub async fn transaction_timeline(
 > {
     let dimension = crate::analytics::TimelineDimension::from_query(params.dimension.as_deref())
         .ok_or(error::ApiError::ValidationError(
-            "dimension must be one of connector, payment_method_type, payment_method, \
-             card_network, card_is_in, currency, country, auth_type",
+            "dimension must be one of connector, sr_dimension, payment_method_type, \
+             payment_method, card_network, card_is_in, currency, country, auth_type",
         ))?;
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
+    let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
     Ok(Json(
-        fetch_transaction_timeline(&state, &query, dimension).await?,
+        fetch_transaction_timeline(&state, &query, dimension, sr_dimension).await?,
+    ))
+}
+
+/// The SR dimensions the merchant's payments were decided in over the window, and which splits
+/// carry more than one value, so the transaction story only offers what the merchant uses.
+pub async fn transaction_timeline_dimensions(
+    TenantStateResolver(state): TenantStateResolver,
+    AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
+    Query(params): Query<AnalyticsQueryParams>,
+) -> Result<
+    Json<crate::analytics::AnalyticsTimelineDimensionsResponse>,
+    error::ContainerError<error::ApiError>,
+> {
+    let merchant = crate::auth::session_merchant(Some(&auth_context))
+        .ok_or(error::ApiError::ValidationError("missing merchant"))?;
+    let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
+    Ok(Json(
+        fetch_transaction_timeline_dimensions(&state, &merchant, &query).await?,
     ))
 }
 

@@ -76,7 +76,7 @@ export function SelectMenu<Value extends string>({
         <div
           role="menu"
           aria-label={label}
-          className="absolute left-0 top-[calc(100%+8px)] z-[90] w-max min-w-full max-w-[320px] overflow-hidden rounded-2xl border border-slate-200 bg-white/95 p-1 shadow-[0_24px_70px_-34px_rgba(15,23,42,0.48)] backdrop-blur dark:border-[#2a303a] dark:bg-[#11151d]/95 dark:shadow-[0_24px_70px_-34px_rgba(0,0,0,0.72)]"
+          className="absolute left-0 top-[calc(100%+8px)] z-[90] w-max min-w-full max-w-[420px] max-h-[min(60vh,420px)] overflow-y-auto rounded-2xl border border-slate-200 bg-white/95 p-1 shadow-[0_24px_70px_-34px_rgba(15,23,42,0.48)] backdrop-blur dark:border-[#2a303a] dark:bg-[#11151d]/95 dark:shadow-[0_24px_70px_-34px_rgba(0,0,0,0.72)]"
         >
           {items.map((item) => {
             const active = item.value === value

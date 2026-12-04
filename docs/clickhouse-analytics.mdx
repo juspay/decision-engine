@@ -137,6 +137,8 @@ Analytics reads attach these per-query settings so a shared ClickHouse is not pu
 | `join_algorithm` | `partial_merge` | reads that join per-payment subqueries (transaction timeline, A/B test results) |
 | `max_bytes_in_join` | `20000000` | the same joins; past it the join spills to disk |
 
+`analytics_domain_events.sr_dimension` is a `MATERIALIZED` column copied from `details` at insert: decisions write the SR dimension they scored in (`routing_dimension`), and the transaction story filters and lists dimensions on it without reading `details`. Parts written before the column existed compute it from `details` when read, which costs as much as parsing `details`; after adding the column on a populated table, run `ALTER TABLE analytics_domain_events MATERIALIZE COLUMN sr_dimension` once so old parts store it too.
+
 A user whose profile has `readonly=1` refuses per-query settings, so Decision Engine sends none (it logs a warning at startup). Put the same values on that user's server-side profile instead; without the join settings, those joins hold one in-memory row per payment in the window.
 
 ## Retention

@@ -30,7 +30,8 @@ export TENANT_HEADER="x-tenant-id: public"
 - Method and path: `GET /analytics/transaction-timeline`
 - Parameters:
   - `x-tenant-id` (header, required, string) — see [Environment setup](https://github.com/juspay/decision-engine/blob/main/docs/api-refs/api-ref.mdx#environment-setup).
-  - `dimension` (query, required, string) — one of `connector`, `payment_method_type`, `payment_method`, `card_network`, `card_is_in`, `currency`, `country`, `auth_type`.
+  - `dimension` (query, required, string) — one of `connector`, `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `card_is_in`, `currency`, `country`, `auth_type`.
+  - `sr_dimension` (query, optional, string) — only payments decided in this SR dimension, as `GET /analytics/transaction-timeline/dimensions` lists it (e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`).
   - `range` (query, optional, string)
   - `start_ms` (query, optional, integer)
   - `end_ms` (query, optional, integer)
@@ -58,6 +59,7 @@ curl "$BASE_URL/analytics/transaction-timeline?range=1h&dimension=card_network" 
   "merchant_id": "merchant_e6c15dc38b30",
   "range": "1h",
   "dimension": "card_network",
+  "sr_dimension": null,
   "start_ms": 1796308916867,
   "end_ms": 1796312516867,
   "bucket_ms": 120000,
@@ -96,6 +98,7 @@ An unknown `dimension` is rejected:
 - `approaches` is the routing approach per bucket and value; the dashboard uses it to spot fallback routing.
 - `api_errors` counts rejected routing and feedback calls per bucket, by route and error.
 - With ClickHouse disabled the endpoint returns an error rather than an empty timeline.
+- `GET /analytics/transaction-timeline/dimensions` lists the SR dimensions with payments in the window and the splits worth offering (attributes with more than one value). Narrow with `sr_dimension` and split by `connector` to tell a dimension failing on one connector from one failing everywhere. See [Analytics Endpoints](https://github.com/juspay/decision-engine/blob/main/docs/api-refs/analytics-endpoints.mdx#transaction-timeline-dimensions).
 
 ## Related
 

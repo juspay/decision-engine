@@ -169,6 +169,7 @@ pub async fn transaction_timeline(
     _state: &crate::app::TenantAppState,
     query: &AnalyticsQuery,
     dimension: crate::analytics::models::TimelineDimension,
+    sr_dimension: Option<&str>,
 ) -> Result<crate::analytics::models::AnalyticsTransactionTimelineResponse, error::ApiError> {
     let global_state = crate::app::APP_STATE
         .get()
@@ -176,7 +177,32 @@ pub async fn transaction_timeline(
     global_state
         .analytics_runtime
         .read_store()
-        .transaction_timeline(query, dimension)
+        .transaction_timeline(query, dimension, sr_dimension)
+        .await
+}
+
+/// The SR dimensions the merchant's payments fell into, with the fields its SR dimension config
+/// adds. An unreadable config lists no fields rather than failing the page.
+pub async fn transaction_timeline_dimensions(
+    _state: &crate::app::TenantAppState,
+    merchant: &crate::auth::AuthorizedMerchant,
+    query: &AnalyticsQuery,
+) -> Result<crate::analytics::models::AnalyticsTimelineDimensionsResponse, error::ApiError> {
+    let configured_fields = crate::types::service_configuration::get::<
+        crate::types::service_configuration::SrDimensions,
+    >(merchant)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|config| config.paymentInfo.fields)
+    .unwrap_or_default();
+    let global_state = crate::app::APP_STATE
+        .get()
+        .ok_or(error::ApiError::DatabaseError)?;
+    global_state
+        .analytics_runtime
+        .read_store()
+        .transaction_timeline_dimensions(query, configured_fields)
         .await
 }
 
