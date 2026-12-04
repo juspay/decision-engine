@@ -34,53 +34,34 @@ async fn set_to_memory_cache(prefixed_key: &str, value: &str, ttl_seconds: Optio
 
 async fn get_from_redis_cache(prefixed_key: &str) -> Result<String, String> {
     let app_state = get_tenant_app_state().await;
-    let timeout = app_state.config.cache_config.redis_timeout();
-    match tokio::time::timeout(timeout, app_state.redis_conn.get_key_string(prefixed_key)).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => Err(format!("Redis cache get failed: {:?}", e)),
-        Err(_) => {
-            logger::warn!(
-                tag = "redis_cache_timeout",
-                action = "get",
-                timeout_ms = timeout.as_millis() as u64,
-                "Redis cache get timed out for key: {}",
-                prefixed_key
-            );
-            Err("Redis cache get timed out".to_string())
-        }
-    }
+    app_state
+        .redis_conn
+        .get_key_string(prefixed_key)
+        .await
+        .map_err(|e| format!("Redis cache get failed: {:?}", e))
 }
 
 async fn set_to_redis_cache(prefixed_key: &str, value: &str, ttl_seconds: i64) {
     let app_state = get_tenant_app_state().await;
-    let timeout = app_state.config.cache_config.redis_timeout();
-    let write = app_state.redis_conn.setx(
-        prefixed_key,
-        value,
-        ttl_seconds,
-        None,
-        RedisDataStruct::STRING,
-    );
-    match tokio::time::timeout(timeout, write).await {
-        Ok(Ok(_)) => {}
-        Err(_) => {
-            crate::logger::warn!(
-                tag = "redis_cache_timeout",
-                action = "set",
-                timeout_ms = timeout.as_millis() as u64,
-                "Redis cache write timed out for key: {}",
-                prefixed_key
-            );
-        }
-        Ok(Err(e)) => {
-            crate::logger::warn!(
-                tag = "redis_cache_write_failed",
-                action = "redis_cache_write_failed",
-                "Failed to write Redis cache for key: {}, error: {:?}",
-                prefixed_key,
-                e
-            );
-        }
+    // A failed write is skipped; the next miss writes it again.
+    if let Err(e) = app_state
+        .redis_conn
+        .setx(
+            prefixed_key,
+            value,
+            ttl_seconds,
+            None,
+            RedisDataStruct::STRING,
+        )
+        .await
+    {
+        crate::logger::warn!(
+            tag = "redis_cache_write_failed",
+            action = "redis_cache_write_failed",
+            "Failed to write Redis cache for key: {}, error: {:?}",
+            prefixed_key,
+            e
+        );
     }
 }
 

@@ -51,24 +51,10 @@ pub fn log_connection_events(pool: &redis_interface::RedisConnectionPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redis::test_support::start_redis;
     use fred::interfaces::KeysInterface;
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
-
-    fn start_redis(port: u16) -> Result<Child, String> {
-        Command::new("redis-server")
-            .args([
-                "--port",
-                &port.to_string(),
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-            ])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .map_err(|error| format!("could not start redis-server: {error}"))
-    }
 
     fn signal(child: &Child, signal: &str) -> Result<(), String> {
         Command::new("kill")

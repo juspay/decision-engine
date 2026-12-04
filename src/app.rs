@@ -241,6 +241,7 @@ impl TenantAppState {
             redis_conn: Arc::new(RedisConnectionWrapper::new(
                 redis_conn,
                 global_config.compression_filepath.clone(),
+                global_config.cache_config.redis_timeout(),
             )),
             api_client,
             config: tenant_config,

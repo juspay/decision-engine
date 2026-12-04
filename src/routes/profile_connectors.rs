@@ -184,12 +184,16 @@ pub async fn transform_fallback(
 ) -> Result<(), ContainerError<EuclidErrors>> {
     if request.fallback_output.is_some() {
         let state = get_tenant_app_state().await;
+        // Without a snapshot from Redis the request's fallback connectors stand unfiltered.
         let bytes: Vec<u8> = state
             .redis_conn
             .commands()
             .get_key(&redis_key(&request.created_by).into())
             .await
-            .map_err(|_| EuclidErrors::StorageError)?;
+            .unwrap_or_else(|error| {
+                crate::logger::warn!(error = ?error, "Connector snapshot unreadable");
+                Vec::new()
+            });
         if !bytes.is_empty() {
             let snapshot: Vec<ConnectorEligibility> =
                 serde_json::from_slice(&bytes).map_err(|_| EuclidErrors::StorageError)?;

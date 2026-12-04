@@ -112,10 +112,22 @@ Controls rate limiting on the delete APIs. `request_count` requests allowed per 
 service_config_redis_prefix = "DE_service_config_"
 service_config_ttl = 300    # Redis TTL for service config entries, in seconds
 invalidation_channel = "decision_engine_invalidate"  # optional, this is the default
-redis_timeout_ms = 300      # optional, this is the default
+redis_timeout_ms = 150      # optional, this is the default
 ```
 
-`redis_timeout_ms` caps how long a service-config lookup waits on Redis. A read that runs past it is treated as a cache miss and served from the database, so one stalled Redis connection does not hold a routing request until `server.routing_request_timeout_ms` answers it with `504`. A write that runs past it is skipped and logged; the value is written again on the next miss.
+`redis_timeout_ms` is the client's timeout for every Redis command. A command past it fails like any Redis error, so a stalled connection cannot turn a request into a `504`. It replaces `redis.default_command_timeout`. During an outage a request waits this long for each of its Redis calls in turn (up to about 8 for a merchant with a rule, an A/B experiment and every feature on), so keep that total under `server.routing_request_timeout_ms`. Each caller keeps its usual fallback:
+
+| Call | Fallback |
+|---|---|
+| Service config, routing rule, experiment slot, card brand, token BIN | Read from the database |
+| Cache writes and deletes | Skipped; rewritten on the next miss |
+| API-key cache read | Checked in the database |
+| JWT denylist check | Session refused |
+| Profile connector snapshot | Request's fallback connectors used unfiltered |
+| Scoring context write (`/decide-gateway`) | Skipped; the payment's score update finds no context |
+| A/B routed-payment record | Skipped; the outcome is not counted |
+| Volume-commitment plan | Payment not steered |
+| Hypersense token | Fresh token requested; not cached |
 
 #### Cross-pod cache invalidation
 
