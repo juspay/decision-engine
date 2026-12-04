@@ -34,11 +34,10 @@ impl IntoResponse for ErrorResponse {
             }),
             "Routing request failed"
         );
-        // `status` carries the HTTP code. A client error (4xx) is answered with that code; anything
-        // else is answered 400, which is what every decider error has always been answered with.
+        // `status` is the HTTP code when it is a 4xx or 503 (scores unavailable); otherwise 400.
         let status = StatusCode::from_bytes(self.status.as_bytes())
             .ok()
-            .filter(StatusCode::is_client_error)
+            .filter(|status| status.is_client_error() || *status == StatusCode::SERVICE_UNAVAILABLE)
             .unwrap_or(StatusCode::BAD_REQUEST);
         (status, Json(self)).into_response()
     }

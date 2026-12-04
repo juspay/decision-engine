@@ -567,7 +567,10 @@ pub async fn run_decider_flow(
                 None,
                 None,
             )
-            .await;
+            .await
+            .map_err(|_| {
+                T::ErrorResponse::scores_unavailable(decider_flow.writer.is_dynamic_mga_enabled)
+            })?;
 
             logger::info!(
                 tag = "GW_Scoring",
