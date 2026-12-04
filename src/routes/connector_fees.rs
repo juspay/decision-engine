@@ -51,8 +51,8 @@ pub async fn list_connector_fees(
 
     // Three sources, each keyed by lowercase connector: the fitted-model blend, manual overrides,
     // and configured credentials (for the account label + a "configured but no data yet" state).
-    // Surface a ClickHouse failure as a 500 with its message — swallowing it would look like a
-    // merchant with no fitted models rather than a broken query.
+    // A ClickHouse failure is a 500 rather than an empty list, so a broken query never looks like
+    // a merchant with no fitted models. The detail is logged, not returned
     let model: HashMap<String, ConnectorBlend> = blended::by_connector(&cfg, &merchant_id)
         .await
         .map_err(RouteError::internal)?;

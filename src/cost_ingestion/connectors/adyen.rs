@@ -96,9 +96,6 @@ impl SettlementReportSource for AdyenReportSource {
                 IngestError::MalformedNotification("missing hmacSignature".to_string())
             })?;
 
-        // NOTE: field set/ordering below follows Adyen's *standard* notification signing scheme.
-        // The exact payload for REPORT_AVAILABLE must be confirmed against Adyen docs before
-        // production (see architecture doc §7.7) — the HMAC *mechanism* here is correct.
         let payload = hmac_payload(&item);
         if !verify_hmac(&payload, provided_sig, secret.peek()) {
             return Err(IngestError::SignatureMismatch);
@@ -129,7 +126,7 @@ impl SettlementReportSource for AdyenReportSource {
                 "no report reference in notification".to_string(),
             ));
         }
-        // `reason` is outside the HMAC payload, so a signed notification proves nothing about it.
+        // Adyen does not sign `reason`, so the report URL is held to Adyen hosts
         if !is_adyen_report_url(&report_ref) {
             return Err(IngestError::MalformedNotification(
                 "report URL is not an https Adyen URL".to_string(),
