@@ -123,11 +123,14 @@ redis_timeout_ms = 150      # optional, this is the default
 | Cache writes and deletes | Skipped; rewritten on the next miss. A value a read found in the database is written to Redis in the background, so a read waits for Redis once per key |
 | API-key cache read | Checked in the database |
 | JWT denylist check | Session refused |
+| Routing scores (SR v3, elimination, SR v2 defaults and metric entries) | Decision refused ([details](#when-routing-scores-are-unavailable)) |
 | Profile connector snapshot | Request's fallback connectors used unfiltered |
 | Scoring context write (`/decide-gateway`) | Skipped; the payment's score update finds no context |
 | A/B routed-payment record | Skipped; the outcome is not counted |
 | Volume-commitment plan | Payment not steered |
 | Hypersense token | Fresh token requested; not cached |
+
+The first score read that fails ends scoring: the error is returned up to the decider, so no further score reads run and no score is cached or written from a default.
 
 #### Cross-pod cache invalidation
 
@@ -252,6 +255,20 @@ unresponsive_check_interval = 1  # seconds between those checks
 These are the shipped values. A connection that waits more than `unresponsive_timeout` seconds for a reply is closed and reopened, and reconnects keep retrying every `reconnect_delay` milliseconds until Redis answers. Point `host` at the primary endpoint's DNS name, so a reconnect after a failover reaches the new primary. With a limited `reconnect_max_attempts`, a connection that runs out of attempts stays closed until the process restarts.
 
 Each pooled connection logs its errors, unresponsive periods and reconnects under the tag `redis_connection`.
+
+#### When routing scores are unavailable
+
+Routing scores live only in Redis. A score read has three outcomes:
+
+| Outcome | Routing |
+|---|---|
+| Score present | Used |
+| Key absent | Default score (no history yet; SR v3 uses 1.0) |
+| Redis error or timeout | Decision refused |
+
+A refused decision returns `503` with `error_code` `scores_unavailable` and `error_info.code` `SCORES_UNAVAILABLE`; the caller routes with its own fallback. Only score reads refuse a decision; other Redis reads keep the fallbacks above. `/decide` instead falls back to the rule's connectors when it has them. Logs: `redis_score_unavailable` for refusals, `redis_score_undecodable` for a stored score that does not decode (treated as absent).
+
+A Redis that lost its data looks like every score is absent, so routing runs on default scores with no error. Alert on the Redis key count and evictions to catch it.
 
 ### Auth
 

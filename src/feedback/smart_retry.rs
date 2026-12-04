@@ -146,6 +146,8 @@ impl<'a> RetryConnectors<'a> {
                         key,
                     )
                     .await
+                    // Ranks as a gateway without history.
+                    .unwrap_or(1.0)
                 }
                 None => 1.0,
             };

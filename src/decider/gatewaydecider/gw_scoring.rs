@@ -13,8 +13,8 @@
 use crate::app::get_tenant_app_state;
 use crate::decider::gatewaydecider::gw_filter::{getGws, setGws};
 use crate::decider::gatewaydecider::types::{
-    toListOfGatewayScore, ConfigSource, DeciderFlow, DeciderScoringName, FilterLevel,
-    GatewayDeciderApproach, GatewayScoreMap, SRMetricLogData, SrRoutingDimensions,
+    toListOfGatewayScore, ConfigSource, DeciderFlow, DeciderScoringName, EliminationV2Inputs,
+    FilterLevel, GatewayDeciderApproach, GatewayScoreMap, SRMetricLogData, SrRoutingDimensions,
 };
 use crate::feedback::constants::kvRedis;
 use crate::feedback::gateway_scoring_service::MetricEntry;
@@ -22,6 +22,7 @@ use crate::logger;
 use crate::merchant_config_util::{
     isMerchantEnabledForPaymentFlows, isPaymentFlowEnabledWithHierarchyCheckCached,
 };
+use crate::redis::commands::ScoreRead;
 use crate::redis::types::ServiceConfigKey;
 use crate::types::gateway_routing_input::{
     EliminationLevel, EliminationSuccessRateInput, GatewayScore,
@@ -190,7 +191,7 @@ pub async fn scoring_flow(
     ranking_algorithm: Option<RankingAlgorithm>,
     elimination_enabled: Option<bool>,
     functional_preferred_connector: Option<String>,
-) -> GatewayScoreMap {
+) -> ScoreRead<GatewayScoreMap> {
     let merchant = decider_flow.get().dpMerchantAccount.clone();
     let txn_detail = decider_flow.get().dpTxnDetail.clone();
     let txn_card_info = decider_flow.get().dpTxnCardInfo.clone();
@@ -214,7 +215,7 @@ pub async fn scoring_flow(
             gateway_scoring_data,
             elimination_enabled,
         )
-        .await;
+        .await?;
         logger::debug!(
             tag="scoringFlow",
             action = "scoringFlow",
@@ -357,7 +358,7 @@ pub async fn scoring_flow(
                     pm_str,
                     gateway_scoring_data.clone(),
                 )
-                .await;
+                .await?;
 
                 let initial_sr_gw_scores = if should_explore {
                     create_score_map(functional_gateways.clone())
@@ -517,9 +518,9 @@ pub async fn scoring_flow(
             gateway_scoring_data.clone(),
             elimination_enabled,
         )
-        .await;
+        .await?;
     }
-    log_final_gateways_scoring(decider_flow)
+    Ok(log_final_gateways_scoring(decider_flow))
 }
 
 pub async fn get_cached_scores_based_on_srv3(
@@ -528,7 +529,7 @@ pub async fn get_cached_scores_based_on_srv3(
     default_srv3_input_config: Option<SrV3InputConfig>,
     pm: String,
     gateway_scoring_data: GatewayScoringData,
-) -> GatewayScoreMap {
+) -> ScoreRead<GatewayScoreMap> {
     let merchant = decider_flow.get().dpMerchantAccount.clone();
     let pmt = decider_flow
         .get()
@@ -620,17 +621,17 @@ pub async fn get_cached_scores_based_on_srv3(
         sr_gateway_redis_key_map.get(gw).map(|key| {
             let gw = gw.clone();
             async move {
-                (
+                Ok((
                     gw,
-                    get_cached_score_from_redis(merchant_bucket_size, key).await,
-                )
+                    get_cached_score_from_redis(merchant_bucket_size, key).await?,
+                ))
             }
         })
     });
     let score_map: GatewayScoreMap = futures::future::join_all(score_futures)
         .await
         .into_iter()
-        .collect();
+        .collect::<ScoreRead<_>>()?;
     logger::debug!(
         tag = "get_cached_scores_based_on_srv3",
         action = "get_cached_scores_based_on_srv3",
@@ -833,7 +834,7 @@ pub async fn get_cached_scores_based_on_srv3(
         "SR_SELECTION_V3_EVALUATION_FINAL".to_string(),
     )
     .await;
-    final_score_map_after_distribution
+    Ok(final_score_map_after_distribution)
 }
 
 pub fn sample_from_binomial_distribution(
@@ -1018,20 +1019,18 @@ pub async fn reset_gateway_for_sr_v3(
     .await
 }
 
-pub async fn get_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> f64 {
+pub async fn get_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> ScoreRead<f64> {
     let queue_key = format!("{}{}", redis_key, "_}queue");
     let score_key = format!("{}{}", redis_key, "_}score");
     let app_state = get_tenant_app_state().await;
     let bucket_size = bucket_size.max(1);
     let queue_window = app_state
         .redis_conn
-        .get_list_range(&queue_key, 0, i64::from(bucket_size - 1))
-        .await
-        .ok()
-        .filter(|values| !values.is_empty());
+        .get_score_window(&queue_key, i64::from(bucket_size))
+        .await?;
 
-    if let Some(values) = queue_window {
-        let parsed_scores: Vec<f64> = values
+    if !queue_window.is_empty() {
+        let parsed_scores: Vec<f64> = queue_window
             .iter()
             .filter_map(|value| value.parse::<f64>().ok())
             .collect();
@@ -1047,14 +1046,14 @@ pub async fn get_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> f64
                 queue_key,
                 parsed_scores.len()
             );
-            return score;
+            return Ok(score);
         }
     }
 
     let success_count = app_state
         .redis_conn
-        .get_key::<i32>(&score_key, "sr_v3_score_key")
-        .await
+        .get_score::<i32>(&score_key)
+        .await?
         .unwrap_or(bucket_size);
     logger::info!(
         tag = "get_score_from_redis",
@@ -1063,7 +1062,7 @@ pub async fn get_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> f64
         success_count,
         score_key
     );
-    (success_count as f64 / bucket_size as f64).clamp(0.0, 1.0)
+    Ok((success_count as f64 / bucket_size as f64).clamp(0.0, 1.0))
 }
 
 /// Cached variant of `get_score_from_redis` for the routing hot-path.
@@ -1074,7 +1073,7 @@ pub async fn get_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> f64
 ///
 /// The analytics snapshot caller (`gateway_scoring_service.rs`) uses
 /// `get_score_from_redis` directly and intentionally bypasses this cache.
-async fn get_cached_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> f64 {
+async fn get_cached_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> ScoreRead<f64> {
     let cache_key = format!("{}:{}", redis_key, bucket_size);
     if let Some(cached) = crate::redis::mem_cache::SR_SCORE_CACHE.get(&cache_key) {
         logger::debug!(
@@ -1083,11 +1082,11 @@ async fn get_cached_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> 
             "SR score cache hit for redis_key {:?}",
             redis_key
         );
-        return cached;
+        return Ok(cached);
     }
-    let score = get_score_from_redis(bucket_size, redis_key).await;
+    let score = get_score_from_redis(bucket_size, redis_key).await?;
     crate::redis::mem_cache::SR_SCORE_CACHE.store(cache_key, score);
-    score
+    Ok(score)
 }
 
 pub fn create_score_map(gateways: Vec<String>) -> GatewayScoreMap {
@@ -1433,75 +1432,8 @@ pub async fn get_global_gateway_score(
     redis_key: String,
     max_count: Option<i64>,
     score_threshold: Option<f64>,
-) -> Option<(Vec<GlobalScoreLog>, f64)> {
-    if let (Some(max_count), Some(score_threshold)) = (max_count, score_threshold) {
-        let app_state = get_tenant_app_state().await;
-        // let m_value: Option<GlobalGatewayScore> = app_state
-        //     .redis_conn
-        //     .get_key(&redis_key, "global_gateway_score_key")
-        //     .await
-        //     .inspect_err(|err| logger::error!("get_global_gateway_score get_key_error: {:?}", err))
-        //     .unwrap_or(None);
-        let m_value: Option<GlobalGatewayScore> = app_state
-            .redis_conn
-            .get_key::<GlobalGatewayScore>(&redis_key, "global_gateway_score_key")
-            .await
-            .inspect_err(|err| logger::error!("get_global_gateway_score get_key_error: {:?}", err))
-            .ok();
-        logger::info!(
-            tag = "getGlobalGatewayScore",
-            action = "getGlobalGatewayScore",
-            "Fetched GlobalGatewayScore for key {:?}: {:?}",
-            redis_key,
-            m_value.clone()
-        );
-        match m_value {
-            None => {
-                logger::info!(
-                    tag = "getGlobalGatewayScore",
-                    action = "getGlobalGatewayScore",
-                    "No GlobalGatewayScore found for key {:?}",
-                    redis_key
-                );
-                None
-            }
-            Some(global_gateway_score) => {
-                let sorted_filtered_merchants: Vec<GlobalScore> = global_gateway_score
-                    .merchants
-                    .iter()
-                    .take(max_count as usize)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let should_penalize = sorted_filtered_merchants.len() >= max_count as usize
-                    && sorted_filtered_merchants
-                        .iter()
-                        .all(|x| x.score < score_threshold);
-                let filtered_merchants: Vec<GlobalScoreLog> = sorted_filtered_merchants
-                    .clone()
-                    .into_iter()
-                    .map(|gs| mk_gsl(gs, score_threshold, max_count))
-                    .collect();
-                logger::info!(
-                    tag = "getGlobalGatewayScore",
-                    action = "getGlobalGatewayScore",
-                    "Filtered merchants for key {:?}: {:?} : {:?} : {:?} : {:?}",
-                    redis_key,
-                    global_gateway_score,
-                    sorted_filtered_merchants,
-                    should_penalize.clone(),
-                    filtered_merchants.clone()
-                );
-                Some((
-                    filtered_merchants,
-                    if should_penalize {
-                        score_threshold - 0.1
-                    } else {
-                        score_threshold
-                    },
-                ))
-            }
-        }
-    } else {
+) -> ScoreRead<Option<(Vec<GlobalScoreLog>, f64)>> {
+    let (Some(max_count), Some(score_threshold)) = (max_count, score_threshold) else {
         logger::info!(
             tag = "getGlobalGatewayScore",
             action = "getGlobalGatewayScore",
@@ -1509,8 +1441,62 @@ pub async fn get_global_gateway_score(
             max_count,
             score_threshold
         );
-        None
-    }
+        return Ok(None);
+    };
+    let app_state = get_tenant_app_state().await;
+    let m_value: Option<GlobalGatewayScore> = app_state
+        .redis_conn
+        .get_score::<GlobalGatewayScore>(&redis_key)
+        .await?;
+    logger::info!(
+        tag = "getGlobalGatewayScore",
+        action = "getGlobalGatewayScore",
+        "Fetched GlobalGatewayScore for key {:?}: {:?}",
+        redis_key,
+        m_value.clone()
+    );
+    let Some(global_gateway_score) = m_value else {
+        logger::info!(
+            tag = "getGlobalGatewayScore",
+            action = "getGlobalGatewayScore",
+            "No GlobalGatewayScore found for key {:?}",
+            redis_key
+        );
+        return Ok(None);
+    };
+    let sorted_filtered_merchants: Vec<GlobalScore> = global_gateway_score
+        .merchants
+        .iter()
+        .take(max_count as usize)
+        .cloned()
+        .collect::<Vec<_>>();
+    let should_penalize = sorted_filtered_merchants.len() >= max_count as usize
+        && sorted_filtered_merchants
+            .iter()
+            .all(|x| x.score < score_threshold);
+    let filtered_merchants: Vec<GlobalScoreLog> = sorted_filtered_merchants
+        .clone()
+        .into_iter()
+        .map(|gs| mk_gsl(gs, score_threshold, max_count))
+        .collect();
+    logger::info!(
+        tag = "getGlobalGatewayScore",
+        action = "getGlobalGatewayScore",
+        "Filtered merchants for key {:?}: {:?} : {:?} : {:?} : {:?}",
+        redis_key,
+        global_gateway_score,
+        sorted_filtered_merchants,
+        should_penalize.clone(),
+        filtered_merchants.clone()
+    );
+    Ok(Some((
+        filtered_merchants,
+        if should_penalize {
+            score_threshold - 0.1
+        } else {
+            score_threshold
+        },
+    )))
 }
 
 fn mk_gsl(gs: GlobalScore, score_threshold: f64, max_count: i64) -> GlobalScoreLog {
@@ -1590,7 +1576,7 @@ pub fn get_gateway_wise_routing_inputs_for_global_sr(
 pub async fn get_global_elimination_gateway_score(
     gateway_key_map: GatewayRedisKeyMap,
     gsri: GatewayWiseSuccessRateBasedRoutingInput,
-) -> Option<(Vec<GlobalScoreLog>, f64)> {
+) -> ScoreRead<Option<(Vec<GlobalScoreLog>, f64)>> {
     if gsri.eliminationLevel != Some(ETGRI::EliminationLevel::None) {
         let redis_key = gateway_key_map
             .get(&gsri.gateway.to_string())
@@ -1616,7 +1602,7 @@ pub async fn get_global_elimination_gateway_score(
             "Elimination Level is None for Gateway {:?}",
             gsri
         );
-        None
+        Ok(None)
     }
 }
 
@@ -1625,11 +1611,11 @@ pub async fn update_gateway_score_based_on_global_success_rate(
     merchant_wise_global_routing_input: Option<ETGRI::GatewaySuccessRateBasedRoutingInput>,
     global_success_rate_based_routing_input: Option<ETGRI::GatewaySuccessRateBasedRoutingInput>,
     gateway_scoring_data: GatewayScoringData,
-) -> (
+) -> ScoreRead<(
     GatewayScoreMap,
     Option<Vec<GatewayWiseSuccessRateBasedRoutingInput>>,
     bool,
-) {
+)> {
     let gateway_score = get_gwsm(decider_flow);
     let txn_detail = decider_flow.get().dpTxnDetail.clone();
     let merchant_id = txn_detail.merchantId.clone();
@@ -1686,7 +1672,7 @@ pub async fn update_gateway_score_based_on_global_success_rate(
                         gateway_redis_key_map.clone(),
                         gsri.clone(),
                     )
-                    .await;
+                    .await?;
                     logger::info!(
                         tag = "scoringFlow",
                         action = "scoringFlow",
@@ -1880,11 +1866,11 @@ pub async fn update_gateway_score_based_on_global_success_rate(
         DeciderScoringName::ScoringByGatewayScoreBasedOnGlobalSuccessRate,
         false,
     );
-    (
+    Ok((
         sm,
         global_elimination_gateway_score_map,
         global_elimination_occurred,
-    )
+    ))
 }
 
 pub fn update_global_score_log(
@@ -2014,7 +2000,7 @@ pub async fn get_gateway_wise_routing_inputs_for_merchant_sr(
     gateway_success_rate_merchant_input: Option<GatewaySuccessRateBasedRoutingInput>,
     default_success_rate_based_routing_input: Option<GatewaySuccessRateBasedRoutingInput>,
     ab_test_elimination_threshold: Option<f64>,
-) -> GatewayWiseSuccessRateBasedRoutingInput {
+) -> ScoreRead<GatewayWiseSuccessRateBasedRoutingInput> {
     let default_elimination_threshold = RService::findByNameFromRedisWithDefault(
         C::SrBasedGatewayEliminationThreshold.get_key(),
         C::DEFAULT_SR_BASED_GATEWAY_ELIMINATION_THRESHOLD,
@@ -2074,13 +2060,13 @@ pub async fn get_gateway_wise_routing_inputs_for_merchant_sr(
             &txn_detail,
             gatewayScoringData,
         )
-        .await
+        .await?
         .unwrap_or(elimination_threshold)
     } else {
         elimination_threshold
     };
 
-    gateway_wise_inputs_list
+    Ok(gateway_wise_inputs_list
         .iter()
         .find(|ri| ri.gateway == gateway)
         .map(|e| GatewayWiseSuccessRateBasedRoutingInput {
@@ -2109,7 +2095,7 @@ pub async fn get_gateway_wise_routing_inputs_for_merchant_sr(
                 .or(Some(EliminationLevel::PaymentMethod)),
             currentScore: None,
             lastResetTimeStamp: None,
-        })
+        }))
 }
 
 async fn get_elimination_v2_threshold(
@@ -2117,7 +2103,7 @@ async fn get_elimination_v2_threshold(
     txn_card_info: &ETCT::txn_card_info::TxnCardInfo,
     txn_detail: &ETTD::TxnDetail,
     gateway_Scoring_Data: GatewayScoringData,
-) -> Option<f64> {
+) -> ScoreRead<Option<f64>> {
     let m_gateway_success_rate_merchant_input = Utils::decode_and_log_error(
         "Gateway Decider Input Decode Error",
         &merchant_acc.gatewaySuccessRateBasedDeciderInput.clone(),
@@ -2141,42 +2127,16 @@ async fn get_elimination_v2_threshold(
     // };
     // let sr2_th_weight = Env::lookup_env(sr2_th_weight_env).await;
 
-    if let Some((sr1, sr2, n, n_m_, m_pmt, m_pm, m_txn_object_type, _source)) =
-        get_sr1_and_sr2_and_n(
-            m_gateway_success_rate_merchant_input,
-            merchant_acc.merchantId.0.clone(),
-            txn_card_info.clone(),
-            txn_detail.clone(),
-            gateway_Scoring_Data.isGriEnabledForElimination,
-            gateway_Scoring_Data.gatewayReferenceId.clone(),
-        )
-        .await
-    {
-        logger::info!(
-            tag="scoringFlow",
-            action = "scoringFlow",
-            "Calculating Threshold: SR1: {:?} SR2: {:?} N: {:?} N_M_: {:?} PMT: {:?} PM: {:?} TxnObjectType: {:?} SourceObject: {:?}",
-            sr1,
-            sr2,
-            n,
-            n_m_.unwrap_or(0.0),
-            m_pmt.unwrap_or_else(|| "Nothing".to_string()),
-            m_pm.unwrap_or_else(|| "Nothing".to_string()),
-            m_txn_object_type.unwrap_or_else(|| "Nothing".to_string()),
-            txn_detail.sourceObject.as_ref().unwrap_or(&"Nothing".to_string())
-        );
-
-        logger::info!(
-            tag = "scoringFlow",
-            action = "scoringFlow",
-            "Threshold value: {:?}",
-            ((sr1_th_weight * sr1) + (sr2_th_weight * sr2)) / 100.0
-        );
-
-        // .await;
-
-        Some(((sr1_th_weight * sr1) + (sr2_th_weight * sr2)) / 100.0)
-    } else {
+    let Some(inputs) = get_sr1_and_sr2_and_n(
+        m_gateway_success_rate_merchant_input,
+        merchant_acc.merchantId.0.clone(),
+        txn_card_info.clone(),
+        txn_detail.clone(),
+        gateway_Scoring_Data.isGriEnabledForElimination,
+        gateway_Scoring_Data.gatewayReferenceId.clone(),
+    )
+    .await?
+    else {
         logger::info!(
             tag="scoringFlow",
             action = "scoringFlow",
@@ -2186,10 +2146,29 @@ async fn get_elimination_v2_threshold(
             txn_detail.txnObjectType,
             txn_detail.sourceObject.as_ref().unwrap_or(&"Nothing".to_string())
         );
-        // .await;
-
-        None
-    }
+        return Ok(None);
+    };
+    logger::info!(
+        tag="scoringFlow",
+        action = "scoringFlow",
+        "Calculating Threshold: SR1: {:?} SR2: {:?} N: {:?} N_M_: {:?} PMT: {:?} PM: {:?} TxnObjectType: {:?} SourceObject: {:?}",
+        inputs.sr1,
+        inputs.sr2,
+        inputs.n,
+        inputs.n_prime.unwrap_or(0.0),
+        inputs.payment_method_type.as_deref().unwrap_or("Nothing"),
+        inputs.payment_method.as_deref().unwrap_or("Nothing"),
+        inputs.txn_object_type.as_deref().unwrap_or("Nothing"),
+        txn_detail.sourceObject.as_deref().unwrap_or("Nothing")
+    );
+    let threshold = ((sr1_th_weight * inputs.sr1) + (sr2_th_weight * inputs.sr2)) / 100.0;
+    logger::info!(
+        tag = "scoringFlow",
+        action = "scoringFlow",
+        "Threshold value: {:?}",
+        threshold
+    );
+    Ok(Some(threshold))
 }
 
 pub async fn get_sr1_and_sr2_and_n(
@@ -2199,16 +2178,7 @@ pub async fn get_sr1_and_sr2_and_n(
     txn_detail: ETTD::TxnDetail,
     is_gri_enabled_for_elimination: bool,
     gateway_reference_id: Option<String>,
-) -> Option<(
-    f64,
-    f64,
-    f64,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    ConfigSource,
-)> {
+) -> ScoreRead<Option<EliminationV2Inputs>> {
     let pmt = &txn_card_info.instrument.method_code().to_string();
     let pm = if txn_card_info.instrument.is(PaymentMethod::Upi) {
         txn_detail.sourceObject.clone()
@@ -2217,7 +2187,7 @@ pub async fn get_sr1_and_sr2_and_n(
     };
     let txn_obj_type = match txn_detail.txnObjectType {
         Some(obj_type) => obj_type.to_text().to_string(),
-        None => return None,
+        None => return Ok(None),
     };
     let _card_type = txn_card_info.card_type.clone();
     let is_card = txn_card_info.instrument.is(PaymentMethod::Card);
@@ -2252,10 +2222,10 @@ pub async fn get_sr1_and_sr2_and_n(
                 gateway_reference_id.clone(),
                 is_card,
             )
-            .await;
+            .await?;
 
             if redis_result.is_some() {
-                return redis_result;
+                return Ok(redis_result);
             }
 
             // Try Service Config
@@ -2271,7 +2241,7 @@ pub async fn get_sr1_and_sr2_and_n(
             .await;
 
             if service_config_result.is_some() {
-                return service_config_result;
+                return Ok(service_config_result);
             }
 
             // Try default SR1 and SR2 and N
@@ -2283,78 +2253,43 @@ pub async fn get_sr1_and_sr2_and_n(
 async fn fetch_default_sr1_and_sr2_and_n(
     gateway_success_rate_merchant_input: &GatewaySuccessRateBasedRoutingInput,
     merchant_id: &str,
-) -> Option<(
-    f64,
-    f64,
-    f64,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    ConfigSource,
-)> {
+) -> ScoreRead<Option<EliminationV2Inputs>> {
     if let Some(sr2) = gateway_success_rate_merchant_input.defaultEliminationV2SuccessRate {
         fetch_default_sr1_and_n_and_mk_result(sr2, merchant_id).await
     } else {
-        None
+        Ok(None)
     }
 }
 
 async fn fetch_default_sr1_and_n_and_mk_result(
     sr2: f64,
     merchant_id: &str,
-) -> Option<(
-    f64,
-    f64,
-    f64,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    ConfigSource,
-)> {
+) -> ScoreRead<Option<EliminationV2Inputs>> {
     let app_state = get_tenant_app_state().await;
     let redis_conn = &app_state.redis_conn;
 
     let sr1_key = format!("{}{}", C::SR1_KEY_PREFIX, merchant_id);
     let n_key = format!("{}{}", C::N_KEY_PREFIX, merchant_id);
 
-    let m_default_sr1 = redis_conn.get_key::<f64>(&sr1_key, "f64").await.ok();
-    let m_default_n = redis_conn.get_key::<f64>(&n_key, "f64").await.ok();
+    let m_default_sr1 = redis_conn.get_score::<f64>(&sr1_key).await?;
+    let m_default_n = redis_conn.get_score::<f64>(&n_key).await?;
 
     if let (Some(sr1), Some(n)) = (m_default_sr1, m_default_n) {
-        Some((
+        return Ok(Some(EliminationV2Inputs::for_all_dimensions(
             sr1,
             sr2,
             n,
-            None,
-            None,
-            None,
-            None,
             ConfigSource::MerchantDefault,
-        ))
-    } else {
-        let sr1_config_key = C::defaultSr1SConfigPrefix(merchant_id.to_string()).get_key();
-        let n_config_key = C::defaultNSConfigPrefix(merchant_id.to_string()).get_key();
-
-        let m_s_config_sr1 = RService::findByNameFromRedis::<f64>(sr1_config_key).await;
-        let m_s_config_n = RService::findByNameFromRedis::<f64>(n_config_key).await;
-
-        if let (Some(sr1), Some(n)) = (m_s_config_sr1, m_s_config_n) {
-            Some((
-                sr1,
-                sr2,
-                n,
-                None,
-                None,
-                None,
-                None,
-                ConfigSource::GlobalDefault,
-            ))
-        } else {
-            None
-        }
+        )));
     }
+
+    let sr1_config_key = C::defaultSr1SConfigPrefix(merchant_id.to_string()).get_key();
+    let n_config_key = C::defaultNSConfigPrefix(merchant_id.to_string()).get_key();
+    let m_s_config_sr1 = RService::findByNameFromRedis::<f64>(sr1_config_key).await;
+    let m_s_config_n = RService::findByNameFromRedis::<f64>(n_config_key).await;
+    Ok(m_s_config_sr1.zip(m_s_config_n).map(|(sr1, n)| {
+        EliminationV2Inputs::for_all_dimensions(sr1, sr2, n, ConfigSource::GlobalDefault)
+    }))
 }
 
 async fn filter_using_service_config(
@@ -2365,16 +2300,7 @@ async fn filter_using_service_config(
     inputs: Option<Vec<EliminationSuccessRateInput>>,
     _is_gri_enabled_for_elimination: bool,
     _gateway_reference_id: Option<String>,
-) -> Option<(
-    f64,
-    f64,
-    f64,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    ConfigSource,
-)> {
+) -> Option<EliminationV2Inputs> {
     let inputs_vec = inputs.unwrap_or_default();
     let m_configs = RService::findByNameFromRedis(
         C::internalDefaultEliminationV2SuccessRate1AndNPrefix(merchant_id.clone()).get_key(),
@@ -2439,16 +2365,7 @@ pub fn fetch_sr1_and_n_from_service_config_upto(
     txn_object_type: String,
     inputs: Vec<ETGRI::EliminationSuccessRateInput>,
     configs: Vec<SuccessRate1AndNConfig>,
-) -> Option<(
-    f64,
-    f64,
-    f64,
-    Option<f64>,
-    Option<T>,
-    Option<T>,
-    Option<T>,
-    ConfigSource,
-)> {
+) -> Option<EliminationV2Inputs> {
     let m_input = filter_inputs_upto(
         level.clone(),
         pmt.clone(),
@@ -2467,16 +2384,16 @@ pub fn fetch_sr1_and_n_from_service_config_upto(
     };
 
     match (m_input, m_config) {
-        (Some(input), Some(config)) => Some((
-            config.successRate,
-            input.successRate,
-            config.nValue,
-            None, // Added missing Option<f64> element
-            Some(input.paymentMethodType),
-            input.paymentMethod.clone(),
-            input.txnObjectType.clone(),
-            ConfigSource::ServiceConfig,
-        )),
+        (Some(input), Some(config)) => Some(EliminationV2Inputs {
+            sr1: config.successRate,
+            sr2: input.successRate,
+            n: config.nValue,
+            n_prime: None,
+            payment_method_type: Some(input.paymentMethodType),
+            payment_method: input.paymentMethod.clone(),
+            txn_object_type: input.txnObjectType.clone(),
+            source: ConfigSource::ServiceConfig,
+        }),
         _ => None,
     }
 }
@@ -2606,7 +2523,7 @@ pub async fn update_gateway_score_based_on_success_rate(
     initial_gw_scores: GatewayScoreMap,
     gateway_scoring_data: GatewayScoringData,
     elimination_enabled: Option<bool>,
-) -> GatewayScoreMap {
+) -> ScoreRead<GatewayScoreMap> {
     let merchant_acc = decider_flow.get().dpMerchantAccount.clone();
     let txn_detail = decider_flow.get().dpTxnDetail.clone();
     let txn_card_info = decider_flow.get().dpTxnCardInfo.clone();
@@ -2702,7 +2619,7 @@ pub async fn update_gateway_score_based_on_success_rate(
                 default_success_rate_based_routing_input.clone(),
                 gateway_scoring_data.clone(),
             )
-            .await;
+            .await?;
 
             logger::debug!(
                 tag = "scoringFlow",
@@ -2737,7 +2654,7 @@ pub async fn update_gateway_score_based_on_success_rate(
                         default_success_rate_based_routing_input.clone(),
                         ab_test_elimination_threshold,
                     )
-                    .await,
+                    .await?,
                 );
             }
 
@@ -2760,7 +2677,7 @@ pub async fn update_gateway_score_based_on_success_rate(
                             gateway_redis_key_map.clone(),
                             input.clone(),
                         )
-                        .await,
+                        .await?,
                     );
                 }
 
@@ -2932,7 +2849,7 @@ pub async fn update_gateway_score_based_on_success_rate(
                         gateway_redis_key_map.clone(),
                         gateway_scoring_data.clone(),
                     )
-                    .await;
+                    .await?;
                 }
 
                 let gateway_decider_approach = get_decider_approach(decider_flow);
@@ -3033,11 +2950,11 @@ pub async fn update_gateway_score_based_on_success_rate(
         toListOfGatewayScore(gateway_score_sr_based),
     );
 
-    return_sm_with_log(
+    Ok(return_sm_with_log(
         decider_flow,
         DeciderScoringName::UpdateGatewayScoreBasedOnSuccessRate,
         enable_success_rate_based_gateway_elimination,
-    )
+    ))
 }
 
 pub fn update_score_with_log(
@@ -3066,26 +2983,27 @@ pub fn update_score_with_log(
     new_m
 }
 
-pub async fn get_merchant_elimination_gateway_score(i: RedisKey) -> Option<ETGRI::GatewayScore> {
+pub async fn get_merchant_elimination_gateway_score(
+    i: RedisKey,
+) -> ScoreRead<Option<ETGRI::GatewayScore>> {
     let app_state = get_tenant_app_state().await;
     app_state
         .redis_conn
-        .get_key::<ETGRI::GatewayScore>(&i, "elimination_score_key")
+        .get_score::<ETGRI::GatewayScore>(&i)
         .await
-        .ok()
 }
 
 pub async fn update_current_score(
     decider_flow: &DeciderFlow<'_>,
     gateway_redis_key_map: GatewayRedisKeyMap,
     i: ETGRI::GatewayWiseSuccessRateBasedRoutingInput,
-) -> ETGRI::GatewayWiseSuccessRateBasedRoutingInput {
+) -> ScoreRead<ETGRI::GatewayWiseSuccessRateBasedRoutingInput> {
     let redis_key = gateway_redis_key_map
         .get(&i.gateway.to_string())
         .unwrap_or(&String::new())
         .to_string();
     let txn_detail = decider_flow.get().dpTxnDetail.clone();
-    let m_score = get_merchant_elimination_gateway_score(redis_key).await;
+    let m_score = get_merchant_elimination_gateway_score(redis_key).await?;
 
     logger::debug!(
         tag = "scoringFlow",
@@ -3102,7 +3020,7 @@ pub async fn update_current_score(
         lastResetTimeStamp: m_score.as_ref().map(|score| score.lastResetTimestamp),
         ..i
     };
-    updated_input
+    Ok(updated_input)
 }
 
 pub fn log_final_gateways_scoring(decider_flow: &mut DeciderFlow<'_>) -> GatewayScoreMap {
@@ -3185,7 +3103,7 @@ pub async fn trigger_reset_gateway_score(
     is_reset_score_enabled_for_merchant: bool,
     gateway_redis_key_map: GatewayRedisKeyMap,
     gateway_scoring_data: GatewayScoringData,
-) {
+) -> ScoreRead<()> {
     logger::debug!(
         tag = "scoringFlow",
         action = "scoringFlow",
@@ -3247,7 +3165,7 @@ pub async fn trigger_reset_gateway_score(
                     gateway_scoring_data.clone(),
                     decider_flow.get().dpRedisCompressionConfig.clone(),
                 )
-                .await;
+                .await?;
                 reset_gateway_sr_list.push(reset_gateway_input.clone());
             } else {
                 logger::debug!(
@@ -3292,6 +3210,7 @@ pub async fn trigger_reset_gateway_score(
             Utils::get_m_id(txn_detail.clone().merchantId)
         );
     }
+    Ok(())
 }
 
 fn get_gateway_success_rate_input(
@@ -3310,7 +3229,7 @@ pub async fn reset_gateway_score(
     reset_gateway_input: ResetGatewayInput,
     gateway_scoring_data: GatewayScoringData,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
-) {
+) -> ScoreRead<()> {
     let current_timestamp = get_current_date_in_millis();
     match (
         reset_gateway_input.clone().key,
@@ -3320,7 +3239,7 @@ pub async fn reset_gateway_score(
         (Some(key), Some(threshold), Some(max_count)) => {
             let penality_factor =
                 Utils::get_penality_factor_(decider_flow, &gateway_scoring_data).await;
-            let score = get_merchant_elimination_gateway_score(key.clone()).await;
+            let score = get_merchant_elimination_gateway_score(key.clone()).await?;
             logger::debug!(
                 tag = "scoringFlow",
                 action = "scoringFlow",
@@ -3431,6 +3350,7 @@ pub async fn reset_gateway_score(
             );
         }
     }
+    Ok(())
 }
 
 // fn reset_gw_score_call(param1: Option<Text>, param2: Option<Text>, params: ResetCallParams) -> T::EulerClient<A::Value> {
@@ -3504,18 +3424,9 @@ pub async fn filter_using_redis(
     is_gri_enabled_for_elimination: bool,
     gateway_reference_id: Option<String>,
     is_card: bool,
-) -> Option<(
-    f64,
-    f64,
-    f64,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    ConfigSource,
-)> {
+) -> ScoreRead<Option<EliminationV2Inputs>> {
     let inputs_vec = inputs.unwrap_or_default();
-    filter_using_redis_upto(
+    let by_txn_object_type = filter_using_redis_upto(
         None,
         FilterLevel::TxnObjectType,
         merchant_id.clone(),
@@ -3528,8 +3439,8 @@ pub async fn filter_using_redis(
         None,
         is_card,
     )
-    .await
-    .or(filter_using_redis_upto(
+    .await?;
+    let by_payment_method = filter_using_redis_upto(
         None,
         FilterLevel::PaymentMethod,
         merchant_id.clone(),
@@ -3542,8 +3453,8 @@ pub async fn filter_using_redis(
         None,
         is_card,
     )
-    .await)
-    .or(filter_using_redis_upto(
+    .await?;
+    let by_payment_method_type = filter_using_redis_upto(
         None,
         FilterLevel::PaymentMethodType,
         merchant_id,
@@ -3556,7 +3467,10 @@ pub async fn filter_using_redis(
         None,
         is_card,
     )
-    .await)
+    .await?;
+    Ok(by_txn_object_type
+        .or(by_payment_method)
+        .or(by_payment_method_type))
 }
 
 async fn filter_using_redis_upto(
@@ -3571,16 +3485,7 @@ async fn filter_using_redis_upto(
     inputs: Vec<ETGRI::EliminationSuccessRateInput>,
     card_type: Option<String>,
     is_card: bool,
-) -> Option<(
-    f64,
-    f64,
-    f64,
-    Option<f64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    ConfigSource,
-)> {
+) -> ScoreRead<Option<EliminationV2Inputs>> {
     let m_input = filter_inputs_upto(
         level.clone(),
         pmt.clone(),
@@ -3602,33 +3507,33 @@ async fn filter_using_redis_upto(
                 gateway_reference_id.clone(),
                 is_card,
             )
-            .await
+            .await?
         }
     };
 
-    match (m_input, m_metric_entry_final) {
-        (Some(input), Some(metric_entry)) => Some((
-            metric_entry.success_rate.into(),
-            input.successRate,
-            metric_entry.sigma_factor.into(),
-            Some(metric_entry.n_value.into()),
-            Some(input.paymentMethodType),
-            input.paymentMethod,
-            input.txnObjectType,
-            ConfigSource::REDIS,
-        )),
-        (None, Some(metric_entry)) => Some((
-            metric_entry.success_rate.into(),
-            metric_entry.default_success_threshold.into(),
-            metric_entry.sigma_factor.into(),
-            Some(metric_entry.n_value.into()),
-            Some(pmt),
-            pm,
-            Some(txn_obj_type),
-            ConfigSource::REDIS,
-        )),
+    Ok(match (m_input, m_metric_entry_final) {
+        (Some(input), Some(metric_entry)) => Some(EliminationV2Inputs {
+            sr1: metric_entry.success_rate.into(),
+            sr2: input.successRate,
+            n: metric_entry.sigma_factor.into(),
+            n_prime: Some(metric_entry.n_value.into()),
+            payment_method_type: Some(input.paymentMethodType),
+            payment_method: input.paymentMethod,
+            txn_object_type: input.txnObjectType,
+            source: ConfigSource::REDIS,
+        }),
+        (None, Some(metric_entry)) => Some(EliminationV2Inputs {
+            sr1: metric_entry.success_rate.into(),
+            sr2: metric_entry.default_success_threshold.into(),
+            n: metric_entry.sigma_factor.into(),
+            n_prime: Some(metric_entry.n_value.into()),
+            payment_method_type: Some(pmt),
+            payment_method: pm,
+            txn_object_type: Some(txn_obj_type),
+            source: ConfigSource::REDIS,
+        }),
         _ => None,
-    }
+    })
 }
 
 /// `is_card` (the payment method is `CARD`) picks the card key shape.
@@ -3642,7 +3547,7 @@ pub async fn get_metric_entry_data(
     isGriEnabledForElimination: bool,
     gatewayReferenceId: Option<String>,
     is_card: bool,
-) -> Option<MetricEntry> {
+) -> ScoreRead<Option<MetricEntry>> {
     let aggregate_key = construct_aggregate_key(&merchant_id);
     let dim_key = construct_dimension_key(is_card, &pmt, &m_pm, &txn_obj_type, &card_type);
 
@@ -3683,17 +3588,15 @@ fn construct_dimension_key(
     }
 }
 
-async fn fetch_from_redis(key: &str, dim_key: &Option<String>) -> Option<MetricEntry> {
+async fn fetch_from_redis(key: &str, dim_key: &Option<String>) -> ScoreRead<Option<MetricEntry>> {
     match dim_key {
-        None => None,
+        None => Ok(None),
         Some(dkey) => {
             let app_state = get_tenant_app_state().await;
             app_state
                 .redis_conn
-                .hget::<MetricEntry>(key, dkey, "metric_entry")
+                .hget_score::<MetricEntry>(key, dkey)
                 .await
-                .ok()
-                .flatten()
         }
     }
 }

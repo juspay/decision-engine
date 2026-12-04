@@ -2667,6 +2667,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`SCORES_UNAVAILABLE`: routing scores are temporarily unavailable, so no decision was made. Route the payment with a fallback.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeciderErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2710,6 +2720,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeciderErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`SCORES_UNAVAILABLE`: routing scores are temporarily unavailable, so no decision was made. Route the payment with a fallback.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5540,6 +5560,9 @@
           },
           "500": {
             "description": "`TE_00` `The request could not be completed`."
+          },
+          "503": {
+            "description": "`SCORES_UNAVAILABLE`: routing scores are temporarily unavailable and the request has no rule connectors to fall back to. Route the payment with a fallback."
           }
         }
       }
