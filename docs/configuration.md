@@ -115,12 +115,12 @@ invalidation_channel = "decision_engine_invalidate"  # optional, this is the def
 redis_timeout_ms = 150      # optional, this is the default
 ```
 
-`redis_timeout_ms` is the client's timeout for every Redis command. A command past it fails like any Redis error, so a stalled connection cannot turn a request into a `504`. It replaces `redis.default_command_timeout`. During an outage a request waits this long for each of its Redis calls in turn (up to about 8 for a merchant with a rule, an A/B experiment and every feature on), so keep that total under `server.routing_request_timeout_ms`. Each caller keeps its usual fallback:
+`redis_timeout_ms` is the client's timeout for every Redis command, on the pool and on the pub/sub clients that carry cache invalidations. A command past it fails like any Redis error, so a stalled connection cannot turn a request into a `504`. It replaces `redis.default_command_timeout`. During an outage a request waits this long for each of its Redis calls in turn (up to about 8 for a merchant with a rule, an A/B experiment and every feature on), so keep that total under `server.routing_request_timeout_ms`. Each caller keeps its usual fallback:
 
 | Call | Fallback |
 |---|---|
 | Service config, routing rule, experiment slot, card brand, token BIN | Read from the database |
-| Cache writes and deletes | Skipped; rewritten on the next miss |
+| Cache writes and deletes | Skipped; rewritten on the next miss. A value a read found in the database is written to Redis in the background, so a read waits for Redis once per key |
 | API-key cache read | Checked in the database |
 | JWT denylist check | Session refused |
 | Profile connector snapshot | Request's fallback connectors used unfiltered |

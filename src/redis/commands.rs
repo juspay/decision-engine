@@ -58,11 +58,17 @@ impl RedisConnectionWrapper {
         command_timeout: Duration,
     ) -> Self {
         use fred::interfaces::ClientLike;
-        // fred's own per-command timeout, for every command on the pool. `redis_interface` only
-        // takes whole seconds, at least `unresponsive_timeout`, so it is set here instead.
-        let mut perf = redis_conn.pool.perf_config();
-        perf.default_command_timeout = command_timeout;
-        redis_conn.pool.update_perf_config(perf);
+        // fred's own per-command timeout, for the pool and the pub/sub clients beside it.
+        // `redis_interface` only takes whole seconds, at least `unresponsive_timeout`, so it is
+        // set here instead.
+        fn set_command_timeout(client: &impl ClientLike, command_timeout: Duration) {
+            let mut perf = client.perf_config();
+            perf.default_command_timeout = command_timeout;
+            client.update_perf_config(perf);
+        }
+        set_command_timeout(&*redis_conn.pool, command_timeout);
+        set_command_timeout(&**redis_conn.publisher, command_timeout);
+        set_command_timeout(&**redis_conn.subscriber, command_timeout);
         Self {
             conn: Arc::new(redis_conn),
             compression_file_path,

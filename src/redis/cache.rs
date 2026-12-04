@@ -65,6 +65,13 @@ async fn set_to_redis_cache(prefixed_key: &str, value: &str, ttl_seconds: i64) {
     }
 }
 
+/// Writes a value a read found in the database (or its default) to Redis without holding the
+/// caller, who already has it: a Redis that does not answer costs the read path one timeout per key,
+/// not two. Config writes stay awaited, so their value is in Redis before the invalidation goes out.
+fn fill_redis_cache(prefixed_key: String, value: String, ttl_seconds: i64) {
+    tokio::spawn(async move { set_to_redis_cache(&prefixed_key, &value, ttl_seconds).await });
+}
+
 // // Converted data types
 // // Original Haskell data type: Multi
 // #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -193,7 +200,7 @@ where
     match res {
         Ok(Some(service_config)) => match service_config.value {
             Some(value) => {
-                set_to_redis_cache(&prefixed_key, &value, ttl_seconds).await;
+                fill_redis_cache(prefixed_key.clone(), value.clone(), ttl_seconds);
                 set_to_memory_cache(&prefixed_key, &value, ttl_seconds_u64).await;
 
                 match decode_fn {
@@ -236,7 +243,7 @@ where
                     let ttl_seconds = app_state.config.cache_config.service_config_ttl;
                     let ttl_seconds_u64 = Some(ttl_seconds as u64);
 
-                    set_to_redis_cache(&prefixed_key, &default_json, ttl_seconds).await;
+                    fill_redis_cache(prefixed_key.clone(), default_json.clone(), ttl_seconds);
                     set_to_memory_cache(&prefixed_key, &default_json, ttl_seconds_u64).await;
 
                     logger::debug!(
