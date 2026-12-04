@@ -293,8 +293,8 @@ pub async fn list_cost_clusters(
     // append-overrides-outside-the-top-set behavior (that's a merchant-wide affordance).
     let scoped = q.connector.is_some() || q.account.is_some() || q.report_date.is_some();
 
-    // Surface a ClickHouse failure as a 500 with its message — a swallowed error here is
-    // indistinguishable from "no segments" and hides real query bugs.
+    // A ClickHouse failure is a 500 rather than "no segments", so query bugs stay visible. The
+    // detail is logged, not returned
     let filter = filters.filter();
     let top: Vec<TopCluster> =
         blended::top_clusters(&cfg, &merchant_id, limit, scope, order, filter)

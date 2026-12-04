@@ -231,3 +231,22 @@ pub enum IngestError {
     #[error("credential storage failed: {0}")]
     Storage(String),
 }
+
+impl IngestError {
+    /// Text safe to store in `last_error` and show the merchant.
+    /// Errors about their own file keep their detail, and internal ones stay generic
+    /// because they carry downstream text such as ClickHouse response bodies.
+    pub fn merchant_message(&self) -> String {
+        match self {
+            Self::UnknownConnector(_)
+            | Self::SignatureMismatch
+            | Self::UnknownSource(_)
+            | Self::MalformedNotification(_)
+            | Self::Parse(_)
+            | Self::MissingColumns { .. } => self.to_string(),
+            Self::Download(_) => "report download failed".to_string(),
+            Self::Crypto(_) => "credential decryption failed".to_string(),
+            Self::Storage(_) => "internal storage error".to_string(),
+        }
+    }
+}

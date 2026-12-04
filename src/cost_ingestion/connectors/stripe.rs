@@ -78,8 +78,7 @@ impl SettlementReportSource for StripeReportSource {
     }
 
     fn peek_account(&self, _raw_body: &[u8]) -> Result<String, IngestError> {
-        // TODO(stripe-webhook): extract the connected-account id from the unverified event body
-        // once Stripe's report-ready webhook is wired. Manual upload passes the account explicitly.
+        // Stripe webhooks are not supported. Manual upload passes the account explicitly
         Err(not_implemented("stripe", "peek_account"))
     }
 
@@ -89,8 +88,7 @@ impl SettlementReportSource for StripeReportSource {
         _raw_body: &[u8],
         _secret: &Secret<String>,
     ) -> Result<ReportNotification, IngestError> {
-        // TODO(stripe-webhook): verify the `Stripe-Signature` header (HMAC-SHA256 over
-        // `timestamp.payload`) and pull the report handle from the event.
+        // Stripe webhooks are not supported, so every notification is rejected
         Err(not_implemented("stripe", "verify_and_parse_notification"))
     }
 
@@ -99,7 +97,7 @@ impl SettlementReportSource for StripeReportSource {
         _creds: &ConnectorCreds,
         _note: &ReportNotification,
     ) -> Result<Bytes, IngestError> {
-        // TODO(stripe-webhook): fetch the report file via the Files API using the merchant's key.
+        // Stripe reports come in by manual upload
         Err(not_implemented("stripe", "download_report"))
     }
 

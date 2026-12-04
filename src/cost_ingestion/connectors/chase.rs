@@ -137,10 +137,8 @@ struct ChaseCreds {
     /// RSA private key (PEM) that signs the JWT client assertion. Unused when `access_token` is set.
     #[serde(default)]
     private_key_pem: String,
-    /// Local/mock testing escape hatch: a pre-supplied bearer token. When set, OAuth signing is
-    /// skipped and this token is sent directly — J.P. Morgan's mock and a local stub ignore the
-    /// token's validity, so no `client_id`/`resource`/`private_key_pem` is needed. Leave unset for
-    /// real J.P. Morgan auth.
+    /// A pre-issued bearer token, used as is instead of minting one with the client assertion.
+    /// Leave unset to use OAuth.
     #[serde(default)]
     access_token: Option<String>,
 }
@@ -515,7 +513,7 @@ fn parse_ts_date(s: &str) -> Option<NaiveDate> {
 /// Return a valid access token for `creds`, minting a new one only when the cache is empty/expired.
 /// Caching respects J.P. Morgan's token-request rate limit (tokens are valid ~8h).
 async fn oauth_token(creds: &ChaseCreds, token_url: &str) -> Result<String, IngestError> {
-    // Local/mock testing: a pre-supplied token bypasses OAuth signing entirely.
+    // Use the pre-issued token when the creds carry one
     if let Some(tok) = creds.access_token.as_ref().filter(|t| !t.is_empty()) {
         return Ok(tok.clone());
     }
