@@ -13,7 +13,6 @@
 use crate::custom_extractors::MerchantFromPath;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::custom_extractors::Json;
 use axum::body::Body;
@@ -226,14 +225,23 @@ fn datetime_str(dt: time::PrimitiveDateTime) -> String {
     )
 }
 
+/// Random name so the next path can't be guessed and pre-planted
 fn temp_report_path() -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "de-settlement-report-{}-{}.csv",
-        std::process::id(),
-        seq
+        "de-settlement-report-{}.csv",
+        uuid::Uuid::new_v4().simple()
     ))
+}
+
+/// Opens a fresh temp file readable only by the service user
+///
+/// `create_new` fails if anything already exists at `path`, so a planted symlink is never followed
+async fn create_private_file(path: &PathBuf) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).await
 }
 
 pub async fn upload_report(
@@ -673,7 +681,7 @@ async fn fetch_sample_from_s3(
             IngestError::Download(format!("s3 get_object s3://{bucket}/{key} failed: {e}"))
         })?;
 
-    let mut file = tokio::fs::File::create(path).await.map_err(|e| {
+    let mut file = create_private_file(path).await.map_err(|e| {
         IngestError::Download(format!("could not open temp file {path:?} for sample: {e}"))
     })?;
 
@@ -703,7 +711,7 @@ async fn fetch_sample_from_s3(
 
 /// Stream a request body to `path`, enforcing `max_bytes`. Never holds the whole body in RAM.
 async fn stream_to_file(path: &PathBuf, body: Body, max_bytes: usize) -> Result<(), RouteError> {
-    let mut file = tokio::fs::File::create(path)
+    let mut file = create_private_file(path)
         .await
         .map_err(RouteError::internal)?;
 
@@ -797,9 +805,8 @@ async fn finish_ingest(
             }
         }
         Err(e) => {
-            let msg = format!("{e:?}");
-            logger::warn!(tag = "report_upload", "ingest {} failed: {}", job_id, msg);
-            if let Err(e2) = store::mark_failed(job_id, &msg).await {
+            logger::warn!(tag = "report_upload", "ingest {} failed: {:?}", job_id, e);
+            if let Err(e2) = store::mark_failed(job_id, &e.merchant_message()).await {
                 logger::warn!(
                     tag = "report_upload",
                     "mark_failed {} failed: {:?}",

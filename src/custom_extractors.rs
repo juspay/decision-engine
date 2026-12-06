@@ -86,7 +86,9 @@ fn json_content_type(headers: &axum::http::HeaderMap) -> bool {
 
 /// The caller's message for a body that did not parse: the failing field by its path, never
 /// serde's text. Messages our own deserializers write are kept.
-fn json_rejection_message(rejection: &axum::extract::rejection::JsonRejection) -> String {
+pub(crate) fn json_rejection_message(
+    rejection: &axum::extract::rejection::JsonRejection,
+) -> String {
     use axum::extract::rejection::JsonRejection;
     const MALFORMED: &str = "Request body must be a valid JSON object";
     let error = match rejection {

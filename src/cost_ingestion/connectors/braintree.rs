@@ -21,10 +21,8 @@
 //! calculating fees" (`Braintree Total Amount = Discount × Settlement Amount + Per Transaction
 //! Fee`). Adding `total_fee` here would double-count the fee.
 //!
-//! Notification/download is NOT yet implemented — Braintree's report-ready webhook shape,
-//! signature scheme, and download auth still need to be confirmed against Braintree docs (see
-//! architecture doc §7.7). Those three methods return a descriptive error until then; the parser
-//! (`parse_rows`) is complete and independently testable.
+//! Braintree reports come in by manual upload. The webhook and download methods are not supported
+//! and return an error. The parser (`parse_rows`) is complete and independently testable.
 
 use super::common::{not_implemented, parse_us_date, to_float};
 use crate::cost_ingestion::card_network::network_key;
@@ -66,9 +64,7 @@ impl SettlementReportSource for BraintreeReportSource {
     }
 
     fn peek_account(&self, _raw_body: &[u8]) -> Result<String, IngestError> {
-        // TODO(braintree-webhook): extract the merchant account token from the unverified
-        // notification body once Braintree's report-ready webhook shape is confirmed. The report
-        // itself carries it as `Merchant Account ID` (field 1); the webhook envelope is TBD.
+        // Braintree webhooks are not supported
         Err(not_implemented("braintree", "peek_account"))
     }
 
@@ -78,9 +74,7 @@ impl SettlementReportSource for BraintreeReportSource {
         _raw_body: &[u8],
         _secret: &Secret<String>,
     ) -> Result<ReportNotification, IngestError> {
-        // TODO(braintree-webhook): verify Braintree's webhook signature and extract the report
-        // handle. Braintree signs webhooks with an `bt_signature`/`bt_payload` pair (public-key
-        // scheme), unlike Adyen's body HMAC — confirm the report-notification variant before wiring.
+        // Braintree webhooks are not supported, so every notification is rejected
         Err(not_implemented(
             "braintree",
             "verify_and_parse_notification",
@@ -92,8 +86,7 @@ impl SettlementReportSource for BraintreeReportSource {
         _creds: &ConnectorCreds,
         _note: &ReportNotification,
     ) -> Result<Bytes, IngestError> {
-        // TODO(braintree-webhook): fetch the report using the merchant's stored download auth.
-        // Reuse `http_client()` once the download URL/auth (API key vs. SFTP) is confirmed.
+        // Braintree reports come in by manual upload
         Err(not_implemented("braintree", "download_report"))
     }
 

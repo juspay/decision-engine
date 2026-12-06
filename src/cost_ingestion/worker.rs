@@ -92,9 +92,8 @@ async fn run_once(batch: usize, clickhouse: &ClickHouseAnalyticsConfig) {
                 }
             }
             Err(e) => {
-                let msg = format!("{e:?}");
-                logger::warn!(tag = "ingest_worker", "job {} failed: {}", id, msg);
-                if let Err(e2) = store::mark_failed(&id, &msg).await {
+                logger::warn!(tag = "ingest_worker", "job {} failed: {:?}", id, e);
+                if let Err(e2) = store::mark_failed(&id, &e.merchant_message()).await {
                     logger::warn!(tag = "ingest_worker", "mark_failed {} failed: {:?}", id, e2);
                 }
             }
