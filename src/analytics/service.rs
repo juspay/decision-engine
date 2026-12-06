@@ -181,6 +181,41 @@ pub async fn transaction_timeline(
         .await
 }
 
+/// Why approval dropped in `window`, against the period just before it.
+pub async fn incident_explanation(
+    _state: &crate::app::TenantAppState,
+    query: &AnalyticsQuery,
+    sr_dimension: Option<&str>,
+    window: (i64, i64),
+) -> Result<crate::analytics::models::AnalyticsIncidentExplanation, error::ApiError> {
+    let global_state = crate::app::APP_STATE
+        .get()
+        .ok_or(error::ApiError::DatabaseError)?;
+    global_state
+        .analytics_runtime
+        .read_store()
+        .incident_explanation(query, sr_dimension, window)
+        .await
+}
+
+/// What the incident in `window` cost on each value of `dimension`.
+pub async fn incident_impact_by_value(
+    _state: &crate::app::TenantAppState,
+    query: &AnalyticsQuery,
+    dimension: crate::analytics::models::TimelineDimension,
+    sr_dimension: Option<&str>,
+    window: (i64, i64),
+) -> Result<crate::analytics::models::AnalyticsTimelineImpactResponse, error::ApiError> {
+    let global_state = crate::app::APP_STATE
+        .get()
+        .ok_or(error::ApiError::DatabaseError)?;
+    global_state
+        .analytics_runtime
+        .read_store()
+        .incident_impact_by_value(query, dimension, sr_dimension, window)
+        .await
+}
+
 /// The SR dimensions the merchant's payments fell into, with the fields its SR dimension config
 /// adds. An unreadable config lists no fields rather than failing the page.
 pub async fn transaction_timeline_dimensions(

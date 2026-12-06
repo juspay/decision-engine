@@ -137,7 +137,19 @@ Analytics reads attach these per-query settings so a shared ClickHouse is not pu
 | `join_algorithm` | `partial_merge` | reads that join per-payment subqueries (transaction timeline, A/B test results) |
 | `max_bytes_in_join` | `20000000` | the same joins; past it the join spills to disk |
 
-`analytics_domain_events.sr_dimension` is a `MATERIALIZED` column copied from `details` at insert: decisions write the SR dimension they scored in (`routing_dimension`), and the transaction story filters and lists dimensions on it without reading `details`. Parts written before the column existed compute it from `details` when read, which costs as much as parsing `details`; after adding the column on a populated table, run `ALTER TABLE analytics_domain_events MATERIALIZE COLUMN sr_dimension` once so old parts store it too.
+`analytics_domain_events` keeps a few fields that queries group or sum over as their own columns, so no query has to parse the much larger `details` column for them. The insert view (`analytics_domain_events_mv`) extracts each one from `details` once per event, as it writes the event:
+
+| Column | Type | From `details` | Read by |
+|---|---|---|---|
+| `sr_dimension`, `sr_dimensions` | `LowCardinality(String)` | `sr_dimension`, `sr_dimensions`: the SR dimension a decision scored in (`routing_dimension`) and its parts | the transaction story's cluster filter and cluster list |
+| `amount` | `Nullable(Float64)` | `request.paymentInfo.amount` (`/decide-gateway`), `request.dynamic_routing_request.paymentInfo.amount` (`/routing/hybrid`), `request.static_routing_request.parameters.amount.value` (rule evaluation), or the top-level `amount` of A/B-test arm events | the transaction story's business impact (explain and impact endpoints only) |
+| `is_smart_retry` | `UInt8` | `request.is_smart_retry`: 1 on the `/update-gateway-score` call reporting a smart-retry attempt | the transaction story, which judges connectors on routed attempts and counts what retries recovered |
+
+They are plain columns with a constant default (`''`, `NULL`, `0`), not `MATERIALIZED` columns. A `MATERIALIZED` column would be computed from `details` whenever an event written before the column existed is read, which costs as much as parsing `details`; with a constant default, such events simply read the default and `details` is never touched. So nothing has to be backfilled, and the trade-off is that events written before a column existed carry no value for it: no amount (no business impact for incidents from before), no smart-retry flag, and no SR dimension (those decisions never recorded one anyway).
+
+`amount` is in the request's currency, so totals must be grouped by `currency`. Summing it reads a few bytes per row instead of parsing `details` (one week of a 53k-payment merchant: about 24 MiB read instead of 282 MiB).
+
+The init scripts add the columns to an existing table with `ADD COLUMN IF NOT EXISTS`, which only changes table metadata (no data is rewritten) and is a no-op when run again. The insert view is dropped and recreated so its new `SELECT` applies; the Kafka consumer group keeps its offsets, so events produced meanwhile are read when it is back.
 
 A user whose profile has `readonly=1` refuses per-query settings, so Decision Engine sends none (it logs a warning at startup). Put the same values on that user's server-side profile instead; without the join settings, those joins hold one in-memory row per payment in the window.
 

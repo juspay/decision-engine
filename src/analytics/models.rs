@@ -368,6 +368,11 @@ impl TimelineDimension {
         }
     }
 
+    /// Whether routing chooses this attribute (the connector) rather than the payment carrying it.
+    pub const fn is_routed(self) -> bool {
+        matches!(self, Self::Connector)
+    }
+
     /// The decision-event column holding this attribute.
     pub const fn column(self) -> &'static str {
         match self {
@@ -440,6 +445,132 @@ pub struct AnalyticsTransactionTimelineResponse {
     pub failure_reasons: Vec<TimelineFailureReason>,
     pub approaches: Vec<TimelineApproach>,
     pub api_errors: Vec<TimelineApiError>,
+}
+
+/// What an incident's explanation found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplanationKind {
+    /// One slice of payments holds the drop (see `slice`).
+    Concentrated,
+    /// Every slice degraded together: no attribute concentrates the drop.
+    Everywhere,
+    /// No slice got worse; more traffic went to slices that always fail more (see `mix`).
+    MixShift,
+    /// Approval was not significantly below its usual rate.
+    NoDrop,
+    /// Too little traffic in the window or before it to judge.
+    InsufficientData,
+}
+
+/// A payment attribute fixed to one value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplanationCondition {
+    pub attribute: TimelineDimension,
+    pub value: String,
+}
+
+/// How the values of one attribute fared in the window: degraded beyond chance, or not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplanationAttribute {
+    pub attribute: TimelineDimension,
+    pub degraded: Vec<String>,
+    pub healthy: Vec<String>,
+    /// Every judged value with its numbers, worst approval first.
+    pub values: Vec<ExplanationValue>,
+}
+
+/// One attribute value's settled payments and approval in the window, against its usual rate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplanationValue {
+    pub value: String,
+    pub payments: u64,
+    pub approval: f64,
+    pub usual_approval: f64,
+    pub degraded: bool,
+}
+
+/// The traffic shift behind a mix-only drop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplanationMix {
+    pub attribute: TimelineDimension,
+    pub value: String,
+    /// Share of payments, in percent, before the window and in it.
+    pub share_before: f64,
+    pub share_now: f64,
+    pub usual_approval: f64,
+}
+
+/// Why approval dropped in an incident window, against the period just before it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyticsIncidentExplanation {
+    pub merchant_id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub baseline_start_ms: i64,
+    pub baseline_end_ms: i64,
+    pub kind: ExplanationKind,
+    /// The smallest set of attribute values that holds the drop; empty unless `concentrated`.
+    pub slice: Vec<ExplanationCondition>,
+    /// Settled payments of the slice (or of all payments) in the window.
+    pub payments: u64,
+    /// Approval in the window and its usual rate, in percent.
+    pub approval: Option<f64>,
+    pub usual_approval: Option<f64>,
+    /// Share of the window's extra failures the slice holds, 0 to 1.
+    pub share_of_drop: Option<f64>,
+    /// Attributes outside the slice whose values degraded: the drop is across them.
+    pub spread: Vec<ExplanationAttribute>,
+    /// For each attribute in the slice, how its other values did.
+    pub siblings: Vec<ExplanationAttribute>,
+    /// Values the slice can't be separated from: its only value of an attribute that has several.
+    pub confounded: Vec<ExplanationCondition>,
+    /// The failure reason that grew most in the slice.
+    pub top_reason: Option<String>,
+    pub mix: Option<ExplanationMix>,
+    /// The slice's cost per currency, largest first; empty unless `concentrated` or `everywhere`.
+    pub impact: Vec<ExplanationImpact>,
+}
+
+/// What an incident's failures were worth in one currency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplanationImpact {
+    pub currency: String,
+    /// Settled payments, and those with a recorded amount (the only ones the amounts cover).
+    pub payments: u64,
+    pub priced_payments: u64,
+    pub failed_payments: u64,
+    /// Failures beyond what the slice's usual failure rate predicts for this traffic.
+    pub excess_failed_payments: f64,
+    pub attempted_amount: f64,
+    pub failed_amount: f64,
+    /// Failed amount beyond the usual failure rate, after smart retries: the incident's cost.
+    pub excess_failed_amount: f64,
+    /// Payments whose routed attempt failed and whose smart retry succeeded, and their amount.
+    pub recovered_payments: u64,
+    pub recovered_amount: f64,
+}
+
+/// What the incident `start_ms`..`end_ms` cost on each value of a transaction-story split.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyticsTimelineImpactResponse {
+    pub merchant_id: String,
+    pub dimension: TimelineDimension,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The period each value's usual failure rate is measured over.
+    pub baseline_start_ms: i64,
+    pub baseline_end_ms: i64,
+    /// One entry per value and currency, largest excess failed amount first.
+    pub values: Vec<TimelineValueImpact>,
+}
+
+/// One split value's cost in one currency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineValueImpact {
+    pub value: String,
+    #[serde(flatten)]
+    pub impact: ExplanationImpact,
 }
 
 /// One SR dimension that carried payments in the window.

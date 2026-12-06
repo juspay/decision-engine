@@ -179,14 +179,14 @@ test.describe('Transaction story', () => {
     await expect(splitMenu.getByRole('menuitemradio', { name: 'Country' })).toHaveCount(0)
     await authedPage.keyboard.press('Escape')
 
-    await authedPage.getByRole('button', { name: /^Dimension:/ }).click()
+    await authedPage.getByRole('button', { name: /^Payment clusters:/ }).click()
     await authedPage.getByRole('menuitemradio', { name: 'ORDER_PAYMENT · CREDIT · CARD · VISA · USD' }).click()
-    await expect.poll(() => requested.at(-1)).toBe(VISA_CREDIT)
 
-    // Inside one dimension only connector varies, so it is the only split.
+    // A picked cluster opens on "All"; inside it only connector varies, which narrows into it.
     await authedPage.getByRole('button', { name: /^Split by:/ }).click()
-    await expect(authedPage.getByRole('menu', { name: 'Split by' }).getByRole('menuitemradio')).toHaveText(['Connector'])
-    await authedPage.keyboard.press('Escape')
+    await expect(authedPage.getByRole('menu', { name: 'Split by' }).getByRole('menuitemradio')).toHaveText(['All', 'Connector'])
+    await authedPage.getByRole('menuitemradio', { name: 'Connector' }).click()
+    await expect.poll(() => requested.at(-1)).toBe(VISA_CREDIT)
 
     await expect(authedPage.getByTestId('story-headline')).toContainText('ORDER_PAYMENT · CREDIT · CARD · VISA · USD')
     await expect(authedPage.getByTestId('story-headline')).toContainText('adyen')
@@ -241,10 +241,11 @@ test.describe('Transaction story', () => {
     await authedPage.goto('/analytics')
     await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
 
-    await authedPage.getByRole('button', { name: /^Dimension:/ }).click()
+    await authedPage.getByRole('button', { name: /^Payment clusters:/ }).click()
     await authedPage.getByRole('menuitemradio', { name: 'ORDER_PAYMENT · DEBIT · CARD · MASTERCARD · USD · THREE_DS' }).click()
     await authedPage.getByRole('button', { name: /^Split by:/ }).click()
     await expect(authedPage.getByRole('menu', { name: 'Split by' }).getByRole('menuitemradio')).toHaveText([
+      'All',
       'Connector',
       'Payment method type',
       'Card network',
@@ -270,6 +271,234 @@ test.describe('Transaction story', () => {
     expect(visa.every((severity) => severity === 'ok')).toBe(true)
   })
 
+  test('the headline states why approval dropped and opens the view that shows it', async ({ authedPage }) => {
+    await stubDimensions(authedPage, {
+      merchant_id: 'merchant_story_e2e',
+      range: '1h',
+      start_ms: 0,
+      end_ms: 0,
+      configured_fields: ['card_network'],
+      dimensions: [],
+      splits: ['connector', 'card_network', 'country'],
+    })
+    // The connector view flags adyen; the explanation finds the drop is Visa's, on every connector.
+    await authedPage.route(
+      (url) => url.pathname.endsWith('/analytics/transaction-timeline'),
+      (route: Route) => {
+        const dimension = new URL(route.request().url()).searchParams.get('dimension')
+        const base = timeline((index) => ({ stripe: [92, 8], adyen: index === OUTAGE_INDEX ? [10, 90] : [92, 8] }))
+        if (dimension !== 'card_network') return route.fulfill({ json: { ...base, sr_dimension: null } })
+        const points = []
+        for (let index = 0; index < BUCKETS; index += 1) {
+          const bucketMs = base.start_ms + index * BUCKET_MS
+          for (const [value, success, failure] of [
+            ['VISA', index === OUTAGE_INDEX ? 30 : 92, index === OUTAGE_INDEX ? 70 : 8],
+            ['MASTERCARD', 92, 8],
+          ] as const) {
+            points.push({ bucket_ms: bucketMs, value, connector: 'adyen', total: success + failure, success, failure, pending: 0 })
+          }
+        }
+        return route.fulfill({ json: { ...base, dimension: 'card_network', sr_dimension: null, points } })
+      },
+    )
+    const explained: URLSearchParams[] = []
+    await authedPage.route(
+      (url) => url.pathname.endsWith('/analytics/transaction-timeline/explain'),
+      (route: Route) => {
+        explained.push(new URL(route.request().url()).searchParams)
+        return route.fulfill({
+          json: {
+            merchant_id: 'merchant_story_e2e',
+            start_ms: 0,
+            end_ms: 0,
+            baseline_start_ms: 0,
+            baseline_end_ms: 0,
+            kind: 'concentrated',
+            slice: [{ attribute: 'card_network', value: 'VISA' }],
+            payments: 889,
+            approval: 30.8,
+            usual_approval: 93,
+            share_of_drop: 0.99,
+            spread: [
+              { attribute: 'connector', degraded: ['adyen', 'stripe'], healthy: [], values: [] },
+              { attribute: 'country', degraded: ['GB', 'US'], healthy: [], values: [] },
+            ],
+            siblings: [{ attribute: 'card_network', degraded: [], healthy: ['MASTERCARD', 'AMEX'], values: [] }],
+            confounded: [],
+            top_reason: 'Do not honor',
+            mix: null,
+            impact: [
+              {
+                currency: 'USD',
+                payments: 889,
+                priced_payments: 889,
+                failed_payments: 615,
+                excess_failed_payments: 553.2,
+                attempted_amount: 88_900,
+                failed_amount: 61_500,
+                excess_failed_amount: 55_277,
+                recovered_payments: 40,
+                recovered_amount: 3_120,
+              },
+            ],
+          },
+        })
+      },
+    )
+    // adyen's extra failures are beyond chance; stripe's few are noise and show no loss.
+    const impactOf = (value: string, payments: number, failed: number, excess: number, amount: number) => ({
+      value,
+      currency: 'USD',
+      payments,
+      priced_payments: payments,
+      failed_payments: failed,
+      excess_failed_payments: excess,
+      attempted_amount: payments * 100,
+      failed_amount: failed * 100,
+      excess_failed_amount: amount,
+      recovered_payments: 0,
+      recovered_amount: 0,
+    })
+    await authedPage.route(
+      (url) => url.pathname.endsWith('/analytics/transaction-timeline/impact'),
+      (route: Route) =>
+        route.fulfill({
+          json: {
+            merchant_id: 'merchant_story_e2e',
+            dimension: new URL(route.request().url()).searchParams.get('dimension'),
+            start_ms: 0,
+            end_ms: 0,
+            baseline_start_ms: 0,
+            baseline_end_ms: 0,
+            values: [impactOf('adyen', 889, 615, 553, 55_277), impactOf('stripe', 660, 50, 4, 380)],
+          },
+        }),
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+
+    // The explanation is asked for the headline incident's own window.
+    await expect.poll(() => explained.length).toBeGreaterThan(0)
+    const asked = explained[0]
+    expect(Number(asked.get('end_ms'))).toBeGreaterThan(Number(asked.get('start_ms')))
+
+    const headline = authedPage.getByTestId('story-headline')
+    await expect(headline).toContainText('VISA failing · 30.8% approved (usually 93%)')
+    // It answers why: what is failing and how, then what shows it.
+    await expect(authedPage.getByTestId('story-why')).toHaveText(
+      'Why: VISA cards are being declined with “Do not honor” — on every connector and country, while MASTERCARD and AMEX are normalShow me',
+    )
+    const impact = headline.getByTestId('story-impact')
+    await expect(impact).toHaveText('$55,277 lost· $3,120 recovered by retry')
+    // The tooltip names the explained slice, the extra failures and the total failed.
+    await expect(impact).toHaveAttribute('title', /^Lost on VISA: .*553 more failed payments than usual; \$61,500 failed in all\./)
+    const adyenStrip = authedPage.getByTestId('story-strip').filter({ hasText: 'adyen' })
+    await expect(adyenStrip.getByTestId('story-strip-loss')).toHaveText('$55.3K lost')
+    await expect(authedPage.getByTestId('story-strip-loss')).toHaveCount(1)
+    await expect(authedPage.getByTestId('story-incident').first()).toContainText('VISA failing')
+
+    await authedPage.getByRole('button', { name: 'Show me' }).click()
+    await expect(authedPage.getByRole('button', { name: /^Split by:/ })).toContainText('Card network')
+    await expect(authedPage.getByRole('tab', { name: /VISA/ })).toHaveAttribute('aria-selected', 'true')
+  })
+
+  test('the page opens on every payment cluster, and a cluster can be compared with all the others', async ({
+    authedPage,
+  }) => {
+    const VISA_DEBIT = 'ORDER_PAYMENT, DEBIT, CARD, VISA, USD'
+    await stubDimensions(authedPage, {
+      merchant_id: 'merchant_story_e2e',
+      range: '1h',
+      start_ms: 0,
+      end_ms: 0,
+      configured_fields: ['card_network', 'currency'],
+      dimensions: [
+        { value: VISA_DEBIT, payments: 500, fixed: { payment_method: 'CARD', payment_method_type: 'DEBIT', card_network: 'VISA', currency: 'USD' }, splits: ['connector'] },
+        { value: 'ORDER_PAYMENT, CREDIT, CARD, AMEX, USD', payments: 200, fixed: { payment_method: 'CARD', payment_method_type: 'CREDIT', card_network: 'AMEX', currency: 'USD' }, splits: ['connector'] },
+      ],
+      splits: ['connector', 'sr_dimension', 'payment_method_type', 'card_network'],
+    })
+    const requests: URLSearchParams[] = []
+    await authedPage.route(
+      (url) => url.pathname.endsWith('/analytics/transaction-timeline'),
+      (route: Route) => {
+        const params = new URL(route.request().url()).searchParams
+        requests.push(params)
+        const base = timeline(() => ({ stripe: [92, 8], adyen: [92, 8] }))
+        const points = base.points.map((point, index) => ({ ...point, value: index % 2 ? VISA_DEBIT : 'ORDER_PAYMENT, CREDIT, CARD, AMEX, USD' }))
+        return route.fulfill({ json: { ...base, dimension: params.get('dimension'), sr_dimension: params.get('sr_dimension'), points } })
+      },
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+
+    await expect(authedPage.getByRole('button', { name: /^Payment clusters:/ })).toContainText('All')
+    await expect(authedPage.getByRole('button', { name: /^Split by:/ })).toContainText('All')
+    await expect.poll(() => requests.at(-1)?.get('dimension')).toBe('sr_dimension')
+
+    // Pick one cluster: Split by opens on "All", every cluster focused on the picked one.
+    await authedPage.getByRole('button', { name: /^Payment clusters:/ }).click()
+    await authedPage.getByRole('menuitemradio', { name: 'ORDER_PAYMENT · DEBIT · CARD · VISA · USD' }).click()
+    await expect(authedPage.getByRole('button', { name: /^Split by:/ })).toContainText('All')
+    // Same request as the default view (may be served from cache, so check the load requests).
+    expect(requests.some((params) => params.get('dimension') === 'sr_dimension' && !params.get('sr_dimension') && !params.get('card_network'))).toBe(true)
+    await expect(authedPage.getByRole('tab', { name: /VISA · USD/ })).toHaveAttribute('aria-selected', 'true')
+    await expect(authedPage.getByTestId('story-strip')).toHaveCount(2)
+    await expect(authedPage.getByTestId('story-headline')).toContainText('All payment clusters')
+
+    // Rows show only differing parts, on one line with their rate.
+    await expect(authedPage.getByText('All ORDER_PAYMENT · CARD · USD')).toBeVisible()
+    const visaStrip = authedPage.getByTestId('story-strip').filter({ hasText: 'DEBIT · VISA' })
+    await expect(visaStrip.getByRole('button')).toHaveAttribute('title', /^ORDER_PAYMENT · DEBIT · CARD · VISA · USD\n/)
+    const name = await visaStrip.getByText('DEBIT · VISA', { exact: true }).boundingBox()
+    const rate = await visaStrip.getByText(/approved$/).boundingBox()
+    expect(Math.abs((name?.y ?? 0) + (name?.height ?? 0) / 2 - ((rate?.y ?? 0) + (rate?.height ?? 0) / 2))).toBeLessThan(4)
+  })
+
+  test('a thin connector failing through an incident is flagged, and traffic stopping everywhere flags no connector', async ({
+    authedPage,
+  }) => {
+    // adyen collapses; stripe fails 4 of 5 thin buckets; then all traffic stops.
+    const incident = [5, 6, 7, 8, 9]
+    const stripeIncident: [number, number][] = [[0, 1], [1, 0], [0, 1], [0, 1], [0, 1]]
+    await stubTimeline(
+      authedPage,
+      timeline((index) =>
+        index >= 10
+          ? { adyen: [0, 0], stripe: [0, 0] }
+          : incident.includes(index)
+            ? { adyen: [70, 130], stripe: stripeIncident[index - 5] }
+            : { adyen: [186, 14], stripe: [45, 3] },
+      ),
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+
+    const severitiesOf = (name: string) =>
+      authedPage
+        .getByTestId('story-strip')
+        .filter({ hasText: name })
+        .locator('[data-severity]')
+        .evaluateAll((els) => els.map((el) => el.getAttribute('data-severity')))
+    await expect(authedPage.getByTestId('story-strip').filter({ hasText: 'stripe' }).locator('[data-severity]')).toHaveCount(BUCKETS)
+    const stripe = await severitiesOf('stripe')
+    const adyen = await severitiesOf('adyen')
+    // stripe's thin incident buckets are flagged as one approval problem...
+    for (const index of [5, 7, 8, 9]) expect(stripe[index]).not.toBe('ok')
+    // ...and neither connector is flagged for the merchant-wide quiet spell.
+    expect(stripe[10]).toBe('ok')
+    expect(adyen[10]).toBe('ok')
+
+    // Focusing stripe tells its incident instead of "All clear".
+    await authedPage.getByRole('tab', { name: /^stripe/ }).click()
+    await expect(authedPage.getByTestId('story-headline')).not.toContainText('All clear')
+    await expect(authedPage.getByTestId('story-incident').first()).toContainText('Approval rate 20% over 25 min')
+
+    // The quiet spell is still told once, on all payments.
+    await authedPage.getByRole('tab', { name: /^All payments/ }).click()
+    await expect(authedPage.getByTestId('story-incident').filter({ hasText: 'No traffic' })).toHaveCount(1)
+  })
+
   test('noise and a small-sample dip stay green and the headline says all clear', async ({ authedPage }) => {
     // stripe wobbles between 88% and 94% on 100 payments a bucket. adyen sees 10 a bucket at 90%
     // and once 6 of 10: a 30-point drop, but 4 failures in 10 happens by chance ~1% of the time,
@@ -290,6 +519,7 @@ test.describe('Transaction story', () => {
     expect(severities.every((severity) => severity === 'ok')).toBe(true)
     await expect(authedPage.getByTestId('story-headline')).toContainText('All clear')
     await expect(authedPage.getByTestId('story-incident')).toHaveCount(0)
+    await expect(authedPage.getByTestId('story-impact')).toHaveCount(0)
 
     await bars(authedPage).nth(OUTAGE_INDEX).hover()
     await expect(tooltip(authedPage)).toHaveCount(0)

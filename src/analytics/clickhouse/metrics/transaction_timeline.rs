@@ -219,13 +219,14 @@ fn decision_filters(
     filters
 }
 
-fn series_query(
+/// One row per payment in the window with its routed (non-retry) outcome; `with_impact` adds money.
+pub(crate) fn payments_fragment(
     query: &AnalyticsQuery,
-    dimension: TimelineDimension,
     sr_dimension: Option<&str>,
     (start_ms, end_ms): (i64, i64),
-    bucket_ms: i64,
-) -> BoundQueryBuilder {
+    columns: &[(&str, &str)],
+    with_impact: bool,
+) -> SqlFragment {
     let decision_filters = decision_filters(query, sr_dimension, (start_ms, end_ms));
     let (decision_predicate, mut binds) = predicate_and_binds(&decision_filters);
 
@@ -240,31 +241,82 @@ fn series_query(
     let (outcome_predicate, outcome_binds) = predicate_and_binds(&outcome_filters);
     binds.extend(outcome_binds);
 
-    let dimension_column = dimension.column();
+    let decided_columns: String = columns
+        .iter()
+        .map(|(column, alias)| format!("argMax(ifNull({column}, ''), created_at_ms) AS {alias}, "))
+        .collect();
+    let mut joined_columns: String = columns
+        .iter()
+        .map(|(_, alias)| format!("d.{alias} AS {alias}, "))
+        .collect();
+    let mut decided_columns = decided_columns;
+    let mut final_columns = String::new();
+    if with_impact {
+        decided_columns.push_str("argMax(amount, created_at_ms) AS amount, ");
+        joined_columns
+            .push_str("d.amount AS amount, o.final_status AS final_status, o.retried AS retried, ");
+        final_columns.push_str(
+            ", argMax(upper(ifNull(status, '')), created_at_ms) AS final_status, \
+             max(is_smart_retry) AS retried",
+        );
+    }
     let decisions = format!(
         "SELECT assumeNotNull(payment_id) AS pid, \
          min(created_at_ms) AS decided_at_ms, \
          argMax(ifNull(gateway, ''), created_at_ms) AS decided_gateway, \
-         argMax(ifNull({dimension_column}, ''), created_at_ms) AS dim_value, \
+         {decided_columns}\
          argMax(ifNull(routing_approach, ''), created_at_ms) AS approach \
          FROM {DOMAIN_TABLE} WHERE {decision_predicate} GROUP BY pid"
     );
     let outcomes = format!(
         "SELECT assumeNotNull(payment_id) AS pid, \
-         argMax(upper(ifNull(status, '')), created_at_ms) AS outcome_status, \
-         argMax(ifNull(gateway, ''), created_at_ms) AS outcome_gateway, \
-         argMax({FAILURE_REASON_EXPR}, created_at_ms) AS outcome_reason \
+         argMaxIf(upper(ifNull(status, '')), created_at_ms, is_smart_retry = 0) AS outcome_status, \
+         argMaxIf(ifNull(gateway, ''), created_at_ms, is_smart_retry = 0) AS outcome_gateway, \
+         argMaxIf({FAILURE_REASON_EXPR}, created_at_ms, is_smart_retry = 0) AS outcome_reason\
+         {final_columns} \
          FROM {DOMAIN_TABLE} WHERE {outcome_predicate} GROUP BY pid"
     );
-    // Unmatched LEFT JOIN columns come back as '' (join_use_nulls is off), which reads as pending.
     let joined = format!(
-        "(SELECT d.decided_at_ms AS decided_at_ms, d.dim_value AS dim_value, d.approach AS approach, \
+        "(SELECT d.decided_at_ms AS decided_at_ms, {joined_columns}d.approach AS approach, \
          if(o.outcome_gateway != '', o.outcome_gateway, d.decided_gateway) AS connector, \
          o.outcome_status AS outcome_status, o.outcome_reason AS outcome_reason \
          FROM ({decisions}) AS d LEFT JOIN ({outcomes}) AS o ON d.pid = o.pid)"
     );
+    SqlFragment::with_binds(joined, binds)
+}
 
-    let success_in = status_in_sql(&txn_success_states());
+/// The SQL that classifies `outcome_status` from [`payments_fragment`].
+pub(crate) fn outcome_expr() -> String {
+    outcome_class("outcome_status")
+}
+
+/// [`outcome_expr`] for the payment's status after any smart retry (`final_status`, impact only).
+pub(crate) fn final_outcome_expr() -> String {
+    outcome_class("final_status")
+}
+
+fn outcome_class(column: &str) -> String {
+    format!(
+        "multiIf({column} IN {}, 'success', {column} IN {}, 'failure', 'pending')",
+        status_in_sql(&txn_success_states()),
+        status_in_sql(&txn_failure_states()),
+    )
+}
+
+fn series_query(
+    query: &AnalyticsQuery,
+    dimension: TimelineDimension,
+    sr_dimension: Option<&str>,
+    window: (i64, i64),
+    bucket_ms: i64,
+) -> BoundQueryBuilder {
+    let fragment = payments_fragment(
+        query,
+        sr_dimension,
+        window,
+        &[(dimension.column(), "dim_value")],
+        false,
+    );
     let failure_in = status_in_sql(&txn_failure_states());
     let value_expr = if dimension == TimelineDimension::Connector {
         "connector"
@@ -272,15 +324,12 @@ fn series_query(
         "dim_value"
     };
 
-    let mut builder = BoundQueryBuilder::from_fragment(SqlFragment::with_binds(joined, binds));
+    let mut builder = BoundQueryBuilder::from_fragment(fragment);
     builder.extend_selects([
         format!("intDiv(decided_at_ms, {bucket_ms}) * {bucket_ms} AS bucket_ms"),
         format!("{value_expr} AS value"),
         "connector".to_string(),
-        format!(
-            "multiIf(outcome_status IN {success_in}, 'success', \
-             outcome_status IN {failure_in}, 'failure', 'pending') AS outcome"
-        ),
+        format!("{} AS outcome", outcome_expr()),
         format!("if(outcome_status IN {failure_in}, outcome_reason, '') AS reason"),
         "approach".to_string(),
         "count() AS count".to_string(),

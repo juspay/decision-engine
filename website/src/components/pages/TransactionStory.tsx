@@ -11,11 +11,19 @@ import {
   DIMENSION_OPTIONS,
   groupEpisodes,
   displayDimensionValue,
+  distinctLabelParts,
+  EXPLAINABLE_KINDS,
+  explanationText,
   formatSrDimension,
+  headlineEpisode,
   formatRate,
+  impactSummary,
+  sliceContext,
+  valueLosses,
+  type ExplanationText,
+  type ImpactSummary,
   SEVERITY_COLOR,
   SEVERITY_LABEL,
-  SEVERITY_RANK,
   summarizeDimensionValues,
   worstSeverity,
   type BucketStory,
@@ -25,6 +33,8 @@ import {
   type SliceStory,
 } from '../../lib/transactionStory'
 import type {
+  AnalyticsIncidentExplanation,
+  AnalyticsTimelineImpactResponse,
   AnalyticsRangeValue,
   AnalyticsTimelineDimensionsResponse,
   AnalyticsTransactionTimelineResponse,
@@ -113,6 +123,21 @@ function siblingFilters(selected: TimelineDimensionOption, open: TimelineDimensi
   return Object.fromEntries(
     Object.entries(selected.fixed).filter(([key]) => key !== open && COMPONENT_SPLITS.includes(key as TimelineDimension)),
   )
+}
+
+/** An incident endpoint (`explain` or `impact`) for one incident, with the story's filters. */
+function incidentUrl(
+  endpoint: 'explain' | 'impact',
+  incident: { startMs: number; endMs: number },
+  srDimension: string | null,
+  filters: Record<string, string>,
+  dimension?: TimelineDimension,
+) {
+  const params = new URLSearchParams({ start_ms: String(incident.startMs), end_ms: String(incident.endMs) })
+  if (srDimension !== null) params.set('sr_dimension', srDimension)
+  if (dimension) params.set('dimension', dimension)
+  for (const [key, value] of Object.entries(filters)) params.set(key, value)
+  return `/analytics/transaction-timeline/${endpoint}?${params.toString()}`
 }
 
 function dimensionsUrl(range: AnalyticsRangeValue, window: TimeWindow | undefined) {
@@ -324,14 +349,24 @@ function VolumeChart({
 /** One row per dimension value: a status-page style strip of its buckets. */
 function DimensionStrip({
   label,
+  fullLabel,
   story,
   selected,
   onSelect,
+  loss,
+  lossColumn,
 }: {
+  /** The name shown: parts every row shares may be left out (they are said above the list). */
   label: string
+  /** The whole name, for the tooltip. */
+  fullLabel: string
   story: SliceStory
   selected: boolean
   onSelect: () => void
+  /** What the headline incident cost on this value, e.g. "$9.1k". */
+  loss?: string
+  /** Whether any row shows a loss: keeps the column (empty here) so every row's numbers line up. */
+  lossColumn: boolean
 }) {
   const [hovered, setHovered] = useState<number | null>(null)
   const peak = Math.max(1, ...story.buckets.map((bucket) => bucket.total))
@@ -344,20 +379,29 @@ function DimensionStrip({
       className={`rounded-2xl border px-4 py-3 transition ${selected ? 'border-[#3b82f6]/50 bg-[#3b82f6]/[0.04]' : 'border-transparent hover:bg-slate-50 dark:hover:bg-white/[0.02]'}`}
       data-testid="story-strip"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <button type="button" onClick={onSelect} className="flex min-w-0 items-center gap-2 text-left" title="Focus the chart on this value">
+      {/* One line: the name gives way, the numbers sit in aligned columns. */}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={onSelect}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          title={`${fullLabel}\n${story.total.toLocaleString()} payments${flagged ? ` · ${flagged} flagged interval${flagged === 1 ? '' : 's'}` : ''}\nClick to focus the chart on this value`}
+        >
           <SeverityDot severity={severity} />
-          <span className={`truncate text-[14px] font-semibold ${STRONG}`}>{label}</span>
-          <span className={`text-[12px] ${MUTED}`}>{story.total.toLocaleString()} payments</span>
+          {/* The count wraps onto a hidden line before the name is cut short. */}
+          <span className="flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden">
+            <span className={`max-w-full truncate text-[14px] font-semibold leading-5 ${STRONG}`}>{label}</span>
+            <span className={`whitespace-nowrap text-[12px] leading-5 ${MUTED}`}>{story.total.toLocaleString()} payments</span>
+          </span>
         </button>
-        <div className="flex items-center gap-3 text-[12px]">
-          {flagged ? (
-            <span className={MUTED}>
-              {flagged} flagged interval{flagged === 1 ? '' : 's'}
-            </span>
-          ) : null}
-          <span className={`font-semibold tabular-nums ${STRONG}`}>{formatRate(story.authRate)} approved</span>
-        </div>
+        {lossColumn ? (
+          <span className="min-w-[96px] shrink-0 whitespace-nowrap text-right text-[12px] font-medium tabular-nums text-[#dc2626] dark:text-[#f87171]">
+            {loss ? <span data-testid="story-strip-loss">{loss} lost</span> : null}
+          </span>
+        ) : null}
+        <span className={`min-w-[112px] shrink-0 whitespace-nowrap text-right text-[12px] font-semibold tabular-nums ${STRONG}`}>
+          {formatRate(story.authRate)} approved
+        </span>
       </div>
       <div className="relative mt-2" onMouseLeave={() => setHovered(null)}>
         <div className="flex h-9 items-end gap-[2px]">
@@ -545,22 +589,24 @@ function Headline({
   episodes,
   windowLabel,
   subject,
+  why,
+  impact,
 }: {
   slice: SliceStory
   episodes: Episode[]
   windowLabel: string
   subject: string
+  /** The headline incident's explanation, and how to open the view that shows it. */
+  why?: ExplanationText & { onShow?: () => void }
+  /** What the headline incident cost. */
+  impact?: ImpactSummary | null
 }) {
   const counts = episodes.reduce<Record<Severity, number>>(
     (acc, episode) => ({ ...acc, [episode.severity]: acc[episode.severity] + 1 }),
     { ok: 0, notice: 0, warning: 0, critical: 0 },
   )
-  const worst = [...episodes].sort(
-    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.endMs - b.startMs - (a.endMs - a.startMs),
-  )[0]
+  const worst = headlineEpisode(episodes)
   const overall: Severity = worst?.severity ?? 'ok'
-
-  const others = episodes.length - 1
 
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
@@ -577,12 +623,36 @@ function Headline({
           </p>
           {worst ? (
             <>
-              <p className={`mt-0.5 text-[18px] font-semibold leading-6 ${STRONG}`}>{worst.primary.title}</p>
+              <p className={`mt-0.5 text-[18px] font-semibold leading-6 ${STRONG}`}>{why?.title ?? worst.primary.title}</p>
               <div className={`mt-1 flex flex-wrap items-center gap-2 text-[12.5px] ${MUTED}`}>
                 <SeverityPill severity={worst.severity} />
                 <span className="tabular-nums">{formatSpan(worst.primary.startMs, worst.primary.endMs)}</span>
-                {others > 0 ? <span>· +{others} more below</span> : null}
               </div>
+              {impact ? (
+                <p className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5" data-testid="story-impact" title={impact.explain}>
+                  <span className="text-[16px] font-semibold tabular-nums text-[#dc2626] dark:text-[#f87171]">
+                    {impact.amount} lost
+                    {impact.others.length ? <span className="text-[13px] font-medium"> + {impact.others.join(', ')}</span> : null}
+                  </span>
+                  {impact.recovered ? <span className={`text-[12.5px] ${MUTED}`}>· {impact.recovered}</span> : null}
+                </p>
+              ) : null}
+              {why ? (
+                <p className={`mt-1.5 text-[13px] leading-5 ${STRONG}`} data-testid="story-why">
+                  <span className="font-semibold">Why: </span>
+                  <span className="font-medium">{why.cause}</span>
+                  {why.evidence ? <span className={MUTED}> — {why.evidence}</span> : null}
+                  {why.onShow ? (
+                    <button
+                      type="button"
+                      onClick={why.onShow}
+                      className="ml-2 text-[12.5px] font-medium text-[#2563eb] hover:underline dark:text-[#60a5fa]"
+                    >
+                      Show me
+                    </button>
+                  ) : null}
+                </p>
+              ) : null}
             </>
           ) : (
             <p className={`mt-0.5 text-[18px] font-semibold leading-6 ${STRONG}`}>
@@ -629,7 +699,7 @@ export function TransactionStory({
   window: TimeWindow | undefined
   refreshToken: number
 }) {
-  const [splitChoice, setSplitChoice] = useState<TimelineDimension>('connector')
+  const [splitChoice, setSplitChoice] = useState<TimelineDimension>('sr_dimension')
   const [srDimension, setSrDimension] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
 
@@ -646,17 +716,18 @@ export function TransactionStory({
   // Inside a dimension: connector, plus each component that has sibling dimensions to compare with.
   const availableSplits: TimelineDimension[] = options.data
     ? selectedDimension
-      ? ['connector', ...componentsWithSiblings(selectedDimension, dimensionOptions)]
+      ? ['sr_dimension', 'connector', ...componentsWithSiblings(selectedDimension, dimensionOptions)]
       : srDimension === null
         ? options.data.splits
         : ['connector']
-    : DIMENSION_OPTIONS.map((option) => option.value).filter((value) => value !== 'sr_dimension')
+    : DIMENSION_OPTIONS.map((option) => option.value)
   const dimension: TimelineDimension = availableSplits.includes(splitChoice) ? splitChoice : 'connector'
   // Splitting a dimension by one of its components compares it with its siblings: every other
   // component stays fixed (as filters) and the chosen one varies, so "DEBIT · MASTERCARD · USD"
   // split by card network shows MASTERCARD, VISA and AMEX for DEBIT · USD.
   const siblingMode = selectedDimension !== undefined && dimension !== 'connector'
-  const requestFilters = siblingMode && selectedDimension ? siblingFilters(selectedDimension, dimension) : {}
+  const requestFilters =
+    siblingMode && selectedDimension && dimension !== 'sr_dimension' ? siblingFilters(selectedDimension, dimension) : {}
   const requestSrDimension = siblingMode ? null : srDimension
 
   const requestUrl = window ? timelineUrl(range, window, dimension, requestSrDimension, requestFilters) : null
@@ -674,7 +745,7 @@ export function TransactionStory({
     label: option.label,
   }))
   const dimensionItems = [
-    { value: ALL_DIMENSIONS, label: 'All dimensions' },
+    { value: ALL_DIMENSIONS, label: 'All' },
     ...dimensionOptions.map((option) => ({
       value: option.value,
       label: formatSrDimension(option.value),
@@ -689,7 +760,9 @@ export function TransactionStory({
   }
   /** Start a sibling comparison focused on the selected dimension's own value. */
   const focusOwnValue = (split: TimelineDimension, option: TimelineDimensionOption | undefined) =>
-    setFocus(option && split !== 'connector' ? option.fixed[split] ?? null : null)
+    setFocus(
+      !option || split === 'connector' ? null : split === 'sr_dimension' ? option.value : option.fixed[split] ?? null,
+    )
 
   const computed = useMemo(() => {
     if (!data) return null
@@ -697,20 +770,61 @@ export function TransactionStory({
     const values = summarizeDimensionValues(data)
     const focusValue = focus !== null && values.some((value) => value.value === focus) ? focus : null
     const allSlice = buildSliceStory(data, null, now)
-    const slice = focusValue === null ? allSlice : buildSliceStory(data, focusValue, now)
+    // Judge each value against merchant-wide quiet spells and incidents.
+    const context = sliceContext(allSlice)
+    const slice = focusValue === null ? allSlice : buildSliceStory(data, focusValue, now, context)
     // Strips leave out merchant-wide signals (rejected API calls) that no single value owns.
     const strips = values
       .slice(0, MAX_STRIPS)
-      .map((value) => ({ ...value, story: buildSliceStory(data, value.value, now, { merchantWide: false }) }))
+      .map((value) => ({ ...value, story: buildSliceStory(data, value.value, now, { merchantWide: false, ...context }) }))
     const episodes = groupEpisodes(buildIncidents(slice.buckets))
     return { values, focusValue, slice, allSeverity: worstSeverity(allSlice.buckets), strips, episodes }
   }, [data, dimension, focus])
+
+  // Explain the incident the headline leads with, when it is about approval dropping.
+  const leading = computed ? headlineEpisode(computed.episodes)?.primary : undefined
+  const explainable = leading && EXPLAINABLE_KINDS.includes(leading.kind) ? leading : undefined
+  const explanation = useSWR<AnalyticsIncidentExplanation>(
+    explainable && window ? [incidentUrl('explain', explainable, requestSrDimension, requestFilters), refreshToken] as const : null,
+    ([url]: readonly [string, number]) => fetcher<AnalyticsIncidentExplanation>(url),
+    { revalidateOnFocus: false },
+  )
+  // The incident's cost per value, keyed on the split the rows were drawn with.
+  const drawnSplit = data?.dimension
+  const valueImpact = useSWR<AnalyticsTimelineImpactResponse>(
+    explainable && window && drawnSplit
+      ? [incidentUrl('impact', explainable, requestSrDimension, requestFilters, drawnSplit), refreshToken] as const
+      : null,
+    ([url]: readonly [string, number]) => fetcher<AnalyticsTimelineImpactResponse>(url),
+    { revalidateOnFocus: false },
+  )
+  const stripLabels = distinctLabelParts(
+    (computed?.strips ?? []).map((strip) => displayDimensionValue(dimension, strip.value)),
+  )
+  const losses = valueLosses(valueImpact.data?.dimension === drawnSplit ? valueImpact.data : undefined)
+  const whyText = explanation.data ? explanationText(explanation.data) : null
+  const firstCondition = explanation.data?.kind === 'concentrated' ? explanation.data.slice[0] : undefined
+  const why = whyText
+    ? {
+        ...whyText,
+        // Open the split that shows it: the cause's attribute, focused on its value.
+        onShow:
+          firstCondition && availableSplits.includes(firstCondition.attribute)
+            ? () => {
+                setSplitChoice(firstCondition.attribute)
+                setFocus(firstCondition.value)
+              }
+            : undefined,
+      }
+    : undefined
 
   const openNoun = DIMENSION_OPTIONS.find((option) => option.value === dimension)?.noun ?? dimension
   const scopeLabel =
     srDimension === null
       ? 'All payments'
-      : siblingMode && selectedDimension
+      : siblingMode && dimension === 'sr_dimension'
+        ? 'All payment clusters'
+        : siblingMode && selectedDimension
         ? formatSrDimension(
             srDimension
               .split(', ')
@@ -720,8 +834,18 @@ export function TransactionStory({
         : formatSrDimension(srDimension)
   const subject =
     computed?.focusValue != null
-      ? `${srDimension === null ? '' : `${scopeLabel} · `}${dimensionMeta.label}: ${displayDimensionValue(dimension, computed.focusValue)}`
+      ? `${srDimension === null ? '' : `${scopeLabel} · `}${dimensionMeta.noun.charAt(0).toUpperCase()}${dimensionMeta.noun.slice(1)}: ${displayDimensionValue(dimension, computed.focusValue)}`
       : scopeLabel
+  // The incident's cost covers what the explanation covered: the page's filters (or its slice).
+  const impact = explanation.data ? impactSummary(explanation.data, scopeLabel) : null
+  // The feed tells the headline incident the way the headline does, once its cause is known.
+  const headline = computed ? headlineEpisode(computed.episodes) : undefined
+  const feedEpisodes =
+    computed && headline && whyText
+      ? computed.episodes.map((episode) =>
+          episode === headline ? { ...episode, primary: { ...episode.primary, title: whyText.title, detail: whyText.detail } } : episode,
+        )
+      : computed?.episodes ?? []
   const windowLabel = formatWindowLabel(range, range === 'custom' ? window : undefined)
 
   return (
@@ -739,13 +863,15 @@ export function TransactionStory({
               {timeline.isValidating && data ? <Spinner size={14} /> : null}
               {dimensionOptions.length > 0 ? (
                 <SelectMenu
-                  label="Dimension"
+                  label="Payment clusters"
                   items={dimensionItems}
                   value={srDimension ?? ALL_DIMENSIONS}
                   onSelect={(next) => {
                     const chosen = next === ALL_DIMENSIONS ? null : next
+                    const split = chosen !== null ? 'sr_dimension' : splitChoice
                     setSrDimension(chosen)
-                    focusOwnValue(splitChoice, dimensionOptions.find((option) => option.value === chosen))
+                    setSplitChoice(split)
+                    focusOwnValue(split, dimensionOptions.find((option) => option.value === chosen))
                   }}
                 />
               ) : null}
@@ -769,7 +895,14 @@ export function TransactionStory({
             </div>
           ) : (
             <>
-              <Headline slice={computed.slice} episodes={computed.episodes} windowLabel={windowLabel} subject={subject} />
+              <Headline
+                slice={computed.slice}
+                episodes={computed.episodes}
+                windowLabel={windowLabel}
+                subject={subject}
+                why={why}
+                impact={impact}
+              />
 
               <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label={`Focus on a ${dimensionMeta.noun}`}>
                 <FocusChip active={computed.focusValue === null} onClick={() => setFocus(null)} severity={computed.allSeverity}>
@@ -811,17 +944,25 @@ export function TransactionStory({
             <CardHeader className="!py-4">
               <h3 className={`text-[15px] font-semibold ${STRONG}`}>By {dimensionMeta.noun}</h3>
               <p className={`mt-0.5 text-[13px] ${MUTED}`}>
+                {stripLabels.shared.length ? (
+                  <>
+                    All <span className={`font-medium ${STRONG}`}>{stripLabels.shared.join(' · ')}</span> ·{' '}
+                  </>
+                ) : null}
                 Click a name to focus the chart.
               </p>
             </CardHeader>
             <CardBody className="!px-3 space-y-1">
-              {computed.strips.map((strip) => (
+              {computed.strips.map((strip, index) => (
                 <DimensionStrip
                   key={strip.value}
-                  label={displayDimensionValue(dimension, strip.value)}
+                  label={stripLabels.short[index]}
+                  fullLabel={displayDimensionValue(dimension, strip.value)}
                   story={strip.story}
                   selected={computed.focusValue === strip.value}
                   onSelect={() => setFocus(computed.focusValue === strip.value ? null : strip.value)}
+                  loss={losses.get(strip.value)}
+                  lossColumn={computed.strips.some((other) => losses.has(other.value))}
                 />
               ))}
               {computed.values.length > MAX_STRIPS ? (
@@ -841,7 +982,7 @@ export function TransactionStory({
             </CardHeader>
             <CardBody className="max-h-[560px] overflow-y-auto">
               <IncidentFeed
-                episodes={computed.episodes}
+                episodes={feedEpisodes}
                 dimension={dimension}
                 bucketMs={data!.bucket_ms}
                 focus={computed.focusValue}

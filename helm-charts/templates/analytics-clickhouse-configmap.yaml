@@ -158,10 +158,13 @@ data:
         details Nullable(String),
         created_at_ms Int64,
         created_at DateTime64(3, 'UTC') MATERIALIZED fromUnixTimestamp64Milli(created_at_ms),
-        -- The SR v3 cluster a score snapshot belongs to and its dimensions, taken from details once
-        -- at insert so routing events group by them without reading the much larger details column.
-        sr_dimension LowCardinality(String) MATERIALIZED ifNull(JSONExtractString(details, 'sr_dimension'), ''),
-        sr_dimensions LowCardinality(String) MATERIALIZED ifNull(JSONExtractRaw(details, 'sr_dimensions'), '')
+        -- Filled from details by analytics_domain_events_mv; older rows read the default, never details.
+        sr_dimension LowCardinality(String) DEFAULT '',
+        sr_dimensions LowCardinality(String) DEFAULT '',
+        -- The decision's payment amount, in the request's currency.
+        amount Nullable(Float64) DEFAULT NULL,
+        -- 1 on the /update-gateway-score call reporting a smart-retry attempt (isSmartRetry).
+        is_smart_retry UInt8 DEFAULT 0
     ) ENGINE = ReplacingMergeTree(event_id)
     PARTITION BY toYYYYMM(created_at)
     ORDER BY (
@@ -180,11 +183,12 @@ data:
     )
     TTL created_at + INTERVAL 18 MONTH;
 
-    -- Tables created before the SR cluster columns existed get them on the next install or
-    -- upgrade, a no-op otherwise.
-    ALTER TABLE {{ .Values.analytics.clickhouse.database }}.analytics_domain_events
-        ADD COLUMN IF NOT EXISTS sr_dimension LowCardinality(String) MATERIALIZED ifNull(JSONExtractString(details, 'sr_dimension'), ''),
-        ADD COLUMN IF NOT EXISTS sr_dimensions LowCardinality(String) MATERIALIZED ifNull(JSONExtractRaw(details, 'sr_dimensions'), '');
+    -- Tables created before these columns existed get them; a no-op otherwise.
+    ALTER TABLE {{ .Values.analytics.clickhouse.database }}.analytics_domain_events_v1
+        ADD COLUMN IF NOT EXISTS sr_dimension LowCardinality(String) DEFAULT '',
+        ADD COLUMN IF NOT EXISTS sr_dimensions LowCardinality(String) DEFAULT '',
+        ADD COLUMN IF NOT EXISTS amount Nullable(Float64) DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS is_smart_retry UInt8 DEFAULT 0;
 
     CREATE TABLE IF NOT EXISTS {{ .Values.analytics.clickhouse.database }}.analytics_domain_events_parse_errors (
         topic String,
@@ -249,6 +253,8 @@ data:
     FROM {{ .Values.analytics.clickhouse.database }}.analytics_domain_events_queue
     WHERE length(_error) > 0;
 
+    -- Recreated so SELECT changes apply; the Kafka consumer group keeps its offsets.
+    DROP VIEW IF EXISTS {{ .Values.analytics.clickhouse.database }}.analytics_domain_events_mv;
     CREATE MATERIALIZED VIEW IF NOT EXISTS {{ .Values.analytics.clickhouse.database }}.analytics_domain_events_mv
     TO {{ .Values.analytics.clickhouse.database }}.analytics_domain_events_v1 AS
     SELECT
@@ -279,6 +285,10 @@ data:
         transaction_count,
         route,
         details,
+        ifNull(JSONExtractString(details, 'sr_dimension'), '') AS sr_dimension,
+        ifNull(JSONExtractRaw(details, 'sr_dimensions'), '') AS sr_dimensions,
+        coalesce(JSONExtract(details, 'request', 'paymentInfo', 'amount', 'Nullable(Float64)'), JSONExtract(details, 'request', 'dynamic_routing_request', 'paymentInfo', 'amount', 'Nullable(Float64)'), JSONExtract(details, 'request', 'static_routing_request', 'parameters', 'amount', 'value', 'Nullable(Float64)'), JSONExtract(details, 'amount', 'Nullable(Float64)')) AS amount,
+        toUInt8(ifNull(JSONExtractBool(details, 'request', 'is_smart_retry'), 0)) AS is_smart_retry,
         created_at_ms
     FROM {{ .Values.analytics.clickhouse.database }}.analytics_domain_events_queue
     WHERE length(_error) = 0;

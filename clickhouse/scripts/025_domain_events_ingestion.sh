@@ -52,10 +52,13 @@ CREATE TABLE IF NOT EXISTS analytics_domain_events (
     details Nullable(String),
     created_at_ms Int64,
     created_at DateTime64(3, 'UTC') MATERIALIZED fromUnixTimestamp64Milli(created_at_ms),
-    -- The SR v3 cluster a score snapshot belongs to and its dimensions, taken from details once at
-    -- insert so routing events group by them without reading the much larger details column.
-    sr_dimension LowCardinality(String) MATERIALIZED ifNull(JSONExtractString(details, 'sr_dimension'), ''),
-    sr_dimensions LowCardinality(String) MATERIALIZED ifNull(JSONExtractRaw(details, 'sr_dimensions'), '')
+    -- Filled from details by analytics_domain_events_mv; older rows read the default, never details.
+    sr_dimension LowCardinality(String) DEFAULT '',
+    sr_dimensions LowCardinality(String) DEFAULT '',
+    -- The decision's payment amount, in the request's currency.
+    amount Nullable(Float64) DEFAULT NULL,
+    -- 1 on the /update-gateway-score call reporting a smart-retry attempt (isSmartRetry).
+    is_smart_retry UInt8 DEFAULT 0
 ) ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(created_at)
 ORDER BY (
@@ -69,10 +72,12 @@ ORDER BY (
 TTL created_at + INTERVAL 18 MONTH
 SETTINGS allow_nullable_key = 1;
 
--- Tables created before the SR cluster columns existed get them here, a no-op otherwise.
+-- Tables created before these columns existed get them; a no-op otherwise.
 ALTER TABLE analytics_domain_events
-    ADD COLUMN IF NOT EXISTS sr_dimension LowCardinality(String) MATERIALIZED ifNull(JSONExtractString(details, 'sr_dimension'), ''),
-    ADD COLUMN IF NOT EXISTS sr_dimensions LowCardinality(String) MATERIALIZED ifNull(JSONExtractRaw(details, 'sr_dimensions'), '');
+    ADD COLUMN IF NOT EXISTS sr_dimension LowCardinality(String) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS sr_dimensions LowCardinality(String) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS amount Nullable(Float64) DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS is_smart_retry UInt8 DEFAULT 0;
 
 DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets_mv;
 DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets;
@@ -324,6 +329,10 @@ SELECT
     transaction_count,
     route,
     details,
+    ifNull(JSONExtractString(details, 'sr_dimension'), '') AS sr_dimension,
+    ifNull(JSONExtractRaw(details, 'sr_dimensions'), '') AS sr_dimensions,
+    coalesce(JSONExtract(details, 'request', 'paymentInfo', 'amount', 'Nullable(Float64)'), JSONExtract(details, 'request', 'dynamic_routing_request', 'paymentInfo', 'amount', 'Nullable(Float64)'), JSONExtract(details, 'request', 'static_routing_request', 'parameters', 'amount', 'value', 'Nullable(Float64)'), JSONExtract(details, 'amount', 'Nullable(Float64)')) AS amount,
+    toUInt8(ifNull(JSONExtractBool(details, 'request', 'is_smart_retry'), 0)) AS is_smart_retry,
     created_at_ms
 FROM analytics_domain_events_queue
 WHERE length(_error) = 0;

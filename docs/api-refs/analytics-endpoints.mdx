@@ -325,6 +325,141 @@ curl "$BASE_URL/analytics/transaction-timeline/dimensions?start_ms=1796322808938
 - `fixed` holds the attributes every payment in that dimension shares. The dashboard adds them to "View payments" links, since Decision Audit has no SR dimension filter.
 - Payments decided before decisions recorded their dimension are listed under an empty `value`.
 
+### Transaction Timeline Explain
+
+Why approval dropped in one incident window: the smallest slice of payments that holds the drop. The dashboard calls it for the headline incident and shows the answer as the headline and its **Why** line.
+
+```bash
+curl "$BASE_URL/analytics/transaction-timeline/explain?start_ms=1796380440000&end_ms=1796380800000" \
+  --header "$AUTH_HEADER" \
+  --header "$TENANT_HEADER"
+```
+
+```json
+{
+  "merchant_id": "merchant_b1fe365c1dfd",
+  "start_ms": 1796380440000,
+  "end_ms": 1796380800000,
+  "baseline_start_ms": 1796376840000,
+  "baseline_end_ms": 1796380440000,
+  "kind": "concentrated",
+  "slice": [
+    {
+      "attribute": "card_network",
+      "value": "VISA"
+    }
+  ],
+  "payments": 889,
+  "approval": 30.82,
+  "usual_approval": 92.96,
+  "share_of_drop": 0.99,
+  "spread": [
+    {
+      "attribute": "connector",
+      "degraded": ["adyen", "stripe"],
+      "healthy": [],
+      "values": [
+        { "value": "adyen", "payments": 515, "approval": 29.5, "usual_approval": 92.7, "degraded": true },
+        { "value": "stripe", "payments": 374, "approval": 32.6, "usual_approval": 93.2, "degraded": true }
+      ]
+    }
+  ],
+  "siblings": [
+    {
+      "attribute": "card_network",
+      "degraded": [],
+      "healthy": ["AMEX", "MASTERCARD"],
+      "values": [
+        { "value": "MASTERCARD", "payments": 657, "approval": 92.8, "usual_approval": 93.0, "degraded": false },
+        { "value": "AMEX", "payments": 246, "approval": 93.1, "usual_approval": 93.8, "degraded": false }
+      ]
+    }
+  ],
+  "confounded": [],
+  "top_reason": "Do not honor",
+  "mix": null,
+  "impact": [
+    {
+      "currency": "USD",
+      "payments": 882,
+      "priced_payments": 882,
+      "failed_payments": 570,
+      "excess_failed_payments": 505.8,
+      "attempted_amount": 66888.58,
+      "failed_amount": 43907.1,
+      "excess_failed_amount": 39035.4,
+      "recovered_payments": 0,
+      "recovered_amount": 0.0
+    }
+  ]
+}
+```
+
+The window is compared with the period just before it (four times the window's length, between 1 and 24 hours). For every slice of payments the endpoint measures its *extra failures*: failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, it narrows to an attribute value (connector, payment method, payment method type, card network, card BIN, currency, country or auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows it further. No attribute or value is special-cased.
+
+- `kind`: `concentrated` (one slice holds the drop: `slice`), `everywhere` (every slice degraded; `spread` shows which values were worst), `mix_shift` (no slice got worse, more traffic went to a slice that always approves less: `mix`), `no_drop`, or `insufficient_data`.
+- `spread`: attributes outside the slice whose values degraded, so the drop runs across them (here: both connectors, so it is not a connector problem).
+- `siblings`: the slice attributes' other values under the same conditions (here: Mastercard and Amex held up).
+- `confounded`: routed attributes (the connector) with one value inside the slice but several outside it, where the slice can't be separated from that value, e.g. all of Visa went to one connector.
+- `top_reason`: the failure reason that grew most in the slice, from `errorInfo` on `/update-gateway-score`.
+- `impact`: what the slice's failed payments in the window were worth, per currency (only for `concentrated` and `everywhere`). Payments are counted after smart retries (their final outcome). `excess_failed_amount` is the failed amount beyond what the slice's usual failure rate, measured the same way over the baseline, predicts for the traffic it carried (`failed_amount − usual failure rate × attempted_amount`). The usual rate is blended with that of every payment under the request's filters (as 20 extra payments at that rate), so a slice with little history isn't judged on a handful of payments; the dashboard shows it in the headline as *$X lost*. `recovered_payments` / `recovered_amount` are payments whose routed attempt failed and whose smart retry (`isSmartRetry` on `/update-gateway-score`) succeeded. Amounts come from the `amount` column (the decision's request amount, major units); `priced_payments` says how many payments had one.
+- The cause analysis judges payments on their **routed** outcome, the latest `/update-gateway-score` that is not a smart retry, so a retry on another connector doesn't hide the failure that triggered it.
+- Accepts the same filters as the timeline (`sr_dimension`, `card_network`, `currency`, …), so it explains the drop within what the page is showing.
+
+### Transaction Timeline Impact
+
+What one incident window cost on each value of a split: the failed amount beyond each value's usual failure rate, and what smart retries recovered, per currency. The dashboard calls it for the headline incident and shows each value's figure on its row.
+
+```bash
+curl "$BASE_URL/analytics/transaction-timeline/impact?start_ms=1796549160000&end_ms=1796549520000&dimension=connector" \
+  --header "$AUTH_HEADER" \
+  --header "$TENANT_HEADER"
+```
+
+```json
+{
+  "merchant_id": "merchant_b1fe365c1dfd",
+  "dimension": "connector",
+  "start_ms": 1796549160000,
+  "end_ms": 1796549520000,
+  "baseline_start_ms": 1796545560000,
+  "baseline_end_ms": 1796549160000,
+  "values": [
+    {
+      "value": "adyen",
+      "currency": "USD",
+      "payments": 1235,
+      "priced_payments": 1235,
+      "failed_payments": 466,
+      "excess_failed_payments": 367.9,
+      "attempted_amount": 91986.22,
+      "failed_amount": 36401.3,
+      "excess_failed_amount": 29097.7,
+      "recovered_payments": 0,
+      "recovered_amount": 0.0
+    },
+    {
+      "value": "stripe",
+      "currency": "USD",
+      "payments": 550,
+      "priced_payments": 550,
+      "failed_payments": 176,
+      "excess_failed_payments": 141.2,
+      "attempted_amount": 40178.4,
+      "failed_amount": 12603.79,
+      "excess_failed_amount": 10063.7,
+      "recovered_payments": 0,
+      "recovered_amount": 0.0
+    }
+  ]
+}
+```
+
+- `dimension` takes the same values as the timeline's (default `connector`); `start_ms`/`end_ms` are required. Accepts the timeline's filters (`sr_dimension`, `card_network`, …).
+- Each value is judged against its own failure rate over the baseline (the same period `explain` uses), blended with the overall rate so a value with little history isn't judged on a handful of payments. Fields mean what they mean in `explain`'s `impact`; there is one entry per value and currency, largest `excess_failed_amount` first.
+- For `connector`, a payment belongs to its routed connector, so a failure rescued by a smart retry elsewhere counts as recovered on the connector that failed it.
+- Reads only the incident and its baseline window, and only the `amount` and `is_smart_retry` columns beyond what the timeline reads.
+
 ## Routing Events
 
 Historical feed of routing-relevant state changes — SR leader changes, gateways entering/exiting the multi-objective auth band, and autopilot calibration runs. Powers the dashboard's routing timeline and the simulation UI's "Autopilot Actions" panel.

@@ -5,8 +5,10 @@ use crate::analytics::{
     cost_savings as fetch_cost_savings, decisions as fetch_decisions,
     experiment_results as fetch_experiment_results,
     experiment_transactions as fetch_experiment_transactions,
-    gateway_scores as fetch_gateway_scores, log_summaries as fetch_log_summaries,
-    overview as fetch_overview, payment_audit as fetch_payment_audit,
+    gateway_scores as fetch_gateway_scores, incident_explanation as fetch_incident_explanation,
+    incident_impact_by_value as fetch_incident_impact_by_value,
+    log_summaries as fetch_log_summaries, overview as fetch_overview,
+    payment_audit as fetch_payment_audit,
     payment_audit_filter_options as fetch_payment_audit_filter_options,
     preview_trace as fetch_preview_trace, routing_events as fetch_routing_events,
     routing_stats as fetch_routing_stats, transaction_timeline as fetch_transaction_timeline,
@@ -149,6 +151,14 @@ pub fn serve() -> axum::Router<Arc<crate::tenant::GlobalAppState>> {
             "/transaction-timeline/dimensions",
             metered!(get, transaction_timeline_dimensions),
         )
+        .route(
+            "/transaction-timeline/explain",
+            metered!(get, transaction_timeline_explain),
+        )
+        .route(
+            "/transaction-timeline/impact",
+            metered!(get, transaction_timeline_impact),
+        )
         .route("/routing-events", metered!(get, routing_events))
         .route("/log-summaries", metered!(get, log_summaries))
         .route("/payment-audit", metered!(get, payment_audit))
@@ -243,6 +253,58 @@ pub async fn transaction_timeline(
     let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
     Ok(Json(
         fetch_transaction_timeline(&state, &query, dimension, sr_dimension).await?,
+    ))
+}
+
+/// The incident window `start_ms`..`end_ms` the explain and impact endpoints read.
+fn incident_window(
+    params: &AnalyticsQueryParams,
+) -> Result<(i64, i64), error::ContainerError<error::ApiError>> {
+    match (params.start_ms, params.end_ms) {
+        (Some(start_ms), Some(end_ms)) if start_ms < end_ms => Ok((start_ms, end_ms)),
+        _ => Err(error::ApiError::ValidationError(
+            "start_ms and end_ms are required, with start_ms before end_ms",
+        )
+        .into()),
+    }
+}
+
+/// What the incident window cost on each value of `dimension`, per currency.
+pub async fn transaction_timeline_impact(
+    TenantStateResolver(state): TenantStateResolver,
+    AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
+    Query(params): Query<AnalyticsQueryParams>,
+) -> Result<
+    Json<crate::analytics::AnalyticsTimelineImpactResponse>,
+    error::ContainerError<error::ApiError>,
+> {
+    let window = incident_window(&params)?;
+    let dimension = crate::analytics::TimelineDimension::from_query(params.dimension.as_deref())
+        .ok_or(error::ApiError::ValidationError(
+            "dimension must be one of connector, sr_dimension, payment_method_type, \
+             payment_method, card_network, card_is_in, currency, country, auth_type",
+        ))?;
+    let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
+    let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
+    Ok(Json(
+        fetch_incident_impact_by_value(&state, &query, dimension, sr_dimension, window).await?,
+    ))
+}
+
+/// Why approval dropped in the incident window: the smallest slice of payments that holds the drop.
+pub async fn transaction_timeline_explain(
+    TenantStateResolver(state): TenantStateResolver,
+    AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
+    Query(params): Query<AnalyticsQueryParams>,
+) -> Result<
+    Json<crate::analytics::AnalyticsIncidentExplanation>,
+    error::ContainerError<error::ApiError>,
+> {
+    let window = incident_window(&params)?;
+    let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
+    let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
+    Ok(Json(
+        fetch_incident_explanation(&state, &query, sr_dimension, window).await?,
     ))
 }
 

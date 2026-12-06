@@ -1239,6 +1239,82 @@ export interface AnalyticsTransactionTimelineResponse {
   api_errors: TimelineApiError[]
 }
 
+export type ExplanationKind = 'concentrated' | 'everywhere' | 'mix_shift' | 'no_drop' | 'insufficient_data'
+
+export interface ExplanationCondition {
+  attribute: TimelineDimension
+  value: string
+}
+
+/** How one attribute's values fared in the incident window. */
+export interface ExplanationAttribute {
+  attribute: TimelineDimension
+  degraded: string[]
+  healthy: string[]
+  /** Every judged value with its numbers, worst approval first. */
+  values: { value: string; payments: number; approval: number; usual_approval: number; degraded: boolean }[]
+}
+
+/** Why approval dropped in an incident window, against the period just before it. */
+export interface AnalyticsIncidentExplanation {
+  merchant_id: string
+  start_ms: number
+  end_ms: number
+  baseline_start_ms: number
+  baseline_end_ms: number
+  kind: ExplanationKind
+  /** Smallest set of attribute values that holds the drop (concentrated only). */
+  slice: ExplanationCondition[]
+  payments: number
+  approval: number | null
+  usual_approval: number | null
+  share_of_drop: number | null
+  /** Attributes outside the slice whose values degraded: the drop runs across them. */
+  spread: ExplanationAttribute[]
+  /** For each attribute in the slice, how its other values did. */
+  siblings: ExplanationAttribute[]
+  /** Attributes the slice can't be separated from (all its traffic had this value). */
+  confounded: ExplanationCondition[]
+  top_reason: string | null
+  mix: {
+    attribute: TimelineDimension
+    value: string
+    share_before: number
+    share_now: number
+    usual_approval: number
+  } | null
+  /** What the slice's failures were worth, per currency, largest excess first. */
+  impact: ExplanationImpact[]
+}
+
+/** An incident's failed payments in one currency, and the part beyond the usual failure rate. */
+export interface ExplanationImpact {
+  currency: string
+  payments: number
+  /** Payments whose decision recorded an amount; the amounts cover only these. */
+  priced_payments: number
+  failed_payments: number
+  excess_failed_payments: number
+  attempted_amount: number
+  failed_amount: number
+  /** Failed amount beyond the usual failure rate, after smart retries. */
+  excess_failed_amount: number
+  /** Payments whose routed attempt failed and whose smart retry succeeded, and their amount. */
+  recovered_payments: number
+  recovered_amount: number
+}
+
+/** What the headline incident cost on each value of a split, one entry per value and currency. */
+export interface AnalyticsTimelineImpactResponse {
+  merchant_id: string
+  dimension: TimelineDimension
+  start_ms: number
+  end_ms: number
+  baseline_start_ms: number
+  baseline_end_ms: number
+  values: ({ value: string } & ExplanationImpact)[]
+}
+
 /** One SR dimension (e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`) that carried payments. */
 export interface TimelineDimensionOption {
   value: string
