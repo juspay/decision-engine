@@ -676,22 +676,32 @@ pub async fn check_and_update_gateway_score_(
             );
             Ok(SCORE_UPDATE_SKIPPED.to_string())
         }
-        ScoringContext::Unreadable(e) => Err(T::ErrorResponse {
-            status: "400".to_string(),
-            error_code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
-            error_message: "GatewayScoringData is not found in redis".to_string(),
-            priority_logic_tag: None,
-            routing_approach: None,
-            filter_wise_gateways: None,
-            error_info: T::UnifiedError {
-                code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
-                user_message: "GatewayScoringData is not in redis. Please create the transaction."
-                    .to_string(),
-                developer_message: e,
-            },
-            priority_logic_output: None,
-            is_dynamic_mga_enabled: false,
-        }),
+        ScoringContext::Unreadable(e) => {
+            logger::error!(
+                tag = "GATEWAY_SCORING_DATA_UNREADABLE",
+                action = "GATEWAY_SCORING_DATA_UNREADABLE",
+                "Scoring context unreadable for merchant={} payment_id={}: {}",
+                api_payload.merchant_id,
+                api_payload.payment_id,
+                e
+            );
+            let message = "The payment's scoring data could not be read; retry the update.";
+            Err(T::ErrorResponse {
+                status: "400".to_string(),
+                error_code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
+                error_message: message.to_string(),
+                priority_logic_tag: None,
+                routing_approach: None,
+                filter_wise_gateways: None,
+                error_info: T::UnifiedError {
+                    code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
+                    user_message: "Gateway score update is temporarily unavailable.".to_string(),
+                    developer_message: message.to_string(),
+                },
+                priority_logic_output: None,
+                is_dynamic_mga_enabled: false,
+            })
+        }
     }
 }
 
@@ -1035,7 +1045,9 @@ pub async fn update_gateway_score(
             )
             .await
         }
-    };
+    }
+    // A failed read counts as absent.
+    .unwrap_or_default();
 
     // Only the legacy `/update-score` checks the payment's age; the context's TTL bounds the rest.
     let is_update_within_window = is_update_within_latency_window(
@@ -1157,39 +1169,42 @@ pub async fn update_gateway_score(
                 )
                 .await;
 
+                // A snapshot is recorded only for a score Redis returned.
                 if let Some(redis_key) = redis_key_map.get(&gateway_name) {
-                    let score_value =
+                    if let Ok(score_value) =
                         crate::decider::gatewaydecider::gw_scoring::get_score_from_redis(
                             bucket_size,
                             redis_key,
                         )
-                        .await;
-                    crate::analytics::DomainAnalyticsEvent {
-                        merchant_id: Some(merchant_id),
-                        // Analytics columns in Hyperswitch's meaning: type, then category.
-                        payment_method_type: Some(pm_str),
-                        payment_method: Some(pmt_str),
-                        card_network: sr_routing_dimensions.card_network.clone(),
-                        card_is_in: sr_routing_dimensions.card_isin.clone(),
-                        currency: sr_routing_dimensions.currency.clone(),
-                        country: sr_routing_dimensions.country.clone(),
-                        auth_type: sr_routing_dimensions.auth_type.clone(),
-                        gateway: Some(gateway_name),
-                        score_value: Some(score_value),
-                        transaction_count: Some(bucket_size as i64),
-                        details: serialize_gateway_score_analytics_details(
-                            &routing_approach,
-                            &gateway_scoring_type,
-                            "Gateway score snapshot derived from sr_v3 redis score",
-                        ),
-                        payment_id: Some(txn_detail.txnUuid.clone()),
-                        event_stage: Some("score_updated".to_string()),
-                        ..crate::analytics::DomainAnalyticsEvent::score_snapshot(
-                            score_snapshot_flow,
-                            analytics_route,
-                        )
+                        .await
+                    {
+                        crate::analytics::DomainAnalyticsEvent {
+                            merchant_id: Some(merchant_id),
+                            // Analytics columns in Hyperswitch's meaning: type, then category.
+                            payment_method_type: Some(pm_str),
+                            payment_method: Some(pmt_str),
+                            card_network: sr_routing_dimensions.card_network.clone(),
+                            card_is_in: sr_routing_dimensions.card_isin.clone(),
+                            currency: sr_routing_dimensions.currency.clone(),
+                            country: sr_routing_dimensions.country.clone(),
+                            auth_type: sr_routing_dimensions.auth_type.clone(),
+                            gateway: Some(gateway_name),
+                            score_value: Some(score_value),
+                            transaction_count: Some(bucket_size as i64),
+                            details: serialize_gateway_score_analytics_details(
+                                &routing_approach,
+                                &gateway_scoring_type,
+                                "Gateway score snapshot derived from sr_v3 redis score",
+                            ),
+                            payment_id: Some(txn_detail.txnUuid.clone()),
+                            event_stage: Some("score_updated".to_string()),
+                            ..crate::analytics::DomainAnalyticsEvent::score_snapshot(
+                                score_snapshot_flow,
+                                analytics_route,
+                            )
+                        }
+                        .emit();
                     }
-                    .emit();
                 }
             }
         }
