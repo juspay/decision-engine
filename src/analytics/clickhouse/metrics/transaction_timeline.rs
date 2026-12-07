@@ -268,7 +268,7 @@ pub(crate) fn payments_fragment(
     let (outcome_predicate, outcome_binds) = predicate_and_binds(&outcome_filters);
     binds.extend(outcome_binds);
 
-    let decided_columns: String = columns
+    let mut decided_columns: String = columns
         .iter()
         .map(|(column, alias)| format!("argMax(ifNull({column}, ''), created_at_ms) AS {alias}, "))
         .collect();
@@ -276,7 +276,6 @@ pub(crate) fn payments_fragment(
         .iter()
         .map(|(_, alias)| format!("d.{alias} AS {alias}, "))
         .collect();
-    let mut decided_columns = decided_columns;
     let mut final_columns = String::new();
     if with_impact {
         decided_columns.push_str("argMax(amount, created_at_ms) AS amount, ");

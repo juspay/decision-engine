@@ -97,21 +97,29 @@ pub(crate) fn fragment_columns() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-fn cube_query(
+/// Every payment from the baseline's start to the incident's end, with each attribute.
+fn baseline_and_incident(
     query: &AnalyticsQuery,
     sr_dimension: Option<&str>,
     (start_ms, end_ms): (i64, i64),
 ) -> BoundQueryBuilder {
     let (baseline_start_ms, _) = baseline_window(start_ms, end_ms);
-    let fragment = payments_fragment(
+    BoundQueryBuilder::from_fragment(payments_fragment(
         query,
         sr_dimension,
         (baseline_start_ms, end_ms),
         &fragment_columns(),
         false,
-    );
+    ))
+}
+
+fn cube_query(
+    query: &AnalyticsQuery,
+    sr_dimension: Option<&str>,
+    (start_ms, end_ms): (i64, i64),
+) -> BoundQueryBuilder {
     let outcome = outcome_expr();
-    let mut builder = BoundQueryBuilder::from_fragment(fragment);
+    let mut builder = baseline_and_incident(query, sr_dimension, (start_ms, end_ms));
     builder.add_select(format!("toUInt8(decided_at_ms >= {start_ms}) AS incident"));
     builder.extend_selects(
         ATTRIBUTES
@@ -135,15 +143,7 @@ fn reasons_query(
     (start_ms, end_ms): (i64, i64),
     slice: &[Condition],
 ) -> BoundQueryBuilder {
-    let (baseline_start_ms, _) = baseline_window(start_ms, end_ms);
-    let fragment = payments_fragment(
-        query,
-        sr_dimension,
-        (baseline_start_ms, end_ms),
-        &fragment_columns(),
-        false,
-    );
-    let mut builder = BoundQueryBuilder::from_fragment(fragment);
+    let mut builder = baseline_and_incident(query, sr_dimension, (start_ms, end_ms));
     builder.extend_selects([
         format!("toUInt8(decided_at_ms >= {start_ms}) AS incident"),
         "outcome_reason AS reason".to_string(),
@@ -171,25 +171,20 @@ pub async fn load(
     let rows = fetch_all::<CubeRow>(cube_query(query, sr_dimension, window).build(&client)).await?;
     let analysis = analyse(&cells_from(rows));
 
-    let (top_reason, impact) = match (analysis.kind, analysis.usual_fail) {
-        (ExplanationKind::Concentrated | ExplanationKind::Everywhere, usual_fail) => {
+    let (top_reason, impact) = match analysis.kind {
+        ExplanationKind::Concentrated | ExplanationKind::Everywhere => {
             let reasons = fetch_all::<ReasonRow>(
                 reasons_query(query, sr_dimension, window, &analysis.slice).build(&client),
             )
             .await?;
-            let impact = match usual_fail {
-                Some(_) => {
-                    super::incident_impact::load_slice(
-                        &client,
-                        query,
-                        sr_dimension,
-                        window,
-                        &analysis.slice,
-                    )
-                    .await?
-                }
-                None => Vec::new(),
-            };
+            let impact = super::incident_impact::load_slice(
+                &client,
+                query,
+                sr_dimension,
+                window,
+                &analysis.slice,
+            )
+            .await?;
             (rising_reason(&reasons), impact)
         }
         _ => (None, Vec::new()),
@@ -281,7 +276,7 @@ fn totals(cells: &[Cell], slice: &[Condition]) -> (Outcomes, Outcomes) {
 }
 
 /// A slice's usual failure rate: its own baseline, shrunk toward `prior` (its parent's rate).
-fn usual_fail_rate(baseline: Outcomes, prior: f64) -> f64 {
+pub(crate) fn usual_fail_rate(baseline: Outcomes, prior: f64) -> f64 {
     (baseline.failure as f64 + PRIOR_OUTCOMES * prior) / (baseline.total() as f64 + PRIOR_OUTCOMES)
 }
 
@@ -324,6 +319,12 @@ fn with(slice: &[Condition], condition: Condition) -> Vec<Condition> {
     let mut narrower = slice.to_vec();
     narrower.push(condition);
     narrower
+}
+
+fn without(slice: &[Condition], position: usize) -> Vec<Condition> {
+    let mut wider = slice.to_vec();
+    wider.remove(position);
+    wider
 }
 
 /// How the values of one attribute fared: degraded beyond chance, or not, with their numbers.
@@ -543,12 +544,7 @@ pub fn analyse(cells: &[Cell]) -> Analysis {
 
     // A condition the rest of the slice already implies narrows nothing; report it as confounded.
     while let Some(position) = slice.iter().enumerate().position(|(position, (index, _))| {
-        let rest: Vec<Condition> = slice
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != position)
-            .map(|(_, condition)| condition.clone())
-            .collect();
+        let rest = without(&slice, position);
         !rest.is_empty() && values_of(cells, &rest, *index).len() == 1
     }) {
         slice.remove(position);
@@ -587,12 +583,7 @@ pub fn analyse(cells: &[Cell]) -> Analysis {
         .iter()
         .enumerate()
         .filter_map(|(position, (index, own))| {
-            let rest: Vec<Condition> = slice
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != position)
-                .map(|(_, condition)| condition.clone())
-                .collect();
+            let rest = without(&slice, position);
             let prior = assess(cells, &rest, usual).usual_fail;
             let others = values_of(cells, &rest, *index)
                 .into_iter()
@@ -642,8 +633,10 @@ fn largest_mix_shift(
 ) -> Option<Mix> {
     let mut best: Option<(f64, Mix)> = None;
     for index in 0..ATTRIBUTE_COUNT {
-        let mut values: BTreeSet<String> = values_of(cells, &[], index);
-        values.extend(cells.iter().map(|cell| cell.values[index].clone()));
+        let values: BTreeSet<String> = cells
+            .iter()
+            .map(|cell| cell.values[index].clone())
+            .collect();
         for value in values {
             let (now, before) = totals(cells, &[(index, value.clone())]);
             let share_now = now.total() as f64 / incident.total() as f64;

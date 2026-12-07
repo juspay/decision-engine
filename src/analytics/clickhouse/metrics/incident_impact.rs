@@ -13,11 +13,11 @@ use crate::error::ApiError;
 
 use super::super::common::fetch_all;
 use super::super::query::{BindArg, BoundQueryBuilder, FilterClause, SqlFragment};
-use super::incident_explain::{alias, baseline_window, fragment_columns, ATTRIBUTES};
+use super::incident_explain::{
+    alias, baseline_window, fragment_columns, usual_fail_rate, Outcomes, ATTRIBUTES,
+};
 use super::transaction_timeline::{final_outcome_expr, outcome_expr, payments_fragment};
 
-/// Pseudo-outcomes at the prior rate blended into a group's baseline, for thin history.
-const PRIOR_OUTCOMES: f64 = 20.0;
 const IMPACT_ROW_LIMIT: u64 = 2_000;
 const SLICE_KEY: &str = "slice";
 const REST_KEY: &str = "rest";
@@ -133,8 +133,9 @@ fn flag_slice(fragment: SqlFragment, slice: &[(usize, String)]) -> SqlFragment {
 /// Failure rate of `rows` (baseline rows of one group), blended with `prior`.
 fn usual_fail(rows: &[&ImpactRow], prior: f64) -> f64 {
     let payments: u64 = rows.iter().map(|row| row.payments).sum();
-    let failed: u64 = rows.iter().map(|row| row.failed).sum();
-    (failed as f64 + PRIOR_OUTCOMES * prior) / (payments as f64 + PRIOR_OUTCOMES)
+    let failure: u64 = rows.iter().map(|row| row.failed).sum();
+    let success = payments - failure;
+    usual_fail_rate(Outcomes { success, failure }, prior)
 }
 
 /// Each group's cost per currency, largest first, against its baseline blended with `prior`.

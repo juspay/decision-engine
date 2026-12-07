@@ -244,16 +244,25 @@ pub async fn transaction_timeline(
     Json<crate::analytics::AnalyticsTransactionTimelineResponse>,
     error::ContainerError<error::ApiError>,
 > {
-    let dimension = crate::analytics::TimelineDimension::from_query(params.dimension.as_deref())
-        .ok_or(error::ApiError::ValidationError(
-            "dimension must be one of connector, sr_dimension, payment_method_type, \
-             payment_method, card_network, currency, country, auth_type",
-        ))?;
+    let dimension = timeline_dimension(&params)?;
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
     let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
     Ok(Json(
         fetch_transaction_timeline(&state, &query, dimension, sr_dimension).await?,
     ))
+}
+
+/// The `dimension` param, `connector` when absent.
+fn timeline_dimension(
+    params: &AnalyticsQueryParams,
+) -> Result<crate::analytics::TimelineDimension, error::ContainerError<error::ApiError>> {
+    crate::analytics::TimelineDimension::from_query(params.dimension.as_deref()).ok_or_else(|| {
+        error::ApiError::ValidationError(
+            "dimension must be one of connector, sr_dimension, payment_method_type, \
+             payment_method, card_network, currency, country, auth_type",
+        )
+        .into()
+    })
 }
 
 /// The incident window `start_ms`..`end_ms` the explain and impact endpoints read.
@@ -279,11 +288,7 @@ pub async fn transaction_timeline_impact(
     error::ContainerError<error::ApiError>,
 > {
     let window = incident_window(&params)?;
-    let dimension = crate::analytics::TimelineDimension::from_query(params.dimension.as_deref())
-        .ok_or(error::ApiError::ValidationError(
-            "dimension must be one of connector, sr_dimension, payment_method_type, \
-             payment_method, card_network, currency, country, auth_type",
-        ))?;
+    let dimension = timeline_dimension(&params)?;
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
     let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
     Ok(Json(

@@ -7,8 +7,8 @@ import type {
   AnalyticsTimelineImpactResponse,
   AnalyticsTransactionTimelineResponse,
   ExplanationImpact,
+  TimelineApiError,
   TimelineDimension,
-  TimelinePoint,
 } from '../types/api'
 
 /** green / yellow / orange / red. */
@@ -284,8 +284,7 @@ function bucketStarts(data: AnalyticsTransactionTimelineResponse): number[] {
 }
 
 function matches(point: { value: string }, filterValue: string | null) {
-  if (filterValue === null) return true
-  return point.value === filterValue
+  return filterValue === null || point.value === filterValue
 }
 
 export function summarizeDimensionValues(data: AnalyticsTransactionTimelineResponse): DimensionValueSummary[] {
@@ -302,9 +301,16 @@ export function summarizeDimensionValues(data: AnalyticsTransactionTimelineRespo
     .sort((a, b) => b.total - a.total)
 }
 
+/** `map`'s value at `key`, created with `make` the first time. */
+function entry<K, V>(map: Map<K, V>, key: K, make: () => V): V {
+  let value = map.get(key)
+  if (value === undefined) map.set(key, (value = make()))
+  return value
+}
+
 type Acc = { total: number; success: number; failure: number; pending: number }
 const emptyAcc = (): Acc => ({ total: 0, success: 0, failure: 0, pending: 0 })
-function add(acc: Acc, point: TimelinePoint) {
+function add(acc: Acc, point: Acc) {
   acc.total += point.total
   acc.success += point.success
   acc.failure += point.failure
@@ -346,58 +352,39 @@ export function buildSliceStory(
   const perBucket = new Map<number, Acc>()
   const perBucketConnector = new Map<number, Map<string, Acc>>()
   const perBucketValue = new Map<number, Map<string, Acc>>()
+  const newAccs = () => new Map<string, Acc>()
   for (const point of points) {
-    const bucket = perBucket.get(point.bucket_ms) ?? emptyAcc()
-    add(bucket, point)
-    perBucket.set(point.bucket_ms, bucket)
-
-    const connectors = perBucketConnector.get(point.bucket_ms) ?? new Map<string, Acc>()
-    const connector = connectors.get(point.connector) ?? emptyAcc()
-    add(connector, point)
-    connectors.set(point.connector, connector)
-    perBucketConnector.set(point.bucket_ms, connectors)
-
-    const values = perBucketValue.get(point.bucket_ms) ?? new Map<string, Acc>()
-    const value = values.get(point.value) ?? emptyAcc()
-    add(value, point)
-    values.set(point.value, value)
-    perBucketValue.set(point.bucket_ms, values)
+    add(entry(perBucket, point.bucket_ms, emptyAcc), point)
+    add(entry(entry(perBucketConnector, point.bucket_ms, newAccs), point.connector, emptyAcc), point)
+    add(entry(entry(perBucketValue, point.bucket_ms, newAccs), point.value, emptyAcc), point)
   }
 
   const reasonsByBucket = new Map<number, Map<string, number>>()
   const reasonsByBucketConnector = new Map<string, Map<string, number>>()
   const reasonsByBucketValue = new Map<string, Map<string, number>>()
+  const newCounts = () => new Map<string, number>()
   for (const reason of data.failure_reasons) {
     if (!matches(reason, filterValue)) continue
     const bump = (map: Map<string, number>) => map.set(reason.reason, (map.get(reason.reason) ?? 0) + reason.count)
-    const bucket = reasonsByBucket.get(reason.bucket_ms) ?? new Map<string, number>()
-    bump(bucket)
-    reasonsByBucket.set(reason.bucket_ms, bucket)
-    const connectorKey = `${reason.bucket_ms}|${reason.connector}`
-    const connector = reasonsByBucketConnector.get(connectorKey) ?? new Map<string, number>()
-    bump(connector)
-    reasonsByBucketConnector.set(connectorKey, connector)
-    const valueKey = `${reason.bucket_ms}|${reason.value}`
-    const value = reasonsByBucketValue.get(valueKey) ?? new Map<string, number>()
-    bump(value)
-    reasonsByBucketValue.set(valueKey, value)
+    bump(entry(reasonsByBucket, reason.bucket_ms, newCounts))
+    bump(entry(reasonsByBucketConnector, `${reason.bucket_ms}|${reason.connector}`, newCounts))
+    bump(entry(reasonsByBucketValue, `${reason.bucket_ms}|${reason.value}`, newCounts))
   }
 
   const fallbackByBucket = new Map<number, { fallback: number; total: number }>()
   for (const approach of data.approaches) {
     if (!matches(approach, filterValue)) continue
-    const entry = fallbackByBucket.get(approach.bucket_ms) ?? { fallback: 0, total: 0 }
-    entry.total += approach.count
-    if (approach.routing_approach === FALLBACK_APPROACH) entry.fallback += approach.count
-    fallbackByBucket.set(approach.bucket_ms, entry)
+    const fallback = entry(fallbackByBucket, approach.bucket_ms, () => ({ fallback: 0, total: 0 }))
+    fallback.total += approach.count
+    if (approach.routing_approach === FALLBACK_APPROACH) fallback.fallback += approach.count
   }
 
-  const errorsByBucket = new Map<number, { count: number; top: { message: string; code: string; route: string; count: number }[] }>()
+  // Per bucket: every rejected call, and the error behind the most of them (first one on a tie).
+  const errorsByBucket = new Map<number, { count: number; top: TimelineApiError }>()
   for (const error of data.api_errors) {
-    const entry = errorsByBucket.get(error.bucket_ms) ?? { count: 0, top: [] }
-    entry.count += error.count
-    entry.top.push({ message: error.error_message, code: error.error_code, route: error.route, count: error.count })
-    errorsByBucket.set(error.bucket_ms, entry)
+    const errors = entry(errorsByBucket, error.bucket_ms, () => ({ count: 0, top: error }))
+    errors.count += error.count
+    if (error.count > errors.top.count) errors.top = error
   }
 
   const topReasons = (map: Map<string, number> | undefined, limit = 3): ReasonCount[] =>
@@ -408,18 +395,15 @@ export function buildSliceStory(
 
   // Usual rates for the slice, each connector and each dimension value.
   const sliceBaseline = usualRate([...perBucket.values()])
-  const connectorSeries = new Map<string, Acc[]>()
-  for (const connectors of perBucketConnector.values()) {
-    for (const [name, acc] of connectors) connectorSeries.set(name, [...(connectorSeries.get(name) ?? []), acc])
+  const baselines = (byBucket: Map<number, Map<string, Acc>>) => {
+    const series = new Map<string, Acc[]>()
+    for (const byName of byBucket.values()) {
+      for (const [name, acc] of byName) entry(series, name, () => []).push(acc)
+    }
+    return new Map([...series].map(([name, accs]) => [name, usualRate(accs)] as const))
   }
-  const connectorBaseline = new Map<string, number | null>()
-  for (const [name, series] of connectorSeries) connectorBaseline.set(name, usualRate(series))
-  const valueSeries = new Map<string, Acc[]>()
-  for (const values of perBucketValue.values()) {
-    for (const [name, acc] of values) valueSeries.set(name, [...(valueSeries.get(name) ?? []), acc])
-  }
-  const valueBaseline = new Map<string, number | null>()
-  for (const [name, series] of valueSeries) valueBaseline.set(name, usualRate(series))
+  const connectorBaseline = baselines(perBucketConnector)
+  const valueBaseline = baselines(perBucketValue)
 
   const connectorSignals = !(filterValue !== null && dimension === 'connector')
   const segmentSignals = filterValue === null && dimension !== 'connector'
@@ -541,15 +525,15 @@ export function buildSliceStory(
     if (merchantWide && errors && errors.count >= 3) {
       const share = errors.count / (errors.count + acc.total)
       const severity: Severity = share >= 0.2 ? 'critical' : share >= 0.05 ? 'warning' : 'notice'
-      const top = [...errors.top].sort((a, b) => b.count - a.count)[0]
+      const { top } = errors
       signals.push({
         key: 'api_errors',
         kind: 'api_errors',
         severity,
         payments: errors.count,
-        errorCode: top.code || undefined,
+        errorCode: top.error_code || undefined,
         title: `${plural(errors.count, 'request')} rejected`,
-        detail: top.message || top.code || 'Unknown error',
+        detail: top.error_message || top.error_code || 'Unknown error',
       })
     }
 
@@ -653,13 +637,8 @@ export function buildSliceStory(
     }
   }
 
-  const totals = buckets.reduce((sum, bucket) => {
-    sum.total += bucket.total
-    sum.success += bucket.success
-    sum.failure += bucket.failure
-    sum.pending += bucket.pending
-    return sum
-  }, emptyAcc())
+  const totals = emptyAcc()
+  for (const bucket of buckets) add(totals, bucket)
 
   return {
     buckets,

@@ -785,7 +785,8 @@ export function TransactionStory({
   }, [data, dimension, focus])
 
   // Explain the incident the headline leads with, when it is about approval dropping.
-  const leading = computed ? headlineEpisode(computed.episodes)?.primary : undefined
+  const headline = computed ? headlineEpisode(computed.episodes) : undefined
+  const leading = headline?.primary
   const explainable = leading && EXPLAINABLE_KINDS.includes(leading.kind) ? leading : undefined
   const explanation = useSWR<AnalyticsIncidentExplanation>(
     explainable && window ? [incidentUrl('explain', explainable, requestSrDimension, requestFilters), refreshToken] as const : null,
@@ -821,7 +822,6 @@ export function TransactionStory({
       }
     : undefined
 
-  const openNoun = DIMENSION_OPTIONS.find((option) => option.value === dimension)?.noun ?? dimension
   const scopeLabel =
     srDimension === null
       ? 'All payments'
@@ -831,7 +831,7 @@ export function TransactionStory({
         ? formatSrDimension(
             srDimension
               .split(', ')
-              .map((part) => (part === selectedDimension.fixed[dimension] ? `any ${openNoun}` : part))
+              .map((part) => (part === selectedDimension.fixed[dimension] ? `any ${dimensionMeta.noun}` : part))
               .join(', '),
           )
         : formatSrDimension(srDimension)
@@ -842,7 +842,6 @@ export function TransactionStory({
   // The incident's cost covers what the explanation covered: the page's filters (or its slice).
   const impact = explanation.data ? impactSummary(explanation.data, scopeLabel) : null
   // The feed tells the headline incident the way the headline does, once its cause is known.
-  const headline = computed ? headlineEpisode(computed.episodes) : undefined
   const feedEpisodes =
     computed && headline && whyText
       ? computed.episodes.map((episode) =>
