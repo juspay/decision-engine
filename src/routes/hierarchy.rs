@@ -213,6 +213,17 @@ pub async fn reconcile_hierarchy(
 pub async fn sync_hierarchy(
     Json(payload): Json<HierarchyRequest>,
 ) -> Result<Json<SyncResponse>, error::ContainerError<error::MerchantAccountConfigurationError>> {
+    // Check every id before writing any, so a bad id never leaves a half-synced tree
+    let all_ids_valid = payload
+        .orgs
+        .iter()
+        .flat_map(|org| &org.merchants)
+        .flat_map(|merchant| &merchant.profiles)
+        .all(|profile| crate::types::merchant::id::is_valid_merchant_id(&profile.profile_id));
+    if !all_ids_valid {
+        return Err(error::MerchantAccountConfigurationError::InvalidMerchantId.into());
+    }
+
     let index = TreeIndex::build(&payload);
     let synced_at = synced_at_stamp();
 
