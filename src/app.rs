@@ -234,12 +234,14 @@ impl TenantAppState {
             redis_interface::RedisConnectionPool::new_without_event_emitter(&global_config.redis)
                 .await
                 .expect("Failed to create Redis connection Pool");
+        crate::redis::connection_events::log_connection_events(&redis_conn);
 
         Ok(Self {
             db,
             redis_conn: Arc::new(RedisConnectionWrapper::new(
                 redis_conn,
                 global_config.compression_filepath.clone(),
+                global_config.cache_config.redis_timeout(),
             )),
             api_client,
             config: tenant_config,

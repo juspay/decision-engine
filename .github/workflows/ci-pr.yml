@@ -178,6 +178,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2.7.7
       - name: Run unit tests
         run: cargo test
+      # Each of these starts its own redis-server and stops it mid-test, so they are ignored by a
+      # plain `cargo test` and run here by name.
+      - name: Install redis-server
+        run: sudo apt-get install -y redis-server
+      - name: Run Redis outage tests
+        run: >-
+          cargo test -- --ignored --exact
+          redis::connection_events::tests::pool_recovers_from_a_silent_and_a_replaced_server
 
   frontend-typecheck:
     name: Frontend Type Check

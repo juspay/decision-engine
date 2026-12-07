@@ -143,8 +143,12 @@ where
             let _ = jemalloc_ctl::epoch::advance();
             let allocated_before = jemalloc_ctl::stats::allocated::read().unwrap_or(0);
 
-            let result =
-                decider_full_payload_hs_function(payload.clone(), redis_comp_config_final).await;
+            // Boxed so the handler's future holds a pointer, not the decider's whole state.
+            let result = Box::pin(decider_full_payload_hs_function(
+                payload.clone(),
+                redis_comp_config_final,
+            ))
+            .await;
 
             let _ = jemalloc_ctl::epoch::advance();
             let allocated_after = jemalloc_ctl::stats::allocated::read().unwrap_or(0);

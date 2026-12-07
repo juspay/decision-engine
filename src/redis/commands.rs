@@ -17,6 +17,7 @@ use redis_interface::{errors, types::DelReply, RedisConnectionPool, RedisConnect
 use std::fmt::Debug;
 use std::str;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::config::CompressionFilepath;
 #[cfg(feature = "redis_compression")]
@@ -54,7 +55,20 @@ impl RedisConnectionWrapper {
     pub fn new(
         redis_conn: RedisConnectionPool,
         compression_file_path: Option<CompressionFilepath>,
+        command_timeout: Duration,
     ) -> Self {
+        use fred::interfaces::ClientLike;
+        // fred's own per-command timeout, for the pool and the pub/sub clients beside it.
+        // `redis_interface` only takes whole seconds, at least `unresponsive_timeout`, so it is
+        // set here instead.
+        fn set_command_timeout(client: &impl ClientLike, command_timeout: Duration) {
+            let mut perf = client.perf_config();
+            perf.default_command_timeout = command_timeout;
+            client.update_perf_config(perf);
+        }
+        set_command_timeout(&*redis_conn.pool, command_timeout);
+        set_command_timeout(&**redis_conn.publisher, command_timeout);
+        set_command_timeout(&**redis_conn.subscriber, command_timeout);
         Self {
             conn: Arc::new(redis_conn),
             compression_file_path,
@@ -963,7 +977,7 @@ mod tests {
         let pool = RedisConnectionPool::new_without_event_emitter(&settings)
             .await
             .map_err(|error| error.to_string())?;
-        let redis = RedisConnectionWrapper::new(pool, None);
+        let redis = RedisConnectionWrapper::new(pool, None, std::time::Duration::from_millis(300));
 
         // SR keys carry their dimensions inside the hash tag, so one merchant's keys sit in
         // different hash slots, and so on different nodes.

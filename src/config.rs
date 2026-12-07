@@ -932,11 +932,23 @@ pub struct CacheConfig {
     pub service_config_ttl: i64,
     #[serde(default = "CacheConfig::default_invalidation_channel")]
     pub invalidation_channel: String,
+    /// Timeout of every Redis command (fred's, replacing `redis.default_command_timeout`). A
+    /// command past it fails, and its caller's fallback applies.
+    #[serde(default = "CacheConfig::default_redis_timeout_ms")]
+    pub redis_timeout_ms: u64,
 }
 
 impl CacheConfig {
     fn default_invalidation_channel() -> String {
         "decision_engine_invalidate".to_string()
+    }
+
+    fn default_redis_timeout_ms() -> u64 {
+        150
+    }
+
+    pub fn redis_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.redis_timeout_ms)
     }
 
     pub fn add_prefix(&self, key: &str) -> String {
