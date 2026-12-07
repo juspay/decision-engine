@@ -59,6 +59,57 @@ async function stubDimensions(page: Page, body: unknown) {
   )
 }
 
+type Counts = [success: number, failure: number, pending?: number]
+
+/** A timeline over any window; `shape` gives [success, failure, pending] per connector per bucket. */
+function windowTimeline({
+  startMs,
+  endMs,
+  buckets,
+  shape,
+  apiErrors = () => 0,
+  truncated = false,
+}: {
+  startMs: number
+  endMs: number
+  buckets: number
+  shape: (index: number) => Record<string, Counts>
+  apiErrors?: (index: number) => number
+  truncated?: boolean
+}) {
+  const points = []
+  const errors = []
+  for (let index = 0; index < buckets; index += 1) {
+    const bucketMs = startMs + index * BUCKET_MS
+    for (const [connector, [success, failure, pending = 0]] of Object.entries(shape(index))) {
+      points.push({ bucket_ms: bucketMs, value: connector, connector, total: success + failure + pending, success, failure, pending })
+    }
+    const count = apiErrors(index)
+    if (count > 0) {
+      errors.push({ bucket_ms: bucketMs, route: 'decide_gateway', error_code: 'IR_01', error_message: 'Merchant not found', count })
+    }
+  }
+  return {
+    merchant_id: 'merchant_story_e2e',
+    range: '1h',
+    dimension: 'connector',
+    sr_dimension: null,
+    start_ms: startMs,
+    end_ms: endMs,
+    bucket_ms: BUCKET_MS,
+    truncated,
+    points,
+    failure_reasons: [],
+    approaches: [],
+    api_errors: errors,
+  }
+}
+
+/** A bucket-aligned start this many buckets before now. */
+const alignedStart = (bucketsAgo: number) => Math.floor(Date.now() / BUCKET_MS) * BUCKET_MS - bucketsAgo * BUCKET_MS
+
+const steady = (): Record<string, Counts> => ({ adyen: [184, 16], stripe: [46, 4] })
+
 const bars = (page: Page) => page.locator('[data-testid=story-chart] path[data-severity]')
 const tooltip = (page: Page) => page.locator('[data-testid=story-chart] [data-testid=story-tooltip]')
 
@@ -523,5 +574,105 @@ test.describe('Transaction story', () => {
 
     await bars(authedPage).nth(OUTAGE_INDEX).hover()
     await expect(tooltip(authedPage)).toHaveCount(0)
+  })
+})
+
+test.describe('Transaction story edge cases', () => {
+  test('a truncated range says so and draws no empty bars where the data stops', async ({ authedPage }) => {
+    const startMs = alignedStart(12)
+    await stubTimeline(
+      authedPage,
+      windowTimeline({ startMs, endMs: startMs + 8 * BUCKET_MS, buckets: 8, shape: steady, truncated: true }),
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+    await expect(authedPage.getByTestId('story-truncated')).toContainText('Too many payments to show all of this range')
+    await expect(bars(authedPage)).toHaveCount(8)
+    await expect(authedPage.getByTestId('story-incident').filter({ hasText: /No traffic|Traffic down/ })).toHaveCount(0)
+  })
+
+  test('a complete range shows no truncation notice', async ({ authedPage }) => {
+    const startMs = alignedStart(12)
+    await stubTimeline(authedPage, windowTimeline({ startMs, endMs: startMs + 12 * BUCKET_MS, buckets: 12, shape: steady }))
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+    await expect(bars(authedPage)).toHaveCount(12)
+    await expect(authedPage.getByTestId('story-truncated')).toHaveCount(0)
+  })
+
+  test('when every routing request was rejected, the rejections are still listed', async ({ authedPage }) => {
+    const startMs = alignedStart(12)
+    await stubTimeline(
+      authedPage,
+      windowTimeline({ startMs, endMs: startMs + 12 * BUCKET_MS, buckets: 12, shape: () => ({}), apiErrors: () => 40 }),
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+    await expect(authedPage.getByRole('heading', { name: 'What happened' })).toBeVisible()
+    await expect(authedPage.getByTestId('story-incident').filter({ hasText: 'rejected' }).first()).toBeVisible()
+    // With no payments there is nothing to split.
+    await expect(authedPage.getByRole('heading', { name: /^By / })).toHaveCount(0)
+  })
+
+  test("merchant-wide rejections are not blamed on a focused connector", async ({ authedPage }) => {
+    const startMs = alignedStart(12)
+    await stubTimeline(
+      authedPage,
+      windowTimeline({
+        startMs,
+        endMs: startMs + 12 * BUCKET_MS,
+        buckets: 12,
+        shape: () => ({ adyen: [184, 16], stripe: [10, 0] }),
+        apiErrors: (index) => (index === OUTAGE_INDEX ? 6 : 0),
+      }),
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+    await expect(authedPage.getByTestId('story-incident').filter({ hasText: 'rejected' })).toHaveCount(1)
+
+    await authedPage.getByRole('tab', { name: /^stripe/ }).click()
+    await expect(authedPage.getByTestId('story-incident').filter({ hasText: 'rejected' })).toHaveCount(0)
+    const severities = await bars(authedPage).evaluateAll((els) => els.map((el) => el.getAttribute('data-severity')))
+    expect(severities.every((severity) => severity === 'ok')).toBe(true)
+  })
+
+  test('missing outcomes link to the pending payments only', async ({ authedPage }) => {
+    // Old enough for outcomes to be overdue.
+    const startMs = alignedStart(36)
+    await stubTimeline(
+      authedPage,
+      windowTimeline({
+        startMs,
+        endMs: startMs + 12 * BUCKET_MS,
+        buckets: 12,
+        shape: (index) => (index === OUTAGE_INDEX ? { adyen: [92, 8, 100], stripe: [46, 4] } : steady()),
+      }),
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+    const incident = authedPage.getByTestId('story-incident').filter({ hasText: 'missing outcomes' }).first()
+    await expect(incident).toBeVisible()
+    const link = incident.getByRole('link', { name: /View 100 pending payments/ })
+    await expect(link).toBeVisible()
+    await expect(link).toHaveAttribute('href', /outcome=pending/)
+  })
+
+  test('a last bucket cut short by the window end is not a traffic drop', async ({ authedPage }) => {
+    // A past window ending a fifth of the way into its last bucket, which holds a fifth of the traffic.
+    const startMs = alignedStart(36)
+    await stubTimeline(
+      authedPage,
+      windowTimeline({
+        startMs,
+        endMs: startMs + 11 * BUCKET_MS + BUCKET_MS / 5,
+        buckets: 12,
+        shape: (index) => (index === 11 ? { adyen: [37, 3], stripe: [9, 1] } : steady()),
+      }),
+    )
+    await authedPage.goto('/analytics')
+    await expect(authedPage.getByTestId('transaction-story')).toBeVisible({ timeout: 30_000 })
+    await expect(bars(authedPage)).toHaveCount(12)
+    await expect(authedPage.getByTestId('story-incident').filter({ hasText: /No traffic|Traffic down/ })).toHaveCount(0)
+    await expect(authedPage.getByTestId('story-headline')).toContainText('All clear')
   })
 })

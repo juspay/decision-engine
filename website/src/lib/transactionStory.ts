@@ -119,7 +119,6 @@ export const DIMENSION_OPTIONS: { value: TimelineDimension; label: string; noun:
   { value: 'currency', label: 'Currency', noun: 'currency' },
   { value: 'country', label: 'Country', noun: 'country' },
   { value: 'auth_type', label: 'Authentication type', noun: 'authentication type' },
-  { value: 'card_is_in', label: 'Card BIN', noun: 'card BIN' },
 ]
 
 const UNKNOWN_VALUE_LABEL = 'Not provided'
@@ -279,7 +278,8 @@ function bucketStarts(data: AnalyticsTransactionTimelineResponse): number[] {
   const size = data.bucket_ms
   const first = Math.floor(data.start_ms / size) * size
   const starts: number[] = []
-  for (let at = first; at <= data.end_ms; at += size) starts.push(at)
+  // A bucket starting at end_ms has no time in the window (and past a truncation, no data).
+  for (let at = first; at < Math.max(data.end_ms, first + 1); at += size) starts.push(at)
   return starts
 }
 
@@ -458,7 +458,8 @@ export function buildSliceStory(
     const endMs = bucketMs + data.bucket_ms
     const acc = perBucket.get(bucketMs) ?? emptyAcc()
     const authRate = rate(acc.success, acc.failure)
-    const partial = endMs > nowMs
+    // Still in progress, or cut short by the window's start or end.
+    const partial = endMs > nowMs || bucketMs < data.start_ms || endMs > data.end_ms
     const signals: Signal[] = []
 
     // 1. The slice's approval rate.
@@ -594,7 +595,7 @@ export function buildSliceStory(
         })
       }
     }
-    if (acc.total > 0) history.push(acc.total)
+    if (!partial && acc.total > 0) history.push(acc.total)
 
     // 7. Outcomes that never came back.
     if (endMs <= nowMs - OUTCOME_SETTLE_MS && acc.total >= 10 && acc.pending / acc.total >= 0.3) {
@@ -806,8 +807,6 @@ function failingPhrase(attribute: TimelineDimension, value: string) {
       return `${value} is failing`
     case 'card_network':
       return `${value} cards are being declined`
-    case 'card_is_in':
-      return `Cards with BIN ${value} are being declined`
     case 'country':
       return `Payments from ${value} are failing`
     default:

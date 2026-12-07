@@ -97,7 +97,6 @@ struct DimensionRow {
     payment_method: Vec<String>,
     payment_method_type: Vec<String>,
     card_network: Vec<String>,
-    card_is_in: Vec<String>,
     currency: Vec<String>,
     country: Vec<String>,
     auth_type: Vec<String>,
@@ -111,7 +110,6 @@ impl DimensionRow {
             TimelineDimension::PaymentMethod => &self.payment_method,
             TimelineDimension::PaymentMethodType => &self.payment_method_type,
             TimelineDimension::CardNetwork => &self.card_network,
-            TimelineDimension::CardIsIn => &self.card_is_in,
             TimelineDimension::Currency => &self.currency,
             TimelineDimension::Country => &self.country,
             TimelineDimension::AuthType => &self.auth_type,
@@ -132,6 +130,32 @@ pub struct TimelineSeries {
     pub approaches: Vec<TimelineApproach>,
 }
 
+impl TimelineSeries {
+    /// Drops every bucket from `cut_ms` on.
+    pub fn truncate_at(&mut self, cut_ms: i64) {
+        self.points.retain(|point| point.bucket_ms < cut_ms);
+        self.failure_reasons
+            .retain(|reason| reason.bucket_ms < cut_ms);
+        self.approaches
+            .retain(|approach| approach.bucket_ms < cut_ms);
+    }
+}
+
+/// Rows of complete buckets only: past `limit` rows, the bucket the query stopped in and every
+/// later one are dropped, and that bucket's start is returned. Rows must be ordered by bucket.
+fn complete_buckets<T>(
+    mut rows: Vec<T>,
+    limit: u64,
+    bucket_of: impl Fn(&T) -> i64,
+) -> (Vec<T>, Option<i64>) {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let Some(cut_ms) = rows.get(limit).map(&bucket_of) else {
+        return (rows, None);
+    };
+    rows.retain(|row| bucket_of(row) < cut_ms);
+    (rows, Some(cut_ms))
+}
+
 /// The bucket size for a window: the smallest step that keeps the chart near `TARGET_BUCKETS`.
 pub fn bucket_size_ms(start_ms: i64, end_ms: i64) -> i64 {
     let span = end_ms.saturating_sub(start_ms).max(1);
@@ -149,13 +173,14 @@ pub async fn load_series(
     sr_dimension: Option<&str>,
     window: (i64, i64),
     bucket_ms: i64,
-) -> Result<TimelineSeries, ApiError> {
+) -> Result<(TimelineSeries, Option<i64>), ApiError> {
     let client = super::super::guard::spilling_join(client);
     let rows = fetch_all::<GroupRow>(
         series_query(query, dimension, sr_dimension, window, bucket_ms).build(&client),
     )
     .await?;
-    Ok(aggregate(rows))
+    let (rows, cut_ms) = complete_buckets(rows, ROW_LIMIT, |row| row.bucket_ms);
+    Ok((aggregate(rows), cut_ms))
 }
 
 pub async fn load_dimensions(
@@ -172,9 +197,10 @@ pub async fn load_api_errors(
     query: &AnalyticsQuery,
     window: (i64, i64),
     bucket_ms: i64,
-) -> Result<Vec<TimelineApiError>, ApiError> {
+) -> Result<(Vec<TimelineApiError>, Option<i64>), ApiError> {
     let rows = fetch_all::<ErrorRow>(errors_query(query, window, bucket_ms).build(client)).await?;
-    Ok(rows
+    let (rows, cut_ms) = complete_buckets(rows, ERROR_ROW_LIMIT, |row| row.bucket_ms);
+    let errors = rows
         .into_iter()
         .map(|row| TimelineApiError {
             bucket_ms: row.bucket_ms,
@@ -183,7 +209,8 @@ pub async fn load_api_errors(
             error_message: row.error_message,
             count: row.count as i64,
         })
-        .collect())
+        .collect();
+    Ok((errors, cut_ms))
 }
 
 fn predicate_and_binds(filters: &[FilterClause]) -> (String, Vec<BindArg>) {
@@ -343,7 +370,8 @@ fn series_query(
         "approach",
     ]);
     builder.add_order_by(OrderClause::asc("bucket_ms"));
-    builder.set_limit(Some(ROW_LIMIT));
+    // One row past the limit tells a cut-off result from a complete one.
+    builder.set_limit(Some(ROW_LIMIT + 1));
     builder
 }
 
@@ -425,7 +453,8 @@ fn errors_query(
         format!("intDiv(created_at_ms, {bucket_ms}) * {bucket_ms} AS bucket_ms"),
         "ifNull(route, '') AS route".to_string(),
         "ifNull(error_code, '') AS error_code".to_string(),
-        "ifNull(error_message, '') AS error_message".to_string(),
+        // One message per code, so free-text messages don't multiply the rows.
+        "any(ifNull(error_message, '')) AS error_message".to_string(),
         "count() AS count".to_string(),
     ]);
     builder.extend_filters(base_window_filters(start_ms, end_ms));
@@ -434,10 +463,10 @@ fn errors_query(
         "flow_type IN {}",
         static_flow_type_in_sql(OVERVIEW_ERROR_FLOW_TYPES)
     )));
-    builder.extend_group_bys(["bucket_ms", "route", "error_code", "error_message"]);
+    builder.extend_group_bys(["bucket_ms", "route", "error_code"]);
     builder.add_order_by(OrderClause::asc("bucket_ms"));
     builder.add_order_by(OrderClause::desc("count"));
-    builder.set_limit(Some(ERROR_ROW_LIMIT));
+    builder.set_limit(Some(ERROR_ROW_LIMIT + 1));
     builder
 }
 
@@ -625,6 +654,47 @@ mod tests {
     }
 
     #[test]
+    fn a_result_past_the_limit_keeps_only_complete_buckets() {
+        let rows = vec![0_i64, 0, 60, 60, 120, 120];
+        assert_eq!(
+            complete_buckets(rows.clone(), 6, |bucket| *bucket),
+            (rows.clone(), None)
+        );
+        assert_eq!(
+            complete_buckets(rows.clone(), 3, |bucket| *bucket),
+            (vec![0, 0], Some(60))
+        );
+        assert_eq!(
+            complete_buckets(rows, 4, |bucket| *bucket),
+            (vec![0, 0, 60, 60], Some(120))
+        );
+    }
+
+    #[test]
+    fn the_queries_ask_for_one_row_past_their_limit() {
+        fn limit_of(builder: BoundQueryBuilder) -> Option<u64> {
+            match builder.into_fragment().binds().last() {
+                Some(BindArg::U64(limit)) => Some(*limit),
+                _ => None,
+            }
+        }
+        let window = (0, 86_400_000);
+        let series = series_query(
+            &analytics_query(),
+            TimelineDimension::Connector,
+            None,
+            window,
+            1_800_000,
+        );
+        assert_eq!(limit_of(series), Some(ROW_LIMIT + 1));
+        let errors = errors_query(&analytics_query(), window, 1_800_000);
+        let sql = errors.sql();
+        assert!(sql.contains("any(ifNull(error_message, '')) AS error_message"));
+        assert!(sql.contains("GROUP BY bucket_ms, route, error_code ORDER BY"));
+        assert_eq!(limit_of(errors), Some(ERROR_ROW_LIMIT + 1));
+    }
+
+    #[test]
     fn the_connector_dimension_uses_the_reported_connector() {
         let sql = series_query(
             &analytics_query(),
@@ -687,7 +757,6 @@ mod tests {
             payment_method: values(&["CARD"]),
             payment_method_type: values(&["CREDIT"]),
             card_network: values(networks),
-            card_is_in: Vec::new(),
             currency: values(&["USD"]),
             country: Vec::new(),
             auth_type: values(&["THREE_DS", "NO_THREE_DS"]),
@@ -738,6 +807,8 @@ mod tests {
             TimelineDimension::from_query(Some("card_network")),
             Some(TimelineDimension::CardNetwork)
         );
+        // Decisions don't record the card BIN, so it isn't a split.
+        assert_eq!(TimelineDimension::from_query(Some("card_is_in")), None);
         assert_eq!(
             TimelineDimension::from_query(Some("sr_dimension")),
             Some(TimelineDimension::SrDimension)

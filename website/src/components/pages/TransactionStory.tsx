@@ -94,7 +94,6 @@ const COMPONENT_SPLITS: TimelineDimension[] = [
   'payment_method',
   'payment_method_type',
   'card_network',
-  'card_is_in',
   'currency',
   'country',
   'auth_type',
@@ -466,6 +465,10 @@ function auditLink(
     if (incident.errorCode) params.set('error_code', incident.errorCode)
     label = `View ${incident.payments.toLocaleString()} rejected request${incident.payments === 1 ? '' : 's'}`
   }
+  if (incident.kind === 'pending') {
+    params.set('outcome', 'pending')
+    label = `View ${incident.payments.toLocaleString()} pending payment${incident.payments === 1 ? '' : 's'}`
+  }
   if (incident.connector) params.set('gateway', incident.connector)
   const param = AUDIT_PARAM[dimension]
   const value = incident.value ?? focus
@@ -772,8 +775,8 @@ export function TransactionStory({
     const allSlice = buildSliceStory(data, null, now)
     // Judge each value against merchant-wide quiet spells and incidents.
     const context = sliceContext(allSlice)
-    const slice = focusValue === null ? allSlice : buildSliceStory(data, focusValue, now, context)
-    // Strips leave out merchant-wide signals (rejected API calls) that no single value owns.
+    const slice = focusValue === null ? allSlice : buildSliceStory(data, focusValue, now, { merchantWide: false, ...context })
+    // A focused value and the strips leave out merchant-wide signals (rejected API calls) that no single value owns.
     const strips = values
       .slice(0, MAX_STRIPS)
       .map((value) => ({ ...value, story: buildSliceStory(data, value.value, now, { merchantWide: false, ...context }) }))
@@ -921,6 +924,11 @@ export function TransactionStory({
                 ))}
               </div>
 
+              {data?.truncated ? (
+                <p className={`text-[12px] ${MUTED}`} data-testid="story-truncated">
+                  Too many payments to show all of this range: showing up to {formatTick(data.end_ms, data.bucket_ms, data.end_ms - data.start_ms)}. Pick a shorter range for the rest.
+                </p>
+              ) : null}
               {computed.slice.total === 0 ? (
                 <div className={`flex h-[240px] items-center justify-center rounded-2xl border border-dashed border-slate-200 text-[13px] dark:border-[#2a303a] ${MUTED}`}>
                   No payments in this window yet.
@@ -938,40 +946,42 @@ export function TransactionStory({
         </CardBody>
       </Card>
 
-      {computed && computed.slice.total > 0 ? (
-        <div className="grid gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
-          <Card className="!rounded-2xl !overflow-visible">
-            <CardHeader className="!py-4">
-              <h3 className={`text-[15px] font-semibold ${STRONG}`}>By {dimensionMeta.noun}</h3>
-              <p className={`mt-0.5 text-[13px] ${MUTED}`}>
-                {stripLabels.shared.length ? (
-                  <>
-                    All <span className={`font-medium ${STRONG}`}>{stripLabels.shared.join(' · ')}</span> ·{' '}
-                  </>
-                ) : null}
-                Click a name to focus the chart.
-              </p>
-            </CardHeader>
-            <CardBody className="!px-3 space-y-1">
-              {computed.strips.map((strip, index) => (
-                <DimensionStrip
-                  key={strip.value}
-                  label={stripLabels.short[index]}
-                  fullLabel={displayDimensionValue(dimension, strip.value)}
-                  story={strip.story}
-                  selected={computed.focusValue === strip.value}
-                  onSelect={() => setFocus(computed.focusValue === strip.value ? null : strip.value)}
-                  loss={losses.get(strip.value)}
-                  lossColumn={computed.strips.some((other) => losses.has(other.value))}
-                />
-              ))}
-              {computed.values.length > MAX_STRIPS ? (
-                <p className={`px-4 pt-1 text-[12px] ${MUTED}`}>
-                  Showing the {MAX_STRIPS} busiest of {computed.values.length} values.
+      {computed && (computed.slice.total > 0 || feedEpisodes.length > 0) ? (
+        <div className={computed.slice.total > 0 ? 'grid gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]' : undefined}>
+          {computed.slice.total > 0 ? (
+            <Card className="!rounded-2xl !overflow-visible">
+              <CardHeader className="!py-4">
+                <h3 className={`text-[15px] font-semibold ${STRONG}`}>By {dimensionMeta.noun}</h3>
+                <p className={`mt-0.5 text-[13px] ${MUTED}`}>
+                  {stripLabels.shared.length ? (
+                    <>
+                      All <span className={`font-medium ${STRONG}`}>{stripLabels.shared.join(' · ')}</span> ·{' '}
+                    </>
+                  ) : null}
+                  Click a name to focus the chart.
                 </p>
-              ) : null}
-            </CardBody>
-          </Card>
+              </CardHeader>
+              <CardBody className="!px-3 space-y-1">
+                {computed.strips.map((strip, index) => (
+                  <DimensionStrip
+                    key={strip.value}
+                    label={stripLabels.short[index]}
+                    fullLabel={displayDimensionValue(dimension, strip.value)}
+                    story={strip.story}
+                    selected={computed.focusValue === strip.value}
+                    onSelect={() => setFocus(computed.focusValue === strip.value ? null : strip.value)}
+                    loss={losses.get(strip.value)}
+                    lossColumn={computed.strips.some((other) => losses.has(other.value))}
+                  />
+                ))}
+                {computed.values.length > MAX_STRIPS ? (
+                  <p className={`px-4 pt-1 text-[12px] ${MUTED}`}>
+                    Showing the {MAX_STRIPS} busiest of {computed.values.length} values.
+                  </p>
+                ) : null}
+              </CardBody>
+            </Card>
+          ) : null}
 
           <Card className="!rounded-2xl">
             <CardHeader className="!py-4">

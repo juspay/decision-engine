@@ -247,7 +247,7 @@ pub async fn transaction_timeline(
     let dimension = crate::analytics::TimelineDimension::from_query(params.dimension.as_deref())
         .ok_or(error::ApiError::ValidationError(
             "dimension must be one of connector, sr_dimension, payment_method_type, \
-             payment_method, card_network, card_is_in, currency, country, auth_type",
+             payment_method, card_network, currency, country, auth_type",
         ))?;
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
     let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
@@ -282,7 +282,7 @@ pub async fn transaction_timeline_impact(
     let dimension = crate::analytics::TimelineDimension::from_query(params.dimension.as_deref())
         .ok_or(error::ApiError::ValidationError(
             "dimension must be one of connector, sr_dimension, payment_method_type, \
-             payment_method, card_network, card_is_in, currency, country, auth_type",
+             payment_method, card_network, currency, country, auth_type",
         ))?;
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
     let sr_dimension = params.sr_dimension.as_deref().map(str::trim);

@@ -4161,7 +4161,7 @@
             "in": "query",
             "required": false,
             "description": "Payment attribute to split payments by. Defaults to connector. sr_dimension splits by the SR dimension each decision scored in.",
-            "schema": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] }
+            "schema": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] }
           },
           {
             "name": "payment_method_type",
@@ -4436,8 +4436,8 @@
             "name": "dimension",
             "in": "query",
             "required": false,
-            "description": "The split to cost: connector (default), sr_dimension, payment_method_type, payment_method, card_network, card_is_in, currency, country or auth_type.",
-            "schema": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] }
+            "description": "The split to cost: connector (default), sr_dimension, payment_method_type, payment_method, card_network, currency, country or auth_type.",
+            "schema": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] }
           },
           {
             "name": "x-tenant-id",
@@ -9345,7 +9345,7 @@
             "type": "object",
             "nullable": true,
             "properties": {
-              "attribute": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+              "attribute": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
               "value": { "type": "string" },
               "share_before": { "type": "number", "description": "Percent of payments before the window." },
               "share_now": { "type": "number", "description": "Percent of payments in the window." },
@@ -9380,7 +9380,7 @@
         "required": ["merchant_id", "dimension", "start_ms", "end_ms", "baseline_start_ms", "baseline_end_ms", "values"],
         "properties": {
           "merchant_id": { "type": "string" },
-          "dimension": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+          "dimension": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
           "start_ms": { "type": "integer" },
           "end_ms": { "type": "integer" },
           "baseline_start_ms": { "type": "integer", "description": "Start of the period each value's usual failure rate is measured over." },
@@ -9401,7 +9401,7 @@
         "type": "object",
         "required": ["attribute", "value"],
         "properties": {
-          "attribute": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+          "attribute": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
           "value": { "type": "string" }
         }
       },
@@ -9409,7 +9409,7 @@
         "type": "object",
         "required": ["attribute", "degraded", "healthy", "values"],
         "properties": {
-          "attribute": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+          "attribute": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
           "degraded": { "type": "array", "items": { "type": "string" } },
           "healthy": { "type": "array", "items": { "type": "string" } },
           "values": {
@@ -9456,7 +9456,7 @@
                 },
                 "splits": {
                   "type": "array",
-                  "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+                  "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
                   "description": "Splits worth offering inside this dimension."
                 }
               }
@@ -9464,22 +9464,23 @@
           },
           "splits": {
             "type": "array",
-            "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+            "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
             "description": "Splits worth offering across all dimensions."
           }
         }
       },
       "AnalyticsTransactionTimelineResponse": {
         "type": "object",
-        "required": ["merchant_id", "range", "dimension", "start_ms", "end_ms", "bucket_ms", "points", "failure_reasons", "approaches", "api_errors"],
+        "required": ["merchant_id", "range", "dimension", "start_ms", "end_ms", "bucket_ms", "truncated", "points", "failure_reasons", "approaches", "api_errors"],
         "properties": {
           "merchant_id": { "type": "string" },
           "range": { "type": "string" },
           "sr_dimension": { "type": "string", "nullable": true, "description": "The SR dimension the payments were narrowed to, when sr_dimension was sent." },
-          "dimension": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "card_is_in", "currency", "country", "auth_type"] },
+          "dimension": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
           "start_ms": { "type": "integer" },
-          "end_ms": { "type": "integer" },
+          "end_ms": { "type": "integer", "description": "The window's end, or where the data stops when truncated." },
           "bucket_ms": { "type": "integer", "description": "Bucket size; each bucket_ms below is a multiple of it." },
+          "truncated": { "type": "boolean", "description": "The range had more rows than one request reads; only the complete buckets before end_ms are returned. Pick a shorter range for the rest." },
           "points": {
             "type": "array",
             "items": {

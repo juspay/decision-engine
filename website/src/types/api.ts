@@ -1185,7 +1185,6 @@ export type TimelineDimension =
   | 'payment_method_type'
   | 'payment_method'
   | 'card_network'
-  | 'card_is_in'
   | 'currency'
   | 'country'
   | 'auth_type'
@@ -1231,8 +1230,11 @@ export interface AnalyticsTransactionTimelineResponse {
   /** The SR dimension the payments were narrowed to, if any. */
   sr_dimension: string | null
   start_ms: number
+  /** The window's end, or where the data stops when `truncated`. */
   end_ms: number
   bucket_ms: number
+  /** The range had more rows than one request reads: only complete buckets before `end_ms`. */
+  truncated: boolean
   points: TimelinePoint[]
   failure_reasons: TimelineFailureReason[]
   approaches: TimelineApproach[]

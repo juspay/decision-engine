@@ -18,7 +18,7 @@ pub async fn load(
     let bucket_ms = transaction_timeline::bucket_size_ms(start_ms, end_ms);
     let window = (start_ms, end_ms);
 
-    let (series, api_errors) = futures::try_join!(
+    let ((mut series, series_cut), (mut api_errors, errors_cut)) = futures::try_join!(
         transaction_timeline::load_series(
             client,
             query,
@@ -29,6 +29,12 @@ pub async fn load(
         ),
         transaction_timeline::load_api_errors(client, query, window, bucket_ms),
     )?;
+    // A query that hit its row limit is cut back to its complete buckets, and so is the other.
+    let complete_until_ms = series_cut.into_iter().chain(errors_cut).min();
+    if let Some(cut_ms) = complete_until_ms {
+        series.truncate_at(cut_ms);
+        api_errors.retain(|error| error.bucket_ms < cut_ms);
+    }
 
     Ok(AnalyticsTransactionTimelineResponse {
         merchant_id: query.merchant_id.clone(),
@@ -36,8 +42,9 @@ pub async fn load(
         dimension,
         sr_dimension: sr_dimension.map(str::to_string),
         start_ms,
-        end_ms,
+        end_ms: complete_until_ms.map_or(end_ms, |cut_ms| cut_ms.clamp(start_ms, end_ms)),
         bucket_ms,
+        truncated: complete_until_ms.is_some(),
         points: series.points,
         failure_reasons: series.failure_reasons,
         approaches: series.approaches,

@@ -16,12 +16,11 @@ use super::super::query::{BoundQueryBuilder, FilterClause, OrderClause};
 use super::transaction_timeline::{outcome_expr, payments_fragment};
 
 /// The payment attributes an explanation can be made of, in the order the cube query selects them.
-pub const ATTRIBUTES: [TimelineDimension; 8] = [
+pub const ATTRIBUTES: [TimelineDimension; 7] = [
     TimelineDimension::Connector,
     TimelineDimension::PaymentMethod,
     TimelineDimension::PaymentMethodType,
     TimelineDimension::CardNetwork,
-    TimelineDimension::CardIsIn,
     TimelineDimension::Currency,
     TimelineDimension::Country,
     TimelineDimension::AuthType,
@@ -52,7 +51,6 @@ pub(crate) const fn alias(attribute: TimelineDimension) -> &'static str {
         TimelineDimension::PaymentMethod => "a_payment_method",
         TimelineDimension::PaymentMethodType => "a_payment_method_type",
         TimelineDimension::CardNetwork => "a_card_network",
-        TimelineDimension::CardIsIn => "a_card_is_in",
         TimelineDimension::Currency => "a_currency",
         TimelineDimension::Country => "a_country",
         TimelineDimension::AuthType => "a_auth_type",
@@ -77,7 +75,6 @@ struct CubeRow {
     a_payment_method: String,
     a_payment_method_type: String,
     a_card_network: String,
-    a_card_is_in: String,
     a_currency: String,
     a_country: String,
     a_auth_type: String,
@@ -242,7 +239,6 @@ fn cells_from(rows: Vec<CubeRow>) -> Vec<Cell> {
             row.a_payment_method,
             row.a_payment_method_type,
             row.a_card_network,
-            row.a_card_is_in,
             row.a_currency,
             row.a_country,
             row.a_auth_type,
@@ -778,7 +774,6 @@ mod tests {
                                 "CARD".to_string(),
                                 card_type.to_string(),
                                 network.to_string(),
-                                String::new(),
                                 "USD".to_string(),
                                 country.to_string(),
                                 String::new(),
@@ -902,7 +897,6 @@ mod tests {
                 "stripe".to_string(),
                 "WALLET".to_string(),
                 "GOOGLE_PAY".to_string(),
-                String::new(),
                 String::new(),
                 "USD".to_string(),
                 "US".to_string(),
@@ -1043,7 +1037,6 @@ mod tests {
                     "CARD".to_string(),
                     "CREDIT".to_string(),
                     network.to_string(),
-                    String::new(),
                     "USD".to_string(),
                     "US".to_string(),
                     String::new(),

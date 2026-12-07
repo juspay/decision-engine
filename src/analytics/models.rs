@@ -330,7 +330,6 @@ pub enum TimelineDimension {
     PaymentMethodType,
     PaymentMethod,
     CardNetwork,
-    CardIsIn,
     Currency,
     Country,
     AuthType,
@@ -341,13 +340,12 @@ pub enum TimelineDimension {
 
 impl TimelineDimension {
     /// Every split, in the order the dashboard offers them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Connector,
         Self::SrDimension,
         Self::PaymentMethod,
         Self::PaymentMethodType,
         Self::CardNetwork,
-        Self::CardIsIn,
         Self::Currency,
         Self::Country,
         Self::AuthType,
@@ -359,7 +357,6 @@ impl TimelineDimension {
             "payment_method_type" => Some(Self::PaymentMethodType),
             "payment_method" => Some(Self::PaymentMethod),
             "card_network" => Some(Self::CardNetwork),
-            "card_is_in" => Some(Self::CardIsIn),
             "currency" => Some(Self::Currency),
             "country" => Some(Self::Country),
             "auth_type" => Some(Self::AuthType),
@@ -380,7 +377,6 @@ impl TimelineDimension {
             Self::PaymentMethodType => "payment_method_type",
             Self::PaymentMethod => "payment_method",
             Self::CardNetwork => "card_network",
-            Self::CardIsIn => "card_is_in",
             Self::Currency => "currency",
             Self::Country => "country",
             Self::AuthType => "auth_type",
@@ -439,8 +435,11 @@ pub struct AnalyticsTransactionTimelineResponse {
     /// The SR dimension the payments were narrowed to, when one was asked for.
     pub sr_dimension: Option<String>,
     pub start_ms: i64,
+    /// The window's end, or where the data stops when `truncated`.
     pub end_ms: i64,
     pub bucket_ms: i64,
+    /// The range had more rows than one request reads: only the buckets before `end_ms` are here.
+    pub truncated: bool,
     pub points: Vec<TimelinePoint>,
     pub failure_reasons: Vec<TimelineFailureReason>,
     pub approaches: Vec<TimelineApproach>,

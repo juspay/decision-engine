@@ -264,6 +264,7 @@ curl "$BASE_URL/analytics/transaction-timeline?range=1h&dimension=card_network" 
   "start_ms": 1796308916867,
   "end_ms": 1796312516867,
   "bucket_ms": 120000,
+  "truncated": false,
   "points": [
     { "bucket_ms": 1796312400000, "value": "AMEX", "connector": "adyen", "total": 6, "success": 4, "failure": 2, "pending": 0 },
     { "bucket_ms": 1796312400000, "value": "AMEX", "connector": "stripe", "total": 10, "success": 8, "failure": 2, "pending": 0 }
@@ -279,11 +280,12 @@ curl "$BASE_URL/analytics/transaction-timeline?range=1h&dimension=card_network" 
 }
 ```
 
-- `dimension` (required) is one of `connector`, `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `card_is_in`, `currency`, `country`, `auth_type`. Anything else is a `400` listing the valid values. `sr_dimension` splits by the SR dimension each decision scored in.
+- `dimension` (required) is one of `connector`, `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `currency`, `country`, `auth_type`. Anything else is a `400` listing the valid values. `sr_dimension` splits by the SR dimension each decision scored in.
 - `sr_dimension` (optional) narrows to the payments decided in one SR dimension, exactly as the dimensions endpoint below lists it, e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`. Split that by `connector` to see whether a dimension is failing on one connector or on all of them.
 - Payments come from `/decide-gateway`, `/decide` and `/routing/hybrid` decisions, counted once per `payment_id` and placed in the bucket of their first decision. Each one's outcome is its latest `/update-gateway-score` status; a payment with no outcome yet counts as `pending`.
 - `failure_reasons` is the `errorInfo` sent with failed `/update-gateway-score` calls (`errorMessage`, else `errorCode`). Outcomes recorded before the reason was stored in its own column carry no reason.
-- `api_errors` counts rejected routing and feedback calls per bucket, by route and error.
+- `api_errors` counts rejected routing and feedback calls per bucket, by route and error code, with one of the code's messages.
+- `truncated` is `true` when the range holds more rows than one request reads. Only the complete buckets are returned and `end_ms` moves back to where they stop; pick a shorter range or narrow the filters for the rest.
 - `bucket_ms` is picked to give about 48 buckets for the window. The other filter parameters (`payment_method_type`, `card_network`, `currency`, …) narrow the decisions counted.
 
 ### Transaction Timeline Dimensions
@@ -321,7 +323,7 @@ curl "$BASE_URL/analytics/transaction-timeline/dimensions?start_ms=1796322808938
 }
 ```
 
-- `splits` lists `connector` always, plus every attribute that takes more than one value. An attribute no payment carries (here `country` and `card_is_in`) or that never varies (here `auth_type`) is left out.
+- `splits` lists `connector` always, plus every attribute that takes more than one value. An attribute no payment carries (here `country`) or that never varies (here `auth_type`) is left out.
 - `fixed` holds the attributes every payment in that dimension shares. The dashboard adds them to "View payments" links, since Decision Audit has no SR dimension filter.
 - Payments decided before decisions recorded their dimension are listed under an empty `value`.
 
@@ -395,7 +397,7 @@ curl "$BASE_URL/analytics/transaction-timeline/explain?start_ms=1796380440000&en
 }
 ```
 
-The window is compared with the period just before it (four times the window's length, between 1 and 24 hours). For every slice of payments the endpoint measures its *extra failures*: failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, it narrows to an attribute value (connector, payment method, payment method type, card network, card BIN, currency, country or auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows it further. No attribute or value is special-cased.
+The window is compared with the period just before it (four times the window's length, between 1 and 24 hours). For every slice of payments the endpoint measures its *extra failures*: failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, it narrows to an attribute value (connector, payment method, payment method type, card network, currency, country or auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows it further. No attribute or value is special-cased.
 
 - `kind`: `concentrated` (one slice holds the drop: `slice`), `everywhere` (every slice degraded; `spread` shows which values were worst), `mix_shift` (no slice got worse, more traffic went to a slice that always approves less: `mix`), `no_drop`, or `insufficient_data`.
 - `spread`: attributes outside the slice whose values degraded, so the drop runs across them (here: both connectors, so it is not a connector problem).
