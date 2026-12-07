@@ -1154,6 +1154,8 @@ pub async fn list_members(
 
 fn generate_random_password() -> String {
     use rand::Rng;
+    // thread_rng in rand 0.8 is ChaCha12 seeded and reseeded from the OS, a CSPRNG
+    // Safe for generating secrets
     let mut rng = rand::thread_rng();
     let uppercase = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let lowercase = b"abcdefghijklmnopqrstuvwxyz";
