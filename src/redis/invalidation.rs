@@ -19,6 +19,10 @@ pub enum CacheKind {
     MerchantAccount(String),
     CostModel(String),
     ServiceConfig(String),
+    /// A session logged out, by `jti`.
+    JwtRevoked(String),
+    /// Every session of a user ended, by user id.
+    SessionsRevoked(String),
 }
 
 impl CacheKind {
@@ -27,6 +31,8 @@ impl CacheKind {
             Self::MerchantAccount(_) => "merchant_account",
             Self::CostModel(_) => "cost_model",
             Self::ServiceConfig(_) => "service_config",
+            Self::JwtRevoked(_) => "jwt_revoked",
+            Self::SessionsRevoked(_) => "sessions_revoked",
         }
     }
 }
@@ -245,12 +251,13 @@ fn flush(reason: FlushReason, clickhouse: &ClickHouseAnalyticsConfig) {
     logger::warn!(
         tag = "cache_invalidation",
         reason = reason.label(),
-        "Invalidations may have been missed; dropping cached service configs and merchant accounts and rebuilding cost models"
+        "Invalidations may have been missed; dropping cached service configs, merchant accounts and live sessions and rebuilding cost models"
     );
 
     if let Err(error) = crate::redis::mem_cache::GLOBAL_CACHE.clear() {
         logger::error!(tag = "cache_invalidation", error = %error, "Failed to clear the in-memory cache");
     }
+    crate::routes::user_auth::clear_live_sessions();
 
     if COST_REBUILD_QUEUED.swap(true, Ordering::AcqRel) {
         return;
@@ -296,6 +303,9 @@ fn apply(kind: CacheKind, cache_config: &CacheConfig, clickhouse: &ClickHouseAna
         CacheKind::ServiceConfig(name) => {
             crate::redis::cache::evict_service_config_from_memory(cache_config, &name);
         }
+        CacheKind::JwtRevoked(jti) => crate::routes::user_auth::evict_live_session(&jti),
+        // The cache is keyed by jti, so a user's entries can't be picked out
+        CacheKind::SessionsRevoked(_) => crate::routes::user_auth::clear_live_sessions(),
         CacheKind::CostModel(merchant_id) => {
             // Off the receive loop, so a slow ClickHouse doesn't hold up other invalidations.
             let clickhouse = clickhouse.clone();

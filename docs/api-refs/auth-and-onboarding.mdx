@@ -119,8 +119,10 @@ curl --location "$BASE_URL/auth/change-password" \
 ```
 
 ```json
-{ "message": "Password updated successfully." }
+{ "message": "Password updated successfully.", "token": "eyJhbGciOi..." }
 ```
+
+Changing the password ends every session the user holds, including the one that made the request. Use the returned `token` from then on. A password reset through `/auth/reset-password` ends every session the same way.
 
 ## Team Management
 

@@ -151,6 +151,19 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
         }
         data.insert(key, (arc, Instant::now()));
     }
+
+    /// Drops `key`. Waits for the lock rather than skipping, since a missed removal leaves a
+    /// stale entry live until its TTL.
+    pub fn remove(&self, key: &str) {
+        let mut data = self.data.lock().unwrap_or_else(|err| err.into_inner());
+        data.remove(key);
+    }
+
+    /// Drops every entry. Waits for the lock, as `remove` does.
+    pub fn clear(&self) {
+        let mut data = self.data.lock().unwrap_or_else(|err| err.into_inner());
+        data.clear();
+    }
 }
 
 // Global in-memory cache instance

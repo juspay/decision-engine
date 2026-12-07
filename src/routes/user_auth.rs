@@ -24,6 +24,9 @@ use crate::storage::backend::schema::user_merchants::dsl as um_dsl;
 
 const JWT_DENYLIST_PREFIX: &str = "jwt_revoked:";
 
+/// Per-user cutoff in unix seconds. Tokens issued before it are refused.
+const JWT_VALID_AFTER_PREFIX: &str = "jwt_valid_after:";
+
 /// One-time SSO handoff codes (HS → DE merchant redirect). The code — never a session token —
 /// is what travels in the redirect URL; it is single-use and short-lived.
 const HS_SSO_CODE_PREFIX: &str = "hs_sso_code:";
@@ -781,6 +784,8 @@ pub struct ChangePasswordRequest {
 #[derive(Debug, Serialize)]
 pub struct ChangePasswordResponse {
     pub message: String,
+    /// Replaces the caller's token, which the change revoked along with every other session.
+    pub token: Secret<String>,
 }
 
 #[axum::debug_handler]
@@ -824,6 +829,10 @@ pub async fn change_password(
     let new_hash = auth::hash_password(payload.new_password.peek())
         .change_context(UserAuthError::PasswordHashingFailed)?;
 
+    // Revoke first so a failure leaves the old password with no sessions rather than the new
+    // password with a stolen one
+    revoke_user_sessions(&app_state, &global_config, &claims.sub).await?;
+
     let conn = app_state
         .db
         .get_conn()
@@ -836,7 +845,7 @@ pub async fn change_password(
         _,
     >(
         &conn,
-        dsl::user_id.eq(claims.sub),
+        dsl::user_id.eq(claims.sub.clone()),
         crate::storage::types::UserPasswordUpdate {
             password_hash: new_hash,
         },
@@ -844,8 +853,21 @@ pub async fn change_password(
     .await
     .change_context(UserAuthError::StorageError)?;
 
+    // Issued after the cutoff, so it survives the revocation above
+    let token = auth::generate_jwt(
+        &claims.user_id,
+        &claims.email,
+        &claims.merchant_id,
+        &claims.role,
+        TOKEN_TYPE_STANDARD,
+        global_config.user_auth.jwt_secret.peek(),
+        global_config.user_auth.jwt_expiry_seconds,
+    )
+    .change_context(UserAuthError::TokenGenerationFailed)?;
+
     Ok(Json(ChangePasswordResponse {
         message: "Password updated successfully.".to_string(),
+        token: Secret::new(token),
     }))
 }
 
@@ -1221,6 +1243,7 @@ pub async fn logout(
                 );
             })
             .change_context(UserAuthError::StorageError)?;
+        broadcast_logout(&claims.jti).await;
     }
 
     Ok(Json(
@@ -1623,6 +1646,14 @@ pub async fn reset_password(
         .filter(|user_id| !user_id.is_empty())
         .ok_or(UserAuthError::InvalidResetToken)?;
 
+    let global_config = APP_STATE
+        .get()
+        .map(|s| s.global_config.clone())
+        .ok_or(UserAuthError::StorageError)?;
+
+    // A reset is how a compromised account is recovered, so it ends every existing session
+    revoke_user_sessions(&app_state, &global_config, &user_id).await?;
+
     let conn = app_state
         .db
         .get_conn()
@@ -1750,20 +1781,28 @@ pub async fn verify_jwt_not_revoked(
 
     let app_state = get_tenant_app_state().await;
     let deny_key = format!("{}{}", JWT_DENYLIST_PREFIX, claims.jti);
-    // EXISTS answers absent with `false`, so only a failed Redis call reaches the error arm.
-    match app_state.redis_conn.key_exists(&deny_key).await {
-        // On the denylist: refused, and never cached.
-        Ok(true) => return Err(ContainerError::from(UserAuthError::InvalidToken)),
-        // Confirmed absent from the denylist — the only answer worth remembering.
-        Ok(false) => {
+    let valid_after_key = format!("{}{}", JWT_VALID_AFTER_PREFIX, claims.sub);
+    // Absent keys answer `false` and `None`, so only a failed Redis call reaches the error arm.
+    let (denied, valid_after) = tokio::join!(
+        app_state.redis_conn.key_exists(&deny_key),
+        app_state.redis_conn.get_key_opt::<u64>(&valid_after_key),
+    );
+    match (denied, valid_after) {
+        // Logged out, or issued before the user's sessions were revoked. Refused and never cached.
+        (Ok(true), _) => return Err(ContainerError::from(UserAuthError::InvalidToken)),
+        (Ok(false), Ok(Some(cutoff))) if claims.iat < cutoff => {
+            return Err(ContainerError::from(UserAuthError::InvalidToken));
+        }
+        // Confirmed live on both counts, the only answer worth remembering.
+        (Ok(false), Ok(_)) => {
             if cache_ttl_ms > 0 {
                 jwt_live_cache(cache_ttl_ms).store(claims.jti.clone(), true);
             }
         }
-        // Denylist unreadable: the token may have been revoked, so it is refused until the
-        // denylist can be read again.
-        Err(err) => {
-            crate::logger::warn!(error = ?err, "JWT denylist unreadable; refusing the session");
+        // Either check unreadable. The token may have been revoked, so it is refused until
+        // Redis answers again.
+        (Err(err), _) | (_, Err(err)) => {
+            crate::logger::warn!(error = ?err, "JWT revocation state unreadable; refusing the session");
             return Err(ContainerError::from(UserAuthError::SessionCheckUnavailable));
         }
     }
@@ -1771,13 +1810,87 @@ pub async fn verify_jwt_not_revoked(
     Ok(claims)
 }
 
+/// Ends every session `user_id` holds now by refusing tokens issued before this second.
+async fn revoke_user_sessions(
+    app_state: &crate::app::TenantAppState,
+    global_config: &crate::config::GlobalConfig,
+    user_id: &str,
+) -> Result<(), ContainerError<UserAuthError>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .change_error(UserAuthError::StorageError)?
+        .as_secs();
+    let user_auth = &global_config.user_auth;
+    // Outlives every token issued before now
+    let ttl = user_auth
+        .jwt_expiry_seconds
+        .max(user_auth.hs_redirect_jwt_expiry_seconds)
+        .max(1);
+    let key = format!("{}{}", JWT_VALID_AFTER_PREFIX, user_id);
+    app_state
+        .redis_conn
+        .set_key_with_ttl(&key, now, i64::try_from(ttl).unwrap_or(i64::MAX))
+        .await
+        .inspect_err(|error| {
+            crate::logger::error!(?error, "Could not revoke the user's existing sessions");
+        })
+        .change_context(UserAuthError::StorageError)?;
+    broadcast_sessions_revoked(user_id).await;
+    Ok(())
+}
+
+static JWT_LIVE_CACHE: std::sync::OnceLock<crate::redis::mem_cache::TypedCache<bool>> =
+    std::sync::OnceLock::new();
+
 /// Tokens seen as not revoked, keyed by `jti`. Built on the first call, so the TTL is whatever
 /// config held then — config is read once per process and never changes at runtime. Capacity is
 /// sized for the concurrent sessions one process serves; entries expire on their own.
 fn jwt_live_cache(ttl_ms: u64) -> &'static crate::redis::mem_cache::TypedCache<bool> {
-    static CACHE: std::sync::OnceLock<crate::redis::mem_cache::TypedCache<bool>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| crate::redis::mem_cache::TypedCache::new(ttl_ms, 50_000))
+    JWT_LIVE_CACHE.get_or_init(|| crate::redis::mem_cache::TypedCache::new(ttl_ms, 50_000))
+}
+
+/// Forget that `jti` was live on this pod. A no-op while the cache is unused.
+pub(crate) fn evict_live_session(jti: &str) {
+    if let Some(cache) = JWT_LIVE_CACHE.get() {
+        cache.remove(jti);
+    }
+}
+
+/// Forget every session seen live on this pod. A no-op while the cache is unused.
+pub(crate) fn clear_live_sessions() {
+    if let Some(cache) = JWT_LIVE_CACHE.get() {
+        cache.clear();
+    }
+}
+
+/// Whether this process caches live sessions, and so has copies other pods must drop.
+fn live_cache_enabled() -> bool {
+    APP_STATE
+        .get()
+        .is_some_and(|state| state.global_config.user_auth.jwt_revocation_cache_ttl_ms > 0)
+}
+
+/// Drop a logged-out session from every pod's live cache. Best effort, the cache TTL is the
+/// backstop.
+async fn broadcast_logout(jti: &str) {
+    evict_live_session(jti);
+    if live_cache_enabled() {
+        crate::redis::invalidation::publish(crate::redis::invalidation::CacheKind::JwtRevoked(
+            jti.to_string(),
+        ))
+        .await;
+    }
+}
+
+/// Drop a user's sessions from every pod's live cache. Best effort, as `broadcast_logout`.
+async fn broadcast_sessions_revoked(user_id: &str) {
+    clear_live_sessions();
+    if live_cache_enabled() {
+        crate::redis::invalidation::publish(
+            crate::redis::invalidation::CacheKind::SessionsRevoked(user_id.to_string()),
+        )
+        .await;
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
