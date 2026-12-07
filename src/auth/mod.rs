@@ -53,6 +53,8 @@ pub enum AuthError {
     TokenExpired,
     #[error("JWT token is missing required claim: {0}")]
     MissingClaim(&'static str),
+    #[error("JWT token has an invalid claim: {0}")]
+    InvalidClaim(&'static str),
     #[error("Failed to hash password")]
     PasswordHashError,
     #[error("Failed to verify password hash")]
@@ -68,7 +70,7 @@ pub struct JwtClaims {
     pub email: String,
     pub merchant_id: String,
     pub role: String,
-    pub token_type: String,
+    pub token_type: TokenType,
     pub jti: String,
     pub exp: u64,
     pub iat: u64,
@@ -108,7 +110,7 @@ impl JwtClaims {
     pub fn permissions(&self, require_explicit_permissions: bool) -> Vec<Permission> {
         match &self.perms {
             Some(held) => held.clone(),
-            None if require_explicit_permissions && self.token_type == TOKEN_TYPE_HS_REDIRECT => {
+            None if require_explicit_permissions && self.token_type == TokenType::HsRedirect => {
                 Vec::new()
             }
             None => KNOWN_PERMISSIONS.to_vec(),
@@ -178,19 +180,54 @@ impl<'de> serde::Deserialize<'de> for Permission {
     }
 }
 
-pub const TOKEN_TYPE_STANDARD: &str = "standard";
-pub const TOKEN_TYPE_HS_REDIRECT: &str = "hs_redirect";
-/// A platform super-admin viewing another merchant's dashboard. Carries the real admin's identity
-/// (`user_id`/`email`) with `merchant_id` pointing at the target, so actions stay attributable. It
-/// is a cross-merchant session, not a full account session — identity/account operations reject it.
-pub const TOKEN_TYPE_SUPER_ADMIN_VIEW: &str = "super_admin_view";
+/// What kind of session a token carries.
+///
+/// A closed set, so a value this build does not know fails verification instead of being read as
+/// one of these, and every check on it is an exhaustive match that a new variant must answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenType {
+    /// A user signed in to Decision Engine itself
+    Standard,
+    /// A session handed over from Hyperswitch
+    HsRedirect,
+    /// A platform super-admin viewing another merchant's dashboard. Carries the real admin's
+    /// identity (`user_id`/`email`) with `merchant_id` pointing at the target, so actions stay
+    /// attributable. It is a cross-merchant session, not a full account session, and
+    /// identity/account operations reject it.
+    SuperAdminView,
+}
+
+impl TokenType {
+    /// The claim value on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::HsRedirect => "hs_redirect",
+            Self::SuperAdminView => "super_admin_view",
+        }
+    }
+
+    /// The type a claim value names, or `None` for one this build does not issue.
+    pub fn from_claim(value: &str) -> Option<Self> {
+        [Self::Standard, Self::HsRedirect, Self::SuperAdminView]
+            .into_iter()
+            .find(|token_type| token_type.as_str() == value)
+    }
+}
+
+impl std::fmt::Display for TokenType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 pub fn generate_jwt(
     user_id: &str,
     email: &str,
     merchant_id: &str,
     role: &str,
-    token_type: &str,
+    token_type: TokenType,
     secret: &str,
     expiry_seconds: u64,
 ) -> Result<String, Report<AuthError>> {
@@ -217,7 +254,7 @@ pub fn generate_scoped_jwt(
     email: &str,
     merchant_id: &str,
     role: &str,
-    token_type: &str,
+    token_type: TokenType,
     grant: Option<&crate::types::merchant::hierarchy::ScopeGrant>,
     perms: Option<&[Permission]>,
     secret: &str,
@@ -253,7 +290,7 @@ pub fn generate_scoped_jwt(
     payload
         .set_claim(
             "token_type",
-            Some(serde_json::Value::String(token_type.to_string())),
+            Some(serde_json::Value::String(token_type.as_str().to_string())),
         )
         .change_context(AuthError::JwtClaimError)?;
     payload
@@ -343,12 +380,15 @@ pub fn verify_jwt(token: &str, secret: &str) -> Result<JwtClaims, Report<AuthErr
         .claim("iat")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| Report::new(AuthError::MissingClaim("iat")))?;
-    // Fall back to "standard" so existing tokens issued before this field was added remain valid.
-    let token_type = payload
-        .claim("token_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or(TOKEN_TYPE_STANDARD)
-        .to_string();
+    // Required, and only a value this build issues. A token without one is never read as a
+    // standard session, and an unknown one is never read as some other type
+    let token_type = match payload.claim("token_type") {
+        None => return Err(Report::new(AuthError::MissingClaim("token_type"))),
+        Some(value) => value
+            .as_str()
+            .and_then(TokenType::from_claim)
+            .ok_or_else(|| Report::new(AuthError::InvalidClaim("token_type")))?,
+    };
     // An unreadable grant reads as absent, which callers treat as covering `merchant_id` alone —
     // the narrowest access, and the same as a token minted before grants existed.
     let grant = payload
@@ -486,7 +526,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             None,
             Some(&perms),
             TEST_SECRET,
@@ -510,7 +550,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             None,
             Some(&perms),
             TEST_SECRET,
@@ -533,7 +573,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             None,
             None,
             TEST_SECRET,
@@ -556,7 +596,7 @@ mod tests {
         // The flag is about Hyperswitch callers. A dashboard user signing in to Decision Engine
         // itself has no Hyperswitch in the picture, so turning it on must not lock them out —
         // which is what would happen if these tokens were minted without a list.
-        for token_type in [TOKEN_TYPE_STANDARD, TOKEN_TYPE_SUPER_ADMIN_VIEW] {
+        for token_type in [TokenType::Standard, TokenType::SuperAdminView] {
             let token = generate_jwt(
                 "user_1",
                 "a@b.com",
@@ -590,7 +630,7 @@ mod tests {
             email: "a@b.com".to_string(),
             merchant_id: "merc_1".to_string(),
             role: "admin".to_string(),
-            token_type: TOKEN_TYPE_STANDARD.to_string(),
+            token_type: TokenType::Standard,
             jti: "jti".to_string(),
             exp: 0,
             iat: 0,
@@ -624,7 +664,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             Some(&grant),
             None,
             TEST_SECRET,
@@ -644,7 +684,7 @@ mod tests {
             "a@b.com",
             "merc_1",
             "admin",
-            TOKEN_TYPE_STANDARD,
+            TokenType::Standard,
             TEST_SECRET,
             60,
         )
@@ -665,7 +705,7 @@ mod tests {
             ("email", ""),
             ("merchant_id", "pro_1"),
             ("role", "admin"),
-            ("token_type", TOKEN_TYPE_HS_REDIRECT),
+            ("token_type", TokenType::HsRedirect.as_str()),
             ("jti", "some-jti"),
         ] {
             payload
