@@ -274,13 +274,11 @@ pub async fn load_merchant_by_merchant_id(merchant_id: String) -> Option<Merchan
     }
 
     let app_state = get_tenant_app_state().await;
-    let result =
-        match DBMerchantAccount::find_all(&app_state.db, dsl::merchant_id.eq(merchant_id)).await {
-            Ok(mut db_results) => db_results
-                .pop()
-                .and_then(|db_merchant| MerchantAccount::try_from(db_merchant).ok()),
-            Err(_) => None,
-        };
+    let result = DBMerchantAccount::find_optional(&app_state.db, dsl::merchant_id.eq(merchant_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|db_merchant| MerchantAccount::try_from(db_merchant).ok());
 
     if let Some(ref merchant) = result {
         let ttl = app_state.config.cache_config.service_config_ttl as u64;
