@@ -55,11 +55,12 @@ impl From<DBTokenBinInfo> for TokenBinInfo {
 //     )
 // }
 
-pub async fn getAllTokenBinInfoByTokenBins(token_bins: Vec<String>) -> Vec<TokenBinInfo> {
-    // Perform database query using Diesel's find_all
+/// The rows for `token_bins`; `Err` when the database did not answer.
+pub async fn find_all_by_token_bins(
+    token_bins: Vec<String>,
+) -> Result<Vec<TokenBinInfo>, crate::generics::MeshError> {
     let app_state = get_tenant_app_state().await;
-    match DBTokenBinInfo::find_all(&app_state.db, dsl::token_bin.eq_any(token_bins)).await {
-        Ok(db_results) => db_results.into_iter().map(From::from).collect(),
-        Err(_) => Vec::new(), // Silently handle any errors by returning an empty vec
-    }
+    DBTokenBinInfo::find_all(&app_state.db, dsl::token_bin.eq_any(token_bins))
+        .await
+        .map(|db_results| db_results.into_iter().map(From::from).collect())
 }

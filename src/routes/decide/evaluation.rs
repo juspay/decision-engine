@@ -300,12 +300,9 @@ pub(crate) async fn evaluate(
         )
     };
     let HybridRoutingRequest {
-        mut static_routing_request,
+        static_routing_request,
         dynamic_routing_request,
     } = payload;
-    if let Some(request) = static_routing_request.as_mut() {
-        crate::routes::profile_connectors::transform_fallback(request).await?;
-    }
     let dynamic_routing_request = if decide_request.is_some() {
         dynamic_routing_request.map(|mut dynamic| {
             dynamic.eligible_gateway_list = static_routing_request

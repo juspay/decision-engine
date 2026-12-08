@@ -124,7 +124,6 @@ redis_timeout_ms = 150      # optional, this is the default
 | API-key cache read | Checked in the database |
 | JWT denylist check | Session refused |
 | Routing scores (SR v3, elimination, SR v2 defaults and metric entries) | Decision refused ([details](#when-routing-scores-are-unavailable)) |
-| Profile connector snapshot | Request's fallback connectors used unfiltered |
 | Scoring context write (`/decide-gateway`) | Skipped; the payment's score update finds no context |
 | A/B routed-payment record | Skipped; the outcome is not counted |
 | Volume-commitment plan | Payment not steered |
@@ -134,19 +133,28 @@ The first score read that fails ends scoring: the error is returned up to the de
 
 #### Cross-pod cache invalidation
 
-Each pod keeps merchant accounts and cost models in memory. When one pod changes them, it updates its own copy and publishes a message on the Redis pub/sub channel `invalidation_channel`. Every other pod listens on that channel and drops or rebuilds its copy:
+Each pod keeps merchant accounts, cost models, and active routing rules and experiments in memory. When one pod changes them, it updates its own copy and publishes a message on the Redis pub/sub channel `invalidation_channel`. Every other pod listens on that channel and drops or rebuilds its copy:
 
 | Change | What the other pods do |
 |---|---|
 | Merchant account created, updated or deleted | Evict their cached account |
 | Cost models refitted (report upload or delete, ingest worker, invoice, connector-fee override) | Rebuild that merchant's models from ClickHouse |
 | Service config written (for example `/rule/*` SR config, `/config-sr-dimension`, merchant feature toggles, `/gateway-score/reset`, SR auto-calibration) | Drop their in-memory copy, so the next read takes the new value from Redis |
+| Routing rule or experiment activated, deactivated, updated or deleted, or an A/B variant or experiment stopped | Drop their copies of that merchant's active rules and experiments |
 
-Publishing is best effort. If Redis is unavailable, the write still succeeds and the other pods fall back to the existing TTLs (`service_config_ttl` for accounts and service configs, the 5-minute cost-model refresh). Deployments that share a Redis but must stay separate (for example, two environments) should each set their own `invalidation_channel`.
+Publishing is best effort. If Redis is unavailable, the write still succeeds and the other pods fall back to the existing TTLs (`service_config_ttl` for accounts and service configs, the 5-minute cost-model refresh, 30 seconds for routing rules). Deployments that share a Redis but must stay separate (for example, two environments) should each set their own `invalidation_channel`.
 
-Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs and merchant accounts and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
+Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs, merchant accounts and routing rules and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
 
 The metric `cache_invalidations_total{kind, outcome}` counts published, failed and applied invalidations, and flushes (`kind="all"`, `outcome` `flushed_after_reconnect` or `flushed_after_lag`).
+
+#### In-memory routing caches
+
+Each pod keeps what a routing call reads in memory, so a steady stream of payments reads it from Redis or the database once per period:
+
+- **Hyperswitch card info:** per BIN, for 1 hour (see [Hyperswitch service](#hyperswitch-service)).
+- **Token BIN:** a card BIN is checked against `token_bin_info` once per 5 minutes, including the answer "not a token BIN" that most BINs get. A row added to `token_bin_info` applies within 5 minutes. A database error is not kept.
+- **Active routing rule and experiment:** per merchant, for 30 seconds. A change made through the API applies on every pod at once, through the invalidation above; the 30 seconds only bound how long a pod that missed the message keeps the old rule.
 
 ### Gateway scoring context TTL
 
@@ -404,7 +412,7 @@ tenant_id = "public"
 
 Decision Engine calls Hyperswitch as a merchant, with `api_key` and `x-tenant-id`, for:
 
-- **Card info:** `GET {base_url}/cards/{bin}` fills in a payment's card attributes from its BIN.
+- **Card info:** `GET {base_url}/cards/{bin}` fills in a payment's card attributes from its BIN. Each pod keeps the answer for a BIN, including "unknown BIN" (404), for 1 hour, so only the first payment for a BIN in that window waits on Hyperswitch. A failed call is not kept.
 - **GSM rules**, when `[gsm] hyperswitch_lookup = true`: `POST {base_url}/gsm/get`.
 
 The section was named `[card_info_service]`, and that name is still read. `base_url` must be Hyperswitch's root, not the cards endpoint it used to name (`…/api`, not `…/api/cards`). `api_key` can be a managed secret (see [Secrets Management](#secrets-management)).
