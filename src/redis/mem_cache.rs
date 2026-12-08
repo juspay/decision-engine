@@ -98,8 +98,8 @@ impl SrScoreCache {
 //     `Vec<GatewayOutage>`) never cause lock contention under high concurrency.
 //   - `Arc::new(value)` in `store` runs before the lock is acquired for the
 //     same reason.
-//   - Bounded by `max_size` with expired-first eviction (falls back to
-//     arbitrary eviction only when no expired entry exists).
+//   - Bounded by `max_size`: a store into a full cache evicts an arbitrary
+//     entry, without scanning for an expired one.
 //   - `remove` and `clear` take the lock even under contention: an
 //     invalidation must never be skipped. Each one advances a generation, and
 //     `get_or_load` drops a value loaded before it, so a load that raced an
@@ -192,15 +192,11 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
         if !generation_ok(self.generation.load(Ordering::Acquire)) {
             return;
         }
-        if data.len() >= self.max_size {
-            let ttl = self.ttl;
-            let evict_key = data
-                .iter()
-                .find(|(_, (_, stored_at))| stored_at.elapsed() >= ttl)
-                .map(|(k, _)| k.clone())
-                .or_else(|| data.keys().next().cloned());
-            if let Some(k) = evict_key {
-                data.remove(&k);
+        // Any entry makes room: an expired one already reads as a miss, so looking for one first
+        // would only hold the lock longer.
+        if data.len() >= self.max_size && !data.contains_key(&key) {
+            if let Some(evict) = data.keys().next().cloned() {
+                data.remove(&evict);
             }
         }
         data.insert(key, (arc, Instant::now()));
@@ -386,6 +382,19 @@ mod typed_cache_tests {
         assert_eq!(cache.get("k"), Some(1));
         cache.remove("k");
         assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn a_full_cache_takes_a_new_key_and_keeps_its_size() {
+        let cache = TypedCache::new(60_000, 2);
+        cache.store("a".to_string(), 1);
+        cache.store("b".to_string(), 2);
+        cache.store("b".to_string(), 3);
+        assert_eq!((cache.get("a"), cache.get("b")), (Some(1), Some(3)));
+        cache.store("c".to_string(), 4);
+        assert_eq!(cache.get("c"), Some(4));
+        let kept = ["a", "b"].iter().filter(|k| cache.get(k).is_some()).count();
+        assert_eq!(kept, 1);
     }
 
     #[test]
