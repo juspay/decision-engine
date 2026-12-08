@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::app::get_tenant_app_state;
 use crate::config::HyperswitchServiceConfig;
 use crate::logger;
-use crate::redis::mem_cache::{mem_cache_config, TypedCache};
+use crate::redis::mem_cache::TypedCache;
 use crate::types::card::card_info::CardInfo;
 use crate::types::card::card_type::to_card_type;
 use crate::types::card::isin::to_isin;
@@ -58,10 +58,10 @@ pub(crate) fn client() -> &'static reqwest::Client {
 const RESPONSE_BODY_SNIPPET_MAX_BYTES: usize = 2048;
 
 /// Card info per tenant and BIN, as the cards API answered it: `None` for a BIN it does not know.
-/// A BIN's card info does not change between payments, so a payment for a BIN seen within
-/// `[mem_cache] card_info_ttl_ms` is enriched without a call to Hyperswitch.
+/// A BIN's card info does not change between payments, so a payment for a BIN seen within the
+/// last hour is enriched without a call to Hyperswitch.
 static CARD_INFO_CACHE: Lazy<TypedCache<Option<CardInfo>>> =
-    Lazy::new(|| TypedCache::new(mem_cache_config().card_info_ttl_ms, 50_000));
+    Lazy::new(|| TypedCache::new(60 * 60 * 1000, 50_000));
 
 /// The cards API's answer for a BIN.
 enum CardInfoLookup {

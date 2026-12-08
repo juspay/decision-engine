@@ -26,7 +26,7 @@ use crate::euclid::{
     errors::EuclidErrors, errors::ValidationErrorDetails, types::RoutingAlgorithmMapper,
 };
 use crate::generics::MeshError;
-use crate::redis::mem_cache::{mem_cache_config, TypedCache};
+use crate::redis::mem_cache::TypedCache;
 use crate::{euclid::types::RoutingAlgorithm, logger};
 use axum::response::IntoResponse;
 use diesel::{associations::HasTable, BoolExpressionMethods, ExpressionMethods};
@@ -54,15 +54,17 @@ const ROUTING_ALGO_CACHE_PREFIX: &str = "DE_routing_algo_eval:";
 // ── In-process copy ───────────────────────────────────────────────────────────
 //
 // Each pod keeps what it last read from the Redis entries above (or the database behind them)
-// under the same keys, for `[mem_cache] routing_algorithm_ttl_ms`, so an evaluate reads no Redis.
+// under the same keys, for `MEMORY_TTL_MS`, so an evaluate reads no Redis.
 // Every write path drops a merchant's entries on this pod and, over the invalidation channel, on
 // every other pod; a pod that may have missed a message drops them all. The TTL bounds a lost one.
 
+const MEMORY_TTL_MS: u64 = 30_000;
+
 static ACTIVE_ALGORITHM_MEMORY: Lazy<TypedCache<CachedRoutingAlgorithm>> =
-    Lazy::new(|| TypedCache::new(mem_cache_config().routing_algorithm_ttl_ms, 10_000));
+    Lazy::new(|| TypedCache::new(MEMORY_TTL_MS, 10_000));
 
 static EXPERIMENT_SLOT_MEMORY: Lazy<TypedCache<Option<CachedRoutingAlgorithm>>> =
-    Lazy::new(|| TypedCache::new(mem_cache_config().routing_algorithm_ttl_ms, 10_000));
+    Lazy::new(|| TypedCache::new(MEMORY_TTL_MS, 10_000));
 
 /// Drop this pod's copies of a merchant's active rules and experiments.
 pub(crate) fn evict_cached_routing_algorithms(merchant_id: &str) {

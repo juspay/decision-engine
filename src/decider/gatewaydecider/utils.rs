@@ -892,16 +892,11 @@ pub fn get_true_string(val: Option<String>) -> Option<String> {
 }
 
 /// A token BIN's card BIN (`Some`), or `None` when the BIN is not a token BIN, as resolved within
-/// `[mem_cache] token_bin_ttl_ms`. Most BINs are card BINs, found in neither Redis nor the
-/// database, so the "not a token BIN" answer is kept too.
+/// the last 5 minutes. Most BINs are card BINs, found in neither Redis nor the database, so the
+/// "not a token BIN" answer is kept too.
 static TOKEN_BIN_RESOLUTION_CACHE: once_cell::sync::Lazy<
     crate::redis::mem_cache::TypedCache<Option<String>>,
-> = once_cell::sync::Lazy::new(|| {
-    crate::redis::mem_cache::TypedCache::new(
-        crate::redis::mem_cache::mem_cache_config().token_bin_ttl_ms,
-        50_000,
-    )
-});
+> = once_cell::sync::Lazy::new(|| crate::redis::mem_cache::TypedCache::new(5 * 60 * 1000, 50_000));
 
 pub async fn get_card_bin_from_token_bin(
     length: usize,
@@ -971,23 +966,14 @@ pub fn string_to_int_default_zero(str: &str) -> i32 {
     str.parse().unwrap_or(0)
 }
 
-pub async fn get_extended_token_bin_info(token_bin_etbi: &str) -> Option<ETTB::TokenBinInfo> {
-    find_extended_token_bin_info(token_bin_etbi)
-        .await
-        .ok()
-        .flatten()
-}
-
 /// The longest token-BIN row matching a 6- to 9-digit prefix of `token_bin_etbi`; `Err` when the
 /// database did not answer.
 async fn find_extended_token_bin_info(
     token_bin_etbi: &str,
 ) -> Result<Option<ETTB::TokenBinInfo>, crate::generics::MeshError> {
-    let mut token_bin_list: Vec<String> = (6..=9)
+    let token_bin_list: Vec<String> = (6..=9)
         .map(|len| token_bin_etbi.chars().take(len).collect())
         .collect();
-    // A BIN shorter than 9 digits repeats its whole self as the longer prefixes.
-    token_bin_list.dedup();
     let token_bin_infos = ETTB::find_all_by_token_bins(token_bin_list).await?;
     let token_bin_infos_in_db: Vec<i32> = token_bin_infos
         .iter()

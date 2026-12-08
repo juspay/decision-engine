@@ -55,11 +55,6 @@ impl From<DBTokenBinInfo> for TokenBinInfo {
 //     )
 // }
 
-pub async fn getAllTokenBinInfoByTokenBins(token_bins: Vec<String>) -> Vec<TokenBinInfo> {
-    // Silently handle any errors by returning an empty vec
-    find_all_by_token_bins(token_bins).await.unwrap_or_default()
-}
-
 /// The rows for `token_bins`; `Err` when the database did not answer.
 pub async fn find_all_by_token_bins(
     token_bins: Vec<String>,

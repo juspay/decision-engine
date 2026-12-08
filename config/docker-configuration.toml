@@ -54,10 +54,6 @@ max_feed_count = 200
 sr_score_ttl_ms = 75
 gw_outage_ttl_ms = 30000
 payment_flow_ttl_ms = 60000
-card_info_ttl_ms = 3600000  # a BIN's Hyperswitch card info, reused across payments
-token_bin_ttl_ms = 300000        # token-BIN resolution per BIN, "not a token BIN" included
-routing_algorithm_ttl_ms = 30000  # active rule/experiment; changes drop it on every pod at once
-connector_eligibility_ttl_ms = 30000  # connector snapshot; a replace drops it on every pod at once
 
 [cache]
 tti = 7200          # i.e. 2 hours

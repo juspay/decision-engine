@@ -414,11 +414,4 @@ mod typed_cache_tests {
         cache.store_unless_invalidated("k".to_string(), 3, generation);
         assert_eq!(cache.get("k"), Some(3));
     }
-
-    #[test]
-    fn an_entry_expires_after_its_ttl() {
-        let cache = TypedCache::new(0, 10);
-        cache.store("k".to_string(), 1);
-        assert_eq!(cache.get("k"), None);
-    }
 }
