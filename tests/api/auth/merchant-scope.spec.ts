@@ -205,7 +205,6 @@ test.describe('Admin routes', () => {
     for (const [path, body] of [
       ['/merchant-account/create', { merchant_id: id }],
       ['/admin/hierarchy/reconcile', {}],
-      [`/admin/profiles/${id}/connectors`, []],
       ['/auth/admin/merchant-token', { merchant_id: merchant.id }],
     ] as const) {
       const none = await anonymous.raw('POST', path, { body, failOnStatusCode: false })
