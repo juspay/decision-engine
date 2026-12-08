@@ -18,6 +18,7 @@
 //! A signed-in user can replace their recovery codes (`recovery-codes`); `/auth/me` reports how
 //! many are left.
 
+use crate::storage::types::db_bool;
 use axum::http::HeaderMap;
 use diesel::{BoolExpressionMethods, ExpressionMethods};
 use error_stack::ResultExt;
@@ -217,10 +218,7 @@ pub async fn confirm_email(
         &app_state.db,
         dsl::user_id.eq(user.user_id.clone()),
         UserEmailVerifiedUpdate {
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await

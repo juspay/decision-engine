@@ -6,6 +6,7 @@
 
 use crate::generics::Repository;
 use crate::storage::backend::schema::merchant_api_keys::dsl;
+use crate::storage::types::db_bool;
 
 use diesel::{associations::HasTable, BoolExpressionMethods, ExpressionMethods};
 use error_stack::Report;
@@ -59,10 +60,7 @@ pub async fn revoke(db: &Storage, merchant: &AuthorizedMerchant, key_id: &str) -
             .eq(key_id.to_string())
             .and(dsl::merchant_id.eq(merchant.as_str().to_string())),
         MerchantApiKeyRevoke {
-            #[cfg(feature = "mysql")]
-            is_active: 0,
-            #[cfg(feature = "postgres")]
-            is_active: false,
+            is_active: db_bool(false),
         },
     )
     .await

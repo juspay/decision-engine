@@ -3,6 +3,7 @@ use crate::auth;
 use crate::custom_extractors::TenantStateResolver;
 use crate::error::{self, ContainerError};
 use crate::generics::Repository;
+use crate::storage::types::is_set;
 use axum::body::Body;
 use axum::response::Response;
 use axum::{http::Request, http::StatusCode, middleware::Next};
@@ -394,16 +395,7 @@ pub async fn authenticate(
 
     match key_record {
         Some(record) => {
-            let is_active = {
-                #[cfg(feature = "mysql")]
-                {
-                    record.is_active != 0
-                }
-                #[cfg(feature = "postgres")]
-                {
-                    record.is_active
-                }
-            };
+            let is_active = is_set(record.is_active);
 
             if !is_active {
                 return Ok(crate::error::text_error_response(

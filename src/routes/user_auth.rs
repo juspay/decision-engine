@@ -3,6 +3,7 @@ use crate::auth::{self, TokenType};
 use crate::custom_extractors::Json;
 use crate::error::{self, ContainerError, ResultContainerExt, UserAuthError};
 use crate::generics::Repository;
+use crate::storage::types::{db_bool, is_set};
 use crate::storage::types::{
     MerchantAccountNew, NewUser, NewUserMerchant, User, UserEmailVerifiedUpdate, UserMerchant,
     UserMerchantIdUpdate,
@@ -276,14 +277,8 @@ pub async fn signup(
             password_hash,
             merchant_id: requested_merchant_id.clone(),
             role: "admin".to_string(),
-            #[cfg(feature = "mysql")]
-            is_active: 1,
-            #[cfg(feature = "postgres")]
-            is_active: true,
-            #[cfg(feature = "mysql")]
-            email_verified: 0,
-            #[cfg(feature = "postgres")]
-            email_verified: false,
+            is_active: db_bool(true),
+            email_verified: db_bool(false),
             created_at: now,
         };
 
@@ -335,14 +330,8 @@ pub async fn signup(
         password_hash,
         merchant_id: requested_merchant_id.clone(),
         role: "admin".to_string(),
-        #[cfg(feature = "mysql")]
-        is_active: 1,
-        #[cfg(feature = "postgres")]
-        is_active: true,
-        #[cfg(feature = "mysql")]
-        email_verified: 1,
-        #[cfg(feature = "postgres")]
-        email_verified: true,
+        is_active: db_bool(true),
+        email_verified: db_bool(true),
         created_at: now,
     };
 
@@ -438,16 +427,7 @@ pub async fn login(
         return Err(error::ContainerError::from(UserAuthError::AccountInactive));
     }
 
-    let email_verified = {
-        #[cfg(feature = "mysql")]
-        {
-            user.email_verified != 0
-        }
-        #[cfg(feature = "postgres")]
-        {
-            user.email_verified
-        }
-    };
+    let email_verified = is_set(user.email_verified);
     if global_config.user_auth.email_verification_enabled && !email_verified {
         return Err(error::ContainerError::from(UserAuthError::EmailNotVerified));
     }
@@ -1003,14 +983,8 @@ pub async fn invite_member(
             password_hash,
             merchant_id: None,
             role: role.clone(),
-            #[cfg(feature = "mysql")]
-            is_active: 1,
-            #[cfg(feature = "postgres")]
-            is_active: true,
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            is_active: db_bool(true),
+            email_verified: db_bool(true),
             created_at: now,
         };
 
@@ -1272,10 +1246,7 @@ pub async fn me(
         merchant_id: claims.merchant_id,
         // The role the session's token carries, which is what its requests are checked against.
         role: claims.role,
-        #[cfg(feature = "mysql")]
-        email_verified: user.email_verified != 0,
-        #[cfg(feature = "postgres")]
-        email_verified: user.email_verified,
+        email_verified: is_set(user.email_verified),
         recovery_codes_remaining,
         merchants,
         hierarchy,
@@ -1611,10 +1582,7 @@ pub async fn reset_password(
         dsl::user_id.eq(user_id.clone()),
         crate::storage::types::UserPasswordResetUpdate {
             password_hash: new_hash,
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await
@@ -1658,10 +1626,7 @@ pub async fn verify_email(
         &app_state.db,
         dsl::user_id.eq(user_id.clone()),
         UserEmailVerifiedUpdate {
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await
