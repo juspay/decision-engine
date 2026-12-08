@@ -19,10 +19,7 @@ use crate::custom_extractors::{Json, RequestIds, ScopedJson, ScopedJsonRejection
 //     utils,
 // };
 
-use crate::analytics::{
-    serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-    EventScope, FlowType,
-};
+use crate::analytics::{serialize_details, AnalyticsRoute, ApiFlow, EventScope, FlowType};
 use crate::decider::gatewaydecider::types::ErrorResponse;
 use crate::feedback::gateway_scoring_service::{
     check_and_update_gateway_score_, load_scoring_context, SCORE_UPDATE_SKIPPED,
@@ -84,7 +81,11 @@ pub async fn update_gateway_score(
     headers: axum::http::HeaderMap,
     request: Result<ScopedJson<UpdateScorePayload>, ScopedJsonRejection>,
 ) -> Result<Json<UpdateScoreResponse>, ErrorResponse> {
-    let scope = EventScope::new(&RequestIds::from_headers(&headers));
+    let scope = EventScope::new(
+        ApiFlow::DynamicRouting,
+        AnalyticsRoute::UpdateGatewayScore,
+        &RequestIds::from_headers(&headers),
+    );
 
     // Mask values by default and consolidate header diagnostics into one event.
     crate::logger::debug!(
@@ -109,21 +110,15 @@ pub async fn update_gateway_score(
         }
         Err(ScopedJsonRejection::Read(e)) => {
             let (error_code, error_message) = e.analytics_code_and_message();
-            DomainAnalyticsEvent {
-                details: Some("request body parse failure".to_string()),
-                event_stage: Some(e.analytics_stage().to_string()),
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::UpdateGatewayScoreError,
-                    ),
-                    AnalyticsRoute::UpdateGatewayScore,
+            scope
+                .error(
+                    FlowType::UpdateGatewayScoreError,
                     error_code,
                     error_message.to_string(),
                 )
-            }
-            .in_scope(&scope)
-            .emit();
+                .details(Some("request body parse failure".to_string()))
+                .stage(e.analytics_stage())
+                .emit();
             return Err(e.into_error_response());
         }
     };
@@ -141,17 +136,7 @@ pub async fn update_gateway_score(
             if !payment_id.is_empty() {
                 span.record("payment_id", payment_id.as_str());
             }
-            DomainAnalyticsEvent {
-                ..DomainAnalyticsEvent::request_hit(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::UpdateGatewayScoreRequestHit,
-                    ),
-                    AnalyticsRoute::UpdateGatewayScore,
-                )
-            }
-            .in_scope(&scope)
-            .emit();
+            scope.hit(FlowType::UpdateGatewayScoreRequestHit).emit();
             // The payment's scoring context, read once when a step before the response needs it and
             // handed to the score update, so every step works from the same decision.
             let mut context = match payload.attempted_connector {
@@ -165,21 +150,11 @@ pub async fn update_gateway_score(
             };
             if let Err(refusal) = checked {
                 let error_response = refusal.into_error_response(&payload);
-                DomainAnalyticsEvent {
-                    gateway: Some(gateway.clone()),
-                    event_stage: Some("attempted_connector_refused".to_string()),
-                    ..DomainAnalyticsEvent::error(
-                        AnalyticsFlowContext::new(
-                            ApiFlow::DynamicRouting,
-                            FlowType::UpdateGatewayScoreError,
-                        ),
-                        AnalyticsRoute::UpdateGatewayScore,
-                        error_response.error_code.clone(),
-                        error_response.error_message.clone(),
-                    )
-                }
-                .in_scope(&scope)
-                .emit();
+                scope
+                    .refused(FlowType::UpdateGatewayScoreError, &error_response)
+                    .gateway(&gateway)
+                    .stage("attempted_connector_refused")
+                    .emit();
                 return Err(error_response);
             }
             // GSM (pod rules or a Hyperswitch call) is looked up before responding, only with errorInfo.
@@ -243,10 +218,11 @@ pub async fn update_gateway_score(
                     Ok(outcome) => {
                         // A payment without a scoring context had no score to update.
                         if outcome != SCORE_UPDATE_SKIPPED {
-                            DomainAnalyticsEvent {
-                                gateway: Some(gateway.clone()),
-                                status: Some(transaction_status.clone()),
-                                details: serialize_details(&UpdateGatewayScoreSuccessDetail {
+                            scope
+                                .event(FlowType::UpdateGatewayScoreUpdate)
+                                .gateway(&gateway)
+                                .status(&transaction_status)
+                                .details(serialize_details(&UpdateGatewayScoreSuccessDetail {
                                     request: UpdateGatewayScoreRequestDetail {
                                         merchant_id: &merchant_id,
                                         gateway: &gateway,
@@ -272,23 +248,15 @@ pub async fn update_gateway_score(
                                         transaction_status: &transaction_status,
                                         stage: "gateway score updated",
                                     },
-                                }),
-                                event_stage: Some("score_updated".to_string()),
-                                ..DomainAnalyticsEvent::new(
-                                    AnalyticsFlowContext::new(
-                                        ApiFlow::DynamicRouting,
-                                        FlowType::UpdateGatewayScoreUpdate,
-                                    ),
-                                    AnalyticsRoute::UpdateGatewayScore,
-                                )
-                            }
-                            .in_scope(&scope)
-                            .emit();
+                                }))
+                                .stage("score_updated")
+                                .emit();
                         } else {
-                            DomainAnalyticsEvent {
-                                gateway: Some(gateway.clone()),
-                                status: Some(transaction_status.clone()),
-                                details: serialize_details(&UpdateGatewayScoreSkippedDetail {
+                            scope
+                                .event(FlowType::UpdateGatewayScoreSkipped)
+                                .gateway(&gateway)
+                                .status(&transaction_status)
+                                .details(serialize_details(&UpdateGatewayScoreSkippedDetail {
                                     request: UpdateGatewayScoreRequestDetail {
                                         merchant_id: &merchant_id,
                                         gateway: &gateway,
@@ -307,41 +275,22 @@ pub async fn update_gateway_score(
                                         transaction_status: &transaction_status,
                                         stage: "no scoring context, nothing to update",
                                     },
-                                }),
-                                event_stage: Some("score_skipped".to_string()),
-                                ..DomainAnalyticsEvent::new(
-                                    AnalyticsFlowContext::new(
-                                        ApiFlow::DynamicRouting,
-                                        FlowType::UpdateGatewayScoreSkipped,
-                                    ),
-                                    AnalyticsRoute::UpdateGatewayScore,
-                                )
-                            }
-                            .in_scope(&scope)
-                            .emit();
+                                }))
+                                .stage("score_skipped")
+                                .emit();
                         }
                     }
                     Err(e) => {
-                        DomainAnalyticsEvent {
-                            gateway: Some(gateway.clone()),
-                            details: serialize_details(&UpdateGatewayScoreFailureDetail {
+                        scope
+                            .refused(FlowType::UpdateGatewayScoreError, &e)
+                            .gateway(&gateway)
+                            .details(serialize_details(&UpdateGatewayScoreFailureDetail {
                                 payment_id: &payment_id,
                                 request_id: None,
                                 status: &transaction_status,
-                            }),
-                            event_stage: Some("score_update_failed".to_string()),
-                            ..DomainAnalyticsEvent::error(
-                                AnalyticsFlowContext::new(
-                                    ApiFlow::DynamicRouting,
-                                    FlowType::UpdateGatewayScoreError,
-                                ),
-                                AnalyticsRoute::UpdateGatewayScore,
-                                e.error_code.clone(),
-                                e.error_message.clone(),
-                            )
-                        }
-                        .in_scope(&scope)
-                        .emit();
+                            }))
+                            .stage("score_update_failed")
+                            .emit();
                         crate::logger::error!(
                             merchant_id = %merchant_id,
                             gateway = %gateway,
@@ -373,21 +322,15 @@ pub async fn update_gateway_score(
                 "Error parsing request",
                 crate::custom_extractors::json_rejection_message(&e),
             );
-            DomainAnalyticsEvent {
-                details: Some("request body parse failure".to_string()),
-                event_stage: Some("request_parse_failed".to_string()),
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::UpdateGatewayScoreError,
-                    ),
-                    AnalyticsRoute::UpdateGatewayScore,
+            scope
+                .error(
+                    FlowType::UpdateGatewayScoreError,
                     "400".to_string(),
                     "Error parsing request".to_string(),
                 )
-            }
-            .in_scope(&scope)
-            .emit();
+                .details(Some("request body parse failure".to_string()))
+                .stage("request_parse_failed")
+                .emit();
             Err(error_response)
         }
     }

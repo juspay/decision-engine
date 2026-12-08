@@ -1,6 +1,5 @@
 use crate::analytics::{
-    serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-    EventScope, FlowType,
+    serialize_details, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent, EventScope, FlowType,
 };
 use crate::generics::Repository;
 use crate::storage::backend::schema::routing_algorithm::dsl;
@@ -635,7 +634,12 @@ pub async fn routing_create(
     }: ScopedJson<RoutingRule>,
 ) -> Result<Json<RoutingDictionaryRecord>, ContainerError<EuclidErrors>> {
     let state = get_tenant_app_state().await;
-    let scope = EventScope::new(&ids).for_merchant(merchant.as_str());
+    let scope = EventScope::new(
+        ApiFlow::RuleBasedRouting,
+        AnalyticsRoute::RoutingCreate,
+        &ids,
+    )
+    .for_merchant(merchant.as_str());
 
     // Preserve the typed request's secret annotations before normalization or mutation.
     let payload = masking::masked_serialize(&config).unwrap_or(Value::Null);
@@ -733,21 +737,16 @@ pub async fn routing_create(
         timestamp,
     );
     logger::debug!("Response: {response:?}");
-    DomainAnalyticsEvent {
-        status: Some("success".to_string()),
-        details: serialize_routing_create_analytics_details(
+    scope
+        .event(create_flow_type)
+        .status("success")
+        .details(serialize_routing_create_analytics_details(
             &payload,
             &response,
             &analytics_config_name,
-        ),
-        event_stage: Some("routing_created".to_string()),
-        ..DomainAnalyticsEvent::new(
-            AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, create_flow_type),
-            AnalyticsRoute::RoutingCreate,
-        )
-    }
-    .in_scope(&scope)
-    .emit();
+        ))
+        .stage("routing_created")
+        .emit();
 
     Ok(Json(response))
 }
@@ -870,12 +869,8 @@ async fn no_active_algorithm_response(
             gateway: preview_gateway(&response),
             status: Some(response.status.clone()),
             details: serialize_routing_evaluate_analytics_details(payload, &response, None),
-            ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
-                ApiFlow::RuleBasedRouting,
-                FlowType::RoutingEvaluatePreview,
-            ))
+            ..scope.preview(FlowType::RoutingEvaluatePreview)
         }
-        .in_scope(&scope)
         .emit();
     }
 
@@ -1256,7 +1251,11 @@ pub(crate) async fn routing_evaluate_with_analytics(
     let scope = EventScope {
         merchant_id: Some(payload.created_by.clone()),
         payment_id: payload.payment_id.clone(),
-        ..EventScope::new(&ids)
+        ..EventScope::new(
+            ApiFlow::RuleBasedRouting,
+            AnalyticsRoute::RoutingEvaluate,
+            &ids,
+        )
     };
     logger::debug!(
         payment_id = ?payload.payment_id,
@@ -1265,17 +1264,7 @@ pub(crate) async fn routing_evaluate_with_analytics(
         "Received routing evaluation request"
     );
     if flows.emit_events {
-        DomainAnalyticsEvent {
-            ..DomainAnalyticsEvent::request_hit(
-                AnalyticsFlowContext::new(
-                    ApiFlow::RuleBasedRouting,
-                    FlowType::RoutingEvaluateRequestHit,
-                ),
-                AnalyticsRoute::RoutingEvaluate,
-            )
-        }
-        .in_scope(&scope)
-        .emit();
+        scope.hit(FlowType::RoutingEvaluateRequestHit).emit();
     }
 
     let fail_preview = |err: ContainerError<EuclidErrors>, stage: &'static str| {
@@ -1393,12 +1382,8 @@ pub(crate) async fn routing_evaluate_with_analytics(
             rule_name: rule_name.clone(),
             status: Some(response.status.clone()),
             details: analytics_details,
-            ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
-                ApiFlow::RuleBasedRouting,
-                preview_flow_type,
-            ))
+            ..scope.preview(preview_flow_type)
         }
-        .in_scope(&scope)
         .emit();
     }
 
@@ -1427,7 +1412,11 @@ pub async fn routing_evaluate_batch(
     let scope = EventScope {
         merchant_id: Some(payload.created_by.clone()),
         payment_id: batch_payment_id.clone(),
-        ..EventScope::new(&ids)
+        ..EventScope::new(
+            ApiFlow::RuleBasedRouting,
+            AnalyticsRoute::RoutingEvaluate,
+            &ids,
+        )
     };
     logger::debug!(
         created_by = %payload.created_by,
@@ -1435,17 +1424,7 @@ pub async fn routing_evaluate_batch(
         entry_count = payload.requests.len(),
         "Received batch routing evaluation request"
     );
-    DomainAnalyticsEvent {
-        ..DomainAnalyticsEvent::request_hit(
-            AnalyticsFlowContext::new(
-                ApiFlow::RuleBasedRouting,
-                FlowType::RoutingEvaluateRequestHit,
-            ),
-            AnalyticsRoute::RoutingEvaluate,
-        )
-    }
-    .in_scope(&scope)
-    .emit();
+    scope.hit(FlowType::RoutingEvaluateRequestHit).emit();
 
     // One representative request for the batch: a whole-batch failure has no single entry to
     // attribute, but without it the audit records a request hit and never an outcome.
@@ -1551,12 +1530,8 @@ pub async fn routing_evaluate_batch(
                 gateway: response.results.first().and_then(preview_gateway),
                 status: Some("no_active_algorithm".to_string()),
                 details: serialize_batch_analytics_details(&payload, &response, &entry_outcomes, 0),
-                ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
-                    ApiFlow::RuleBasedRouting,
-                    FlowType::RoutingEvaluatePreview,
-                ))
+                ..scope.preview(FlowType::RoutingEvaluatePreview)
             }
-            .in_scope(&scope)
             .emit();
             return Ok(Json(response));
         }
@@ -1686,12 +1661,8 @@ pub async fn routing_evaluate_batch(
             &entry_outcomes,
             failed_entries,
         ),
-        ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
-            ApiFlow::RuleBasedRouting,
-            call_flow_type,
-        ))
+        ..scope.preview(call_flow_type)
     }
-    .in_scope(&scope)
     .emit();
     // Failed entries also surface once in error analytics, carrying the first
     // failure's error and stage; the details above name every failed entry.
@@ -1778,14 +1749,12 @@ fn record_routing_evaluate_preview_error(
             &response_payload,
         ),
         event_stage: Some(event_stage.to_string()),
-        ..DomainAnalyticsEvent::error(
-            AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, FlowType::RoutingEvaluateError),
-            AnalyticsRoute::RoutingEvaluate,
+        ..scope.error(
+            FlowType::RoutingEvaluateError,
             error_code,
             error_message.clone(),
         )
     }
-    .in_scope(&scope)
     .emit();
 }
 

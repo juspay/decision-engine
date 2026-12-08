@@ -4,8 +4,7 @@ use crate::custom_extractors::{Json, RequestIds, ScopedJson, ScopedJsonRejection
 use crate::euclid::types::ExperimentEndpoint;
 use crate::{
     analytics::{
-        serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-        EventScope, FlowType,
+        serialize_details, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent, EventScope, FlowType,
     },
     decider::gatewaydecider::{
         flow_new::decider_full_payload_hs_function,
@@ -108,12 +107,8 @@ pub(crate) async fn run_decider_with_analytics(
     let auth_type = payload.auth_type();
     DomainAnalyticsEvent {
         auth_type: auth_type.clone(),
-        ..DomainAnalyticsEvent::request_hit(
-            AnalyticsFlowContext::new(ApiFlow::DynamicRouting, FlowType::DecideGatewayRequestHit),
-            AnalyticsRoute::DecideGateway,
-        )
+        ..scope.hit(FlowType::DecideGatewayRequestHit)
     }
-    .in_scope(&scope)
     .emit();
 
     match decider_full_payload_hs_function(
@@ -153,15 +148,8 @@ pub(crate) async fn run_decider_with_analytics(
                 card_network: payload.card_network(),
                 currency: Some(payload.currency()),
                 country: payload.country(),
-                ..DomainAnalyticsEvent::new(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayDecision,
-                    ),
-                    AnalyticsRoute::DecideGateway,
-                )
+                ..scope.event(FlowType::DecideGatewayDecision)
             }
-            .in_scope(&scope)
             .emit_decision();
             Ok(decided_gateway)
         }
@@ -181,17 +169,8 @@ pub(crate) async fn run_decider_with_analytics(
                 }),
                 event_stage: Some("request_failed".to_string()),
                 auth_type,
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayError,
-                    ),
-                    AnalyticsRoute::DecideGateway,
-                    e.error_code.clone(),
-                    e.error_message.clone(),
-                )
+                ..scope.refused(FlowType::DecideGatewayError, &e)
             }
-            .in_scope(&scope)
             .emit();
             Err(e)
         }
@@ -213,7 +192,7 @@ pub async fn decide_gateway(
     // An absent x-request-id is recorded as "unknown".
     let scope = EventScope {
         request_id: Some(x_request_id.clone()),
-        ..EventScope::new(&ids)
+        ..EventScope::new(ApiFlow::DynamicRouting, AnalyticsRoute::DecideGateway, &ids)
     };
     // Mask values by default and consolidate header diagnostics into one event.
     logger::debug!(
@@ -240,24 +219,18 @@ pub async fn decide_gateway(
             let (error_code, error_message) = e.analytics_code_and_message();
             let analytics_stage = e.analytics_stage().to_string();
             let error_response = e.into_error_response();
-            DomainAnalyticsEvent {
-                details: serialize_details(&DecideGatewayReadFailureDetail {
-                    request_id: &x_request_id,
-                    response: &error_response,
-                }),
-                event_stage: Some(analytics_stage),
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayError,
-                    ),
-                    AnalyticsRoute::DecideGateway,
+            scope
+                .error(
+                    FlowType::DecideGatewayError,
                     error_code,
                     error_message.to_string(),
                 )
-            }
-            .in_scope(&scope)
-            .emit();
+                .details(serialize_details(&DecideGatewayReadFailureDetail {
+                    request_id: &x_request_id,
+                    response: &error_response,
+                }))
+                .stage(analytics_stage)
+                .emit();
             return Err(error_response);
         }
     };
@@ -283,25 +256,15 @@ pub async fn decide_gateway(
             run_decider_with_analytics(payload, &scope, cpu_start).await
         }
         Err(error_response) => {
-            DomainAnalyticsEvent {
-                details: serialize_details(&DecideGatewayParseFailureDetail {
+            scope
+                .refused(FlowType::DecideGatewayError, &error_response)
+                .details(serialize_details(&DecideGatewayParseFailureDetail {
                     request_id: &x_request_id,
                     raw_request: masking::Secret::new(String::from_utf8_lossy(&body).into_owned()),
                     response: &error_response,
-                }),
-                event_stage: Some("request_parse_failed".to_string()),
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayError,
-                    ),
-                    AnalyticsRoute::DecideGateway,
-                    error_response.error_code.clone(),
-                    error_response.error_message.clone(),
-                )
-            }
-            .in_scope(&scope)
-            .emit();
+                }))
+                .stage("request_parse_failed")
+                .emit();
             Err(error_response)
         }
     };

@@ -1,7 +1,6 @@
 use crate::analytics::payload::{masked_payload, omitted_payload};
 use crate::analytics::{
-    serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-    EventScope, FlowType,
+    serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, EventScope, FlowType,
 };
 use crate::custom_extractors::{RequestIds, ScopedJson, ScopedJsonRejection};
 use crate::decider::gatewaydecider::types::{ErrorResponse, UnifiedError};
@@ -52,7 +51,7 @@ pub async fn update_score(
 ) -> Result<&'static str, ErrorResponse> {
     let ids = RequestIds::from_headers(&headers);
     let x_request_id = ids.request_id.as_deref().unwrap_or("unknown");
-    let scope = EventScope::new(&ids);
+    let scope = EventScope::new(ApiFlow::DynamicRouting, AnalyticsRoute::UpdateScore, &ids);
     let log = IncomingApiLog::start(
         &uri,
         &headers,
@@ -70,24 +69,14 @@ pub async fn update_score(
             let analytics_stage = e.analytics_stage().to_string();
             let error_response = e.into_error_response();
 
-            DomainAnalyticsEvent {
-                details: serialize_details(&UpdateScoreReadFailureDetail {
+            scope
+                .refused(FlowType::UpdateScoreLegacyError, &error_response)
+                .details(serialize_details(&UpdateScoreReadFailureDetail {
                     request_id: x_request_id,
                     query_params: log.query_params(),
-                }),
-                event_stage: Some(analytics_stage),
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::UpdateScoreLegacyError,
-                    ),
-                    AnalyticsRoute::UpdateScore,
-                    error_response.error_code.clone(),
-                    error_response.error_message.clone(),
-                )
-            }
-            .in_scope(&scope)
-            .emit();
+                }))
+                .stage(analytics_stage)
+                .emit();
 
             log.error(
                 omitted_payload().to_string(),
@@ -118,24 +107,14 @@ pub async fn update_score(
                     ),
                 );
 
-                DomainAnalyticsEvent {
-                    details: serialize_details(&UpdateScoreValidationFailureDetail {
+                scope
+                    .refused(FlowType::UpdateScoreLegacyError, &error_response)
+                    .details(serialize_details(&UpdateScoreValidationFailureDetail {
                         request_id: x_request_id,
                         reason: "gateway_missing",
-                    }),
-                    event_stage: Some("validation_failed".to_string()),
-                    ..DomainAnalyticsEvent::error(
-                        AnalyticsFlowContext::new(
-                            ApiFlow::DynamicRouting,
-                            FlowType::UpdateScoreLegacyError,
-                        ),
-                        AnalyticsRoute::UpdateScore,
-                        error_response.error_code.clone(),
-                        error_response.error_message.clone(),
-                    )
-                }
-                .in_scope(&scope)
-                .emit();
+                    }))
+                    .stage("validation_failed")
+                    .emit();
 
                 log.error(
                     masked_payload(&payload).to_string(),
