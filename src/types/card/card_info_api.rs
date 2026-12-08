@@ -279,7 +279,10 @@ async fn fetch_card_info(cfg: &HyperswitchServiceConfig, bin: &str) -> CardInfoL
     }
 
     match response.json::<CardInfoResponse>().await {
-        Ok(body) => CardInfoLookup::Answered(map_response_to_card_info(body)),
+        // An unparsable card_bin is an upstream fault, not an unknown BIN: retry it next time.
+        Ok(body) => map_response_to_card_info(body).map_or(CardInfoLookup::Unavailable, |info| {
+            CardInfoLookup::Answered(Some(info))
+        }),
         Err(e) => {
             let error_message = e.without_url().to_string();
             logger::warn!(
