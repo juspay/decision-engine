@@ -220,45 +220,40 @@ async fn resolve_slot_experiment(
             modified_at: time::PrimitiveDateTime::MIN,
         })
     };
-    if let Some(experiment) = EXPERIMENT_SLOT_MEMORY.get(&key) {
-        return Ok(from_cache(experiment));
-    }
-    let generation = EXPERIMENT_SLOT_MEMORY.generation();
-    if let Ok(cached) = state
-        .redis_conn
-        .get_key::<CachedExperimentSlot>(&key, "CachedExperimentSlot")
-        .await
-    {
-        EXPERIMENT_SLOT_MEMORY.store_unless_invalidated(key, cached.experiment.clone(), generation);
-        return Ok(from_cache(cached.experiment));
-    }
-
-    let mapping = RoutingAlgorithmMapper::find_optional(
-        &state.db,
-        mapper_dsl::created_by
-            .eq(merchant_id.to_string())
-            .and(mapper_dsl::algorithm_for.eq(experiment_slot(algorithm_for))),
-    )
-    .await
-    .change_context(EuclidErrors::StorageError)?;
-    let experiment = match mapping {
-        Some(mapping) => {
-            RoutingAlgorithm::find_optional(&state.db, dsl::id.eq(mapping.routing_algorithm_id))
+    let experiment = EXPERIMENT_SLOT_MEMORY
+        .get_or_load(&key, || async {
+            if let Ok(cached) = state
+                .redis_conn
+                .get_key::<CachedExperimentSlot>(&key, "CachedExperimentSlot")
                 .await
-                .change_context(EuclidErrors::StorageError)?
-        }
-        None => None,
-    };
-    cache_experiment_slot(state, merchant_id, algorithm_for, experiment.as_ref()).await;
-    EXPERIMENT_SLOT_MEMORY.store_unless_invalidated(
-        key,
-        experiment.as_ref().map(|algorithm| CachedRoutingAlgorithm {
-            id: algorithm.id.clone(),
-            algorithm_data: algorithm.algorithm_data.clone(),
-        }),
-        generation,
-    );
-    Ok(experiment)
+            {
+                return Ok::<_, ContainerError<EuclidErrors>>(cached.experiment);
+            }
+            let mapping = RoutingAlgorithmMapper::find_optional(
+                &state.db,
+                mapper_dsl::created_by
+                    .eq(merchant_id.to_string())
+                    .and(mapper_dsl::algorithm_for.eq(experiment_slot(algorithm_for))),
+            )
+            .await
+            .change_context(EuclidErrors::StorageError)?;
+            let experiment = match mapping {
+                Some(mapping) => RoutingAlgorithm::find_optional(
+                    &state.db,
+                    dsl::id.eq(mapping.routing_algorithm_id),
+                )
+                .await
+                .change_context(EuclidErrors::StorageError)?,
+                None => None,
+            };
+            cache_experiment_slot(state, merchant_id, algorithm_for, experiment.as_ref()).await;
+            Ok(experiment.map(|algorithm| CachedRoutingAlgorithm {
+                id: algorithm.id,
+                algorithm_data: algorithm.algorithm_data,
+            }))
+        })
+        .await?;
+    Ok(from_cache(experiment))
 }
 
 /// The merchant's running payment experiment, from its experiment slot.
@@ -908,40 +903,30 @@ async fn resolve_active_algorithm(
         modified_at: time::PrimitiveDateTime::MIN,
     };
 
-    if let Some(cached) = ACTIVE_ALGORITHM_MEMORY.get(&cache_key) {
-        return Ok(from_cache(cached));
-    }
-    let generation = ACTIVE_ALGORITHM_MEMORY.generation();
-
-    match state
-        .redis_conn
-        .get_key::<CachedRoutingAlgorithm>(&cache_key, "CachedRoutingAlgorithm")
-        .await
-    {
-        Ok(cached) => {
-            logger::debug!(
-                merchant_id = %created_by,
-                algorithm_id = %cached.id,
-                "routing_evaluate: cache hit"
-            );
-            ACTIVE_ALGORITHM_MEMORY.store_unless_invalidated(cache_key, cached.clone(), generation);
-            Ok(from_cache(cached))
-        }
-        Err(_) => {
+    let cached = ACTIVE_ALGORITHM_MEMORY
+        .get_or_load(&cache_key, || async {
+            if let Ok(cached) = state
+                .redis_conn
+                .get_key::<CachedRoutingAlgorithm>(&cache_key, "CachedRoutingAlgorithm")
+                .await
+            {
+                logger::debug!(
+                    merchant_id = %created_by,
+                    algorithm_id = %cached.id,
+                    "routing_evaluate: cache hit"
+                );
+                return Ok::<_, ContainerError<EuclidErrors>>(cached);
+            }
             // Cache miss or stale entry — fetch from DB and back-fill
             let algorithm =
                 fetch_algorithm_from_db_and_cache(state, created_by, algorithm_for).await?;
-            ACTIVE_ALGORITHM_MEMORY.store_unless_invalidated(
-                cache_key,
-                CachedRoutingAlgorithm {
-                    id: algorithm.id.clone(),
-                    algorithm_data: algorithm.algorithm_data.clone(),
-                },
-                generation,
-            );
-            Ok(algorithm)
-        }
-    }
+            Ok(CachedRoutingAlgorithm {
+                id: algorithm.id,
+                algorithm_data: algorithm.algorithm_data,
+            })
+        })
+        .await?;
+    Ok(from_cache(cached))
 }
 
 /// Validates evaluation parameters against the global routing key config. Shared by the

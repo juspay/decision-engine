@@ -102,8 +102,8 @@ impl SrScoreCache {
 //     arbitrary eviction only when no expired entry exists).
 //   - `remove` and `clear` take the lock even under contention: an
 //     invalidation must never be skipped. Each one advances a generation, and
-//     `store_unless_invalidated` drops a value read before it, so a read that
-//     raced an invalidation cannot put the stale value back.
+//     `get_or_load` drops a value loaded before it, so a load that raced an
+//     invalidation cannot put the stale value back.
 pub struct TypedCache<T: Clone + Send + Sync> {
     data: std::sync::Mutex<HashMap<String, (Arc<T>, Instant)>>,
     ttl: Duration,
@@ -122,16 +122,22 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
         }
     }
 
-    /// The invalidation generation; take it before reading the source of a value that
-    /// `store_unless_invalidated` will store.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    /// Stores a value read from its source after `generation` was taken, unless an entry was
-    /// removed or the cache cleared since: that value may predate the invalidation.
-    pub fn store_unless_invalidated(&self, key: String, value: T, generation: u64) {
-        self.store_if(key, value, |current| current == generation);
+    /// The cached value for `key`, or `load`'s answer, kept unless an entry was removed or the
+    /// cache cleared while it loaded (the answer may predate that invalidation). An `Err` from
+    /// `load` is returned and not kept, so the next call loads again.
+    pub async fn get_or_load<E, F>(&self, key: &str, load: impl FnOnce() -> F) -> Result<T, E>
+    where
+        F: std::future::Future<Output = Result<T, E>>,
+    {
+        if let Some(value) = self.get(key) {
+            return Ok(value);
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let value = load().await?;
+        self.store_if(key.to_string(), value.clone(), |current| {
+            current == generation
+        });
+        Ok(value)
     }
 
     /// Drops `key`, waiting for the lock if it is held.
@@ -392,26 +398,47 @@ mod typed_cache_tests {
         assert_eq!(cache.get("b"), None);
     }
 
-    #[test]
-    fn a_value_read_before_an_invalidation_is_not_stored() {
-        let cache = TypedCache::new(60_000, 10);
-        let before_remove = cache.generation();
-        cache.remove("k");
-        cache.store_unless_invalidated("k".to_string(), 1, before_remove);
-        assert_eq!(cache.get("k"), None);
-
-        let before_clear = cache.generation();
-        cache.clear();
-        cache.store_unless_invalidated("k".to_string(), 2, before_clear);
-        assert_eq!(cache.get("k"), None);
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(future)
     }
 
     #[test]
-    fn a_value_read_after_the_last_invalidation_is_stored() {
+    fn a_loaded_value_is_kept_and_an_error_is_not() {
         let cache = TypedCache::new(60_000, 10);
-        cache.remove("k");
-        let generation = cache.generation();
-        cache.store_unless_invalidated("k".to_string(), 3, generation);
-        assert_eq!(cache.get("k"), Some(3));
+        assert_eq!(
+            run(cache.get_or_load("k", || async { Err::<i32, _>("down") })),
+            Err("down")
+        );
+        assert_eq!(cache.get("k"), None);
+
+        assert_eq!(
+            run(cache.get_or_load("k", || async { Ok::<_, ()>(1) })),
+            Ok(1)
+        );
+        assert_eq!(
+            run(cache.get_or_load("k", || async { Ok::<_, ()>(2) })),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn a_value_loaded_across_an_invalidation_is_not_kept() {
+        let cache = TypedCache::new(60_000, 10);
+        let loaded = run(cache.get_or_load("k", || async {
+            cache.remove("k");
+            Ok::<_, ()>(1)
+        }));
+        assert_eq!(loaded, Ok(1));
+        assert_eq!(cache.get("k"), None);
+
+        let loaded = run(cache.get_or_load("k", || async {
+            cache.clear();
+            Ok::<_, ()>(2)
+        }));
+        assert_eq!(loaded, Ok(2));
+        assert_eq!(cache.get("k"), None);
     }
 }

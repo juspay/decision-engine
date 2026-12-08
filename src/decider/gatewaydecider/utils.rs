@@ -903,33 +903,28 @@ pub async fn get_card_bin_from_token_bin(
     token_bin: &str,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
 ) -> String {
-    let resolved = match TOKEN_BIN_RESOLUTION_CACHE.get(token_bin) {
-        Some(resolved) => Some(resolved),
-        None => {
-            let resolved = resolve_token_bin(token_bin, redis_compression_config).await;
-            if let Some(resolved) = &resolved {
-                TOKEN_BIN_RESOLUTION_CACHE.store(token_bin.to_string(), resolved.clone());
-            }
-            resolved
-        }
-    };
+    let resolved = TOKEN_BIN_RESOLUTION_CACHE
+        .get_or_load(token_bin, || {
+            resolve_token_bin(token_bin, redis_compression_config)
+        })
+        .await;
     match resolved {
-        Some(Some(card_bin)) => card_bin.chars().take(length).collect(),
-        Some(None) | None => token_bin.to_string(),
+        Ok(Some(card_bin)) => card_bin.chars().take(length).collect(),
+        Ok(None) | Err(_) => token_bin.to_string(),
     }
 }
 
-/// `Some(Some(card_bin))` for a token BIN, `Some(None)` for a BIN that is not one, `None` when the
-/// database could not answer.
+/// `Some(card_bin)` for a token BIN, `None` for a BIN that is not one, `Err` when the database
+/// could not answer.
 async fn resolve_token_bin(
     token_bin: &str,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
-) -> Option<Option<String>> {
+) -> Result<Option<String>, crate::generics::MeshError> {
     let key = format!("token_bin_{}", token_bin);
     let app_state = get_tenant_app_state().await;
     // let redis = &decider_flow.state().redis_conn;
     if let Ok(bin) = app_state.redis_conn.get_key_string(&key).await {
-        return Some(Some(bin));
+        return Ok(Some(bin));
     }
     match find_extended_token_bin_info(token_bin).await {
         Ok(Some(token_bin_info)) => {
@@ -942,14 +937,14 @@ async fn resolve_token_bin(
                     RedisDataStruct::STRING,
                 )
                 .await;
-            Some(Some(token_bin_info.cardBin))
+            Ok(Some(token_bin_info.cardBin))
         }
         Ok(None) => {
             crate::logger::info!(
                 "getCardBinFromTokenBin: tokenBin <> cardbin mapping not present {}",
                 token_bin
             );
-            Some(None)
+            Ok(None)
         }
         Err(error) => {
             crate::logger::warn!(
@@ -957,7 +952,7 @@ async fn resolve_token_bin(
                 "getCardBinFromTokenBin: token BIN lookup failed for {}",
                 token_bin
             );
-            None
+            Err(error)
         }
     }
 }
