@@ -32,6 +32,9 @@ const API_BASE_URL_REDIS_OUTAGE = process.env.API_BASE_URL_REDIS_OUTAGE || 'http
 const REDIS_OUTAGE_PORT = process.env.REDIS_OUTAGE_PORT || '6380'
 const START_REDIS_OUTAGE_INSTANCE = !!(process.env.CI || process.env.PW_REDIS_OUTAGE)
 const UI_BASE_URL = process.env.UI_BASE_URL || 'http://localhost:5173'
+// tests/helpers/cards-stub.js, standing in for Hyperswitch's cards API for every API instance.
+const CARDS_STUB_URL = process.env.CARDS_STUB_URL || 'http://localhost:4455'
+const CARDS_STUB_ENV = { DECISION_ENGINE__HYPERSWITCH_SERVICE__BASE_URL: CARDS_STUB_URL }
 
 /**
  * Start the app processes ourselves unless something else already owns them — `run-e2e.js` boots the
@@ -40,6 +43,11 @@ const UI_BASE_URL = process.env.UI_BASE_URL || 'http://localhost:5173'
 const webServer = process.env.PW_NO_WEBSERVER
   ? undefined
   : [
+      {
+        command: `node tests/helpers/cards-stub.js ${new URL(CARDS_STUB_URL).port}`,
+        url: `${CARDS_STUB_URL}/health`,
+        reuseExistingServer: !process.env.CI,
+      },
       {
         // Built by CI's `cargo build --no-default-features --features postgres` step.
         command: './target/debug/open_router',
@@ -55,6 +63,7 @@ const webServer = process.env.PW_NO_WEBSERVER
         // Merged over process.env, so CI's other DECISION_ENGINE__ overrides still apply.
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__USER_AUTH__SUPER_ADMIN_EMAILS: SUPER_ADMIN_EMAIL,
         },
       },
@@ -69,6 +78,7 @@ const webServer = process.env.PW_NO_WEBSERVER
         stderr: 'pipe' as const,
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_B).port,
           DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
           DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
@@ -88,6 +98,7 @@ const webServer = process.env.PW_NO_WEBSERVER
         stderr: 'pipe' as const,
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_2FA).port,
           DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
           DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
@@ -108,6 +119,7 @@ const webServer = process.env.PW_NO_WEBSERVER
         stderr: 'pipe' as const,
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_REDIS_OUTAGE).port,
           DECISION_ENGINE__REDIS__PORT: REDIS_OUTAGE_PORT,
           DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
