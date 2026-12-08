@@ -66,6 +66,25 @@ static ACTIVE_ALGORITHM_MEMORY: Lazy<TypedCache<CachedRoutingAlgorithm>> =
 static EXPERIMENT_SLOT_MEMORY: Lazy<TypedCache<Option<CachedRoutingAlgorithm>>> =
     Lazy::new(|| TypedCache::new(MEMORY_TTL_MS, 10_000));
 
+/// Writes what a read loaded from the database into Redis for the other pods. Only into an empty
+/// key, so it never overwrites what an activation wrote, and only for `MEMORY_TTL_MS`: a read that
+/// raced a deactivation or update can bring the old rule back, and this bounds how long.
+async fn backfill_redis<V: serde::Serialize + std::fmt::Debug>(
+    state: &crate::app::TenantAppState,
+    key: &str,
+    value: V,
+) {
+    let ttl = (MEMORY_TTL_MS / 1000) as i64;
+    if let Err(e) = state
+        .redis_conn
+        .commands()
+        .serialize_and_set_key_if_not_exist(&key.into(), value, Some(ttl))
+        .await
+    {
+        logger::warn!(error = ?e, cache_key = %key, "Failed to back-fill the routing cache in Redis");
+    }
+}
+
 /// Drop this pod's copies of a merchant's active rules and experiments.
 pub(crate) fn evict_cached_routing_algorithms(merchant_id: &str) {
     for algorithm_for in ALGORITHM_FOR_VALUES {
@@ -230,8 +249,12 @@ async fn resolve_slot_experiment(
                 .change_context(EuclidErrors::StorageError)?,
                 None => None,
             };
-            cache_experiment_slot(state, merchant_id, algorithm_for, experiment.as_ref()).await;
-            Ok(experiment.as_ref().map(CachedRoutingAlgorithm::from))
+            let experiment = experiment.as_ref().map(CachedRoutingAlgorithm::from);
+            let slot = CachedExperimentSlot {
+                experiment: experiment.clone(),
+            };
+            backfill_redis(state, &key, slot).await;
+            Ok(experiment)
         })
         .await?;
     Ok(experiment.map(|experiment| experiment.into_algorithm(merchant_id, algorithm_for)))
@@ -331,29 +354,17 @@ fn routing_algo_cache_key(merchant_id: &str, algorithm_for: Option<&str>) -> Str
     }
 }
 
-async fn cache_routing_algorithm_under_key(
-    state: &crate::app::TenantAppState,
-    key: String,
-    algorithm: &RoutingAlgorithm,
-) {
-    let value = CachedRoutingAlgorithm::from(algorithm);
-    let ttl = state.config.cache_config.service_config_ttl;
-    if let Err(e) = state.redis_conn.set_key_with_ttl(&key, value, ttl).await {
-        logger::warn!(error = ?e, cache_key = %key, "Failed to cache routing algorithm in Redis — falling back to DB on next evaluate");
-    }
-}
-
 async fn cache_routing_algorithm(
     state: &crate::app::TenantAppState,
     merchant_id: &str,
     algorithm: &RoutingAlgorithm,
 ) {
-    cache_routing_algorithm_under_key(
-        state,
-        routing_algo_cache_key(merchant_id, Some(algorithm.algorithm_for.as_str())),
-        algorithm,
-    )
-    .await;
+    let key = routing_algo_cache_key(merchant_id, Some(algorithm.algorithm_for.as_str()));
+    let ttl = state.config.cache_config.service_config_ttl;
+    let value = CachedRoutingAlgorithm::from(algorithm);
+    if let Err(e) = state.redis_conn.set_key_with_ttl(&key, value, ttl).await {
+        logger::warn!(error = ?e, cache_key = %key, "Failed to cache routing algorithm in Redis — falling back to DB on next evaluate");
+    }
     // Drop the type-ambiguous legacy key so legacy evaluates never serve a stale entry.
     let legacy_key = routing_algo_cache_key(merchant_id, None);
     if let Err(e) = state.redis_conn.delete_key(&legacy_key).await {
@@ -806,10 +817,10 @@ async fn fetch_algorithm_from_db_and_cache(
             .map_err(ContainerError::from)?;
 
     // Back-fill only the key shape this caller reads; never evict the legacy key here.
-    cache_routing_algorithm_under_key(
+    backfill_redis(
         state,
-        routing_algo_cache_key(merchant_id, algorithm_for),
-        &algorithm,
+        &routing_algo_cache_key(merchant_id, algorithm_for),
+        CachedRoutingAlgorithm::from(&algorithm),
     )
     .await;
     Ok(algorithm)
