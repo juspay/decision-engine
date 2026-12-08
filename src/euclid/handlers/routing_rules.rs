@@ -167,10 +167,7 @@ async fn cache_experiment_slot(
 ) {
     let key = experiment_cache_key(merchant_id, algorithm_for);
     let value = CachedExperimentSlot {
-        experiment: experiment.map(|algorithm| CachedRoutingAlgorithm {
-            id: algorithm.id.clone(),
-            algorithm_data: algorithm.algorithm_data.clone(),
-        }),
+        experiment: experiment.map(CachedRoutingAlgorithm::from),
     };
     let ttl = state.config.cache_config.service_config_ttl;
     if let Err(e) = state.redis_conn.set_key_with_ttl(&key, value, ttl).await {
@@ -207,19 +204,6 @@ async fn resolve_slot_experiment(
     algorithm_for: &str,
 ) -> Result<Option<RoutingAlgorithm>, ContainerError<EuclidErrors>> {
     let key = experiment_cache_key(merchant_id, algorithm_for);
-    let from_cache = |experiment: Option<CachedRoutingAlgorithm>| {
-        experiment.map(|experiment| RoutingAlgorithm {
-            id: experiment.id,
-            created_by: merchant_id.to_string(),
-            name: String::new(),
-            description: String::new(),
-            metadata: None,
-            algorithm_data: experiment.algorithm_data,
-            algorithm_for: algorithm_for.to_string(),
-            created_at: time::PrimitiveDateTime::MIN,
-            modified_at: time::PrimitiveDateTime::MIN,
-        })
-    };
     let experiment = EXPERIMENT_SLOT_MEMORY
         .get_or_load(&key, || async {
             if let Ok(cached) = state
@@ -247,13 +231,10 @@ async fn resolve_slot_experiment(
                 None => None,
             };
             cache_experiment_slot(state, merchant_id, algorithm_for, experiment.as_ref()).await;
-            Ok(experiment.map(|algorithm| CachedRoutingAlgorithm {
-                id: algorithm.id,
-                algorithm_data: algorithm.algorithm_data,
-            }))
+            Ok(experiment.as_ref().map(CachedRoutingAlgorithm::from))
         })
         .await?;
-    Ok(from_cache(experiment))
+    Ok(experiment.map(|experiment| experiment.into_algorithm(merchant_id, algorithm_for)))
 }
 
 /// The merchant's running payment experiment, from its experiment slot.
@@ -317,6 +298,32 @@ struct CachedRoutingAlgorithm {
     algorithm_data: String,
 }
 
+impl From<&RoutingAlgorithm> for CachedRoutingAlgorithm {
+    fn from(algorithm: &RoutingAlgorithm) -> Self {
+        Self {
+            id: algorithm.id.clone(),
+            algorithm_data: algorithm.algorithm_data.clone(),
+        }
+    }
+}
+
+impl CachedRoutingAlgorithm {
+    /// The cached algorithm as routing reads it: only `id` and `algorithm_data` are kept.
+    fn into_algorithm(self, created_by: &str, algorithm_for: &str) -> RoutingAlgorithm {
+        RoutingAlgorithm {
+            id: self.id,
+            created_by: created_by.to_string(),
+            name: String::new(),
+            description: String::new(),
+            metadata: None,
+            algorithm_data: self.algorithm_data,
+            algorithm_for: algorithm_for.to_string(),
+            created_at: time::PrimitiveDateTime::MIN,
+            modified_at: time::PrimitiveDateTime::MIN,
+        }
+    }
+}
+
 fn routing_algo_cache_key(merchant_id: &str, algorithm_for: Option<&str>) -> String {
     match algorithm_for {
         Some(algorithm_for) => format!("{ROUTING_ALGO_CACHE_PREFIX}{merchant_id}:{algorithm_for}"),
@@ -329,10 +336,7 @@ async fn cache_routing_algorithm_under_key(
     key: String,
     algorithm: &RoutingAlgorithm,
 ) {
-    let value = CachedRoutingAlgorithm {
-        id: algorithm.id.clone(),
-        algorithm_data: algorithm.algorithm_data.clone(),
-    };
+    let value = CachedRoutingAlgorithm::from(algorithm);
     let ttl = state.config.cache_config.service_config_ttl;
     if let Err(e) = state.redis_conn.set_key_with_ttl(&key, value, ttl).await {
         logger::warn!(error = ?e, cache_key = %key, "Failed to cache routing algorithm in Redis — falling back to DB on next evaluate");
@@ -891,18 +895,6 @@ async fn resolve_active_algorithm(
     algorithm_for: Option<&str>,
 ) -> Result<RoutingAlgorithm, ContainerError<EuclidErrors>> {
     let cache_key = routing_algo_cache_key(created_by, algorithm_for);
-    let from_cache = |cached: CachedRoutingAlgorithm| RoutingAlgorithm {
-        id: cached.id,
-        created_by: created_by.to_string(),
-        name: String::new(),
-        description: String::new(),
-        metadata: None,
-        algorithm_data: cached.algorithm_data,
-        algorithm_for: String::new(),
-        created_at: time::PrimitiveDateTime::MIN,
-        modified_at: time::PrimitiveDateTime::MIN,
-    };
-
     let cached = ACTIVE_ALGORITHM_MEMORY
         .get_or_load(&cache_key, || async {
             if let Ok(cached) = state
@@ -920,13 +912,10 @@ async fn resolve_active_algorithm(
             // Cache miss or stale entry — fetch from DB and back-fill
             let algorithm =
                 fetch_algorithm_from_db_and_cache(state, created_by, algorithm_for).await?;
-            Ok(CachedRoutingAlgorithm {
-                id: algorithm.id,
-                algorithm_data: algorithm.algorithm_data,
-            })
+            Ok(CachedRoutingAlgorithm::from(&algorithm))
         })
         .await?;
-    Ok(from_cache(cached))
+    Ok(cached.into_algorithm(created_by, ""))
 }
 
 /// Validates evaluation parameters against the global routing key config. Shared by the
