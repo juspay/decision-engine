@@ -25,7 +25,7 @@ use masking::{PeekInterface, Secret};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{get_tenant_app_state, TenantAppState, APP_STATE};
-use crate::auth::{self, two_factor, TOKEN_TYPE_STANDARD};
+use crate::auth::{self, two_factor, TokenType};
 use crate::config::{GlobalConfig, TwoFactorMode};
 use crate::custom_extractors::Json;
 use crate::error::{ContainerError, ResultContainerExt, UserAuthError};
@@ -458,7 +458,7 @@ async fn session_user(
 ) -> Result<User> {
     let token = extract_bearer_token(headers)?;
     let claims = verify_jwt_not_revoked(token, global_config.user_auth.jwt_secret.peek()).await?;
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(UserAuthError::UnsupportedOperation.into());
     }
     load_user(app_state, &claims.user_id).await
