@@ -1665,6 +1665,20 @@ pub struct UnifiedError {
     pub developer_message: String,
 }
 
+impl UnifiedError {
+    pub fn new(
+        code: impl Into<String>,
+        user_message: impl Into<String>,
+        developer_message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            user_message: user_message.into(),
+            developer_message: developer_message.into(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub status: String,
@@ -1679,6 +1693,40 @@ pub struct ErrorResponse {
 }
 
 impl ErrorResponse {
+    /// An error with no routing decision behind it: no priority logic, approach or gateways to report.
+    pub fn new(
+        status: impl Into<String>,
+        error_code: impl Into<String>,
+        error_message: impl Into<String>,
+        error_info: UnifiedError,
+    ) -> Self {
+        Self {
+            status: status.into(),
+            error_code: error_code.into(),
+            error_message: error_message.into(),
+            priority_logic_tag: None,
+            routing_approach: None,
+            filter_wise_gateways: None,
+            error_info,
+            priority_logic_output: None,
+            is_dynamic_mga_enabled: false,
+        }
+    }
+
+    /// 400 for a request body that does not parse; `developer_message` says why.
+    pub fn request_parse_error(error_message: &str, developer_message: String) -> Self {
+        Self::new(
+            "400",
+            "400",
+            error_message,
+            UnifiedError::new(
+                "INVALID_INPUT",
+                "Invalid request params. Please verify your input.",
+                developer_message,
+            ),
+        )
+    }
+
     /// 503 `SCORES_UNAVAILABLE`: a routing score could not be read, so no decision is made and
     /// the caller routes with its own fallback.
     pub fn scores_unavailable(is_dynamic_mga_enabled: bool) -> Self {
@@ -1690,19 +1738,17 @@ impl ErrorResponse {
         let message =
             "Routing scores are temporarily unavailable; route this payment with a fallback.";
         Self {
-            status: "503".to_string(),
-            error_code: "scores_unavailable".to_string(),
-            error_message: message.to_string(),
-            priority_logic_tag: None,
-            routing_approach: None,
-            filter_wise_gateways: None,
-            error_info: UnifiedError {
-                code: "SCORES_UNAVAILABLE".to_string(),
-                user_message: "Routing scores are temporarily unavailable.".to_string(),
-                developer_message: message.to_string(),
-            },
-            priority_logic_output: None,
             is_dynamic_mga_enabled,
+            ..Self::new(
+                "503",
+                "scores_unavailable",
+                message,
+                UnifiedError::new(
+                    "SCORES_UNAVAILABLE",
+                    "Routing scores are temporarily unavailable.",
+                    message,
+                ),
+            )
         }
     }
 }

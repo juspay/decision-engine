@@ -447,21 +447,16 @@ fn is_gateway_healthy_failure(gsm_info: &crate::gsm::GsmInfo) -> bool {
 }
 
 pub fn invalid_request_error(detail: &str, e: &impl std::fmt::Display) -> T::ErrorResponse {
-    T::ErrorResponse {
-        status: "400".to_string(),
-        error_code: "INVALID_REQUEST".to_string(),
-        error_message: format!("Failed to extract {}: {}", detail, e),
-        priority_logic_tag: None,
-        routing_approach: None,
-        filter_wise_gateways: None,
-        error_info: T::UnifiedError {
-            code: "INVALID_REQUEST".to_string(),
-            user_message: "Invalid request data provided".to_string(),
-            developer_message: format!("Error extracting {}: {}", detail, e),
-        },
-        priority_logic_output: None,
-        is_dynamic_mga_enabled: false,
-    }
+    T::ErrorResponse::new(
+        "400",
+        "INVALID_REQUEST",
+        format!("Failed to extract {}: {}", detail, e),
+        T::UnifiedError::new(
+            "INVALID_REQUEST",
+            "Invalid request data provided",
+            format!("Error extracting {}: {}", detail, e),
+        ),
+    )
 }
 
 /// What `check_and_update_gateway_score_` returns when the payment has no scoring context (it was
@@ -686,21 +681,16 @@ pub async fn check_and_update_gateway_score_(
                 e
             );
             let message = "The payment's scoring data could not be read; retry the update.";
-            Err(T::ErrorResponse {
-                status: "400".to_string(),
-                error_code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
-                error_message: message.to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: T::UnifiedError {
-                    code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
-                    user_message: "Gateway score update is temporarily unavailable.".to_string(),
-                    developer_message: message.to_string(),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            })
+            Err(T::ErrorResponse::new(
+                "400",
+                "GATEWAY_SCORING_DATA_NOT_FOUND",
+                message.to_string(),
+                T::UnifiedError::new(
+                    "GATEWAY_SCORING_DATA_NOT_FOUND",
+                    "Gateway score update is temporarily unavailable.",
+                    message.to_string(),
+                ),
+            ))
         }
     }
 }

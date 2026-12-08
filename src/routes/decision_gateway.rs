@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::analytics::payload::masked_payload;
 use crate::decider::gatewaydecider::{
     flows::decider_full_payload_hs_function,
-    types::{DecidedGateway, DomainDeciderRequest, ErrorResponse, UnifiedError},
+    types::{DecidedGateway, DomainDeciderRequest, ErrorResponse},
 };
 use crate::logger;
 use crate::redis::feature::{
@@ -224,21 +224,10 @@ where
             final_result
         }
         Err(e) => {
-            let error_response = ErrorResponse {
-                status: "400".to_string(),
-                error_code: "400".to_string(),
-                error_message: "Error parsing request payload".to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: "INVALID_INPUT".to_string(),
-                    user_message: "Invalid request params. Please verify your input.".to_string(),
-                    developer_message: crate::custom_extractors::json_rejection_message(&e),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            };
+            let error_response = ErrorResponse::request_parse_error(
+                "Error parsing request payload",
+                crate::custom_extractors::json_rejection_message(&e),
+            );
 
             let latency = start_time.elapsed().as_millis() as u64;
             let cpu_time = cpu_start.elapsed().as_millis() as u64;

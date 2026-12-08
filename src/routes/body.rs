@@ -57,21 +57,16 @@ impl RequestBodyError {
     pub fn into_error_response(self) -> ErrorResponse {
         let spec = self.kind().spec();
         match self {
-            Self::Read(error) => ErrorResponse {
-                status: spec.status.as_u16().to_string(),
-                error_code: spec.status.as_u16().to_string(),
-                error_message: spec.error_message.to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: spec.developer_error_code.to_string(),
-                    user_message: spec.user_message.to_string(),
-                    developer_message: error.to_string(),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            },
+            Self::Read(error) => ErrorResponse::new(
+                spec.status.as_u16().to_string(),
+                spec.status.as_u16().to_string(),
+                spec.error_message.to_string(),
+                UnifiedError::new(
+                    spec.developer_error_code.to_string(),
+                    spec.user_message.to_string(),
+                    error.to_string(),
+                ),
+            ),
         }
     }
 
@@ -84,21 +79,12 @@ impl RequestBodyError {
 impl From<crate::auth::MerchantScopeViolation> for ErrorResponse {
     fn from(violation: crate::auth::MerchantScopeViolation) -> Self {
         let status = violation.status().as_u16().to_string();
-        let message = violation.message().to_string();
-        Self {
-            status: status.clone(),
-            error_code: status,
-            error_message: message.clone(),
-            priority_logic_tag: None,
-            routing_approach: None,
-            filter_wise_gateways: None,
-            error_info: UnifiedError {
-                code: "MERCHANT_SCOPE_VIOLATION".to_string(),
-                user_message: message.clone(),
-                developer_message: message,
-            },
-            priority_logic_output: None,
-            is_dynamic_mga_enabled: false,
-        }
+        let message = violation.message();
+        Self::new(
+            status.clone(),
+            status,
+            message,
+            UnifiedError::new("MERCHANT_SCOPE_VIOLATION", message, message),
+        )
     }
 }

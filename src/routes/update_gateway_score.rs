@@ -75,24 +75,6 @@ struct UpdateGatewayScoreFailureDetail<'a> {
     status: &'a str,
 }
 
-fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection) -> ErrorResponse {
-    ErrorResponse {
-        status: "400".to_string(),
-        error_code: "400".to_string(),
-        error_message: "Error parsing request".to_string(),
-        priority_logic_tag: None,
-        routing_approach: None,
-        filter_wise_gateways: None,
-        error_info: crate::decider::gatewaydecider::types::UnifiedError {
-            code: "INVALID_INPUT".to_string(),
-            user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: crate::custom_extractors::json_rejection_message(error),
-        },
-        priority_logic_output: None,
-        is_dynamic_mga_enabled: false,
-    }
-}
-
 #[axum::debug_handler]
 pub async fn update_gateway_score(
     headers: axum::http::HeaderMap,
@@ -414,7 +396,10 @@ pub async fn update_gateway_score(
             Ok(Json(response))
         }
         Err(e) => {
-            let error_response = request_parse_error_response(&e);
+            let error_response = ErrorResponse::request_parse_error(
+                "Error parsing request",
+                crate::custom_extractors::json_rejection_message(&e),
+            );
             crate::analytics::DomainAnalyticsEvent {
                 global_request_id,
                 trace_id,
@@ -453,9 +438,12 @@ mod tests {
             Err(ScopedJsonRejection::Parse { error, .. }) => error,
             other => panic!("expected a parse failure, got {other:?}"),
         };
-        let developer_message = super::request_parse_error_response(&error)
-            .error_info
-            .developer_message;
+        let developer_message = super::ErrorResponse::request_parse_error(
+            "Error parsing request",
+            crate::custom_extractors::json_rejection_message(&error),
+        )
+        .error_info
+        .developer_message;
         assert_eq!(developer_message, "Invalid value for field `status`");
     }
 }

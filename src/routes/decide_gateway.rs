@@ -77,42 +77,17 @@ pub(crate) fn requested_routing_approach(
         .or_else(|| ranking_algorithm.map(ToString::to_string))
 }
 
-fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection) -> ErrorResponse {
-    ErrorResponse {
-        status: "400".to_string(),
-        error_code: "400".to_string(),
-        error_message: "Error parsing request".to_string(),
-        priority_logic_tag: None,
-        routing_approach: None,
-        filter_wise_gateways: None,
-        error_info: UnifiedError {
-            code: "INVALID_INPUT".to_string(),
-            user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: crate::custom_extractors::json_rejection_message(error),
-        },
-        priority_logic_output: None,
-        is_dynamic_mga_enabled: false,
-    }
-}
-
 fn invalid_payment_method_response(developer_message: String) -> ErrorResponse {
-    ErrorResponse {
-        status: "400".to_string(),
-        error_code: "400".to_string(),
-        error_message: "Invalid payment method".to_string(),
-        priority_logic_tag: None,
-        routing_approach: None,
-        filter_wise_gateways: None,
-        error_info: UnifiedError {
-            code: "INVALID_PAYMENT_METHOD".to_string(),
-            user_message:
-                "paymentMethod and paymentMethodType are missing, swapped or do not fit together."
-                    .to_string(),
+    ErrorResponse::new(
+        "400",
+        "400",
+        "Invalid payment method",
+        UnifiedError::new(
+            "INVALID_PAYMENT_METHOD",
+            "paymentMethod and paymentMethodType are missing, swapped or do not fit together.",
             developer_message,
-        },
-        priority_logic_output: None,
-        is_dynamic_mga_enabled: false,
-    }
+        ),
+    )
 }
 
 impl IntoResponse for DecidedGateway {
@@ -302,7 +277,10 @@ pub async fn decide_gateway(
             Ok(_) => Ok(payload),
             Err(error) => Err(invalid_payment_method_response(error.to_string())),
         },
-        Err(e) => Err(request_parse_error_response(&e)),
+        Err(e) => Err(ErrorResponse::request_parse_error(
+            "Error parsing request",
+            crate::custom_extractors::json_rejection_message(&e),
+        )),
     };
     let result = match api_decider_request {
         Ok(payload) => {

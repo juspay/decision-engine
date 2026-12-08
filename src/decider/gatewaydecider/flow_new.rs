@@ -44,21 +44,16 @@ async fn prepare_decider_params(
     let merchant_account =
         ETM::merchant_account::load_merchant_by_merchant_id(dreq_.merchant_id.clone())
             .await
-            .ok_or(T::ErrorResponse {
-                status: "Invalid Request".to_string(),
-                error_code: "invalid_request_error".to_string(),
-                error_message: "Merchant not found".to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: "MERCHANT_NOT_FOUND".to_string(),
-                    user_message: "Merchant not found".to_string(),
-                    developer_message: "Merchant not found".to_string(),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            })?;
+            .ok_or(T::ErrorResponse::new(
+                "Invalid Request",
+                "invalid_request_error",
+                "Merchant not found",
+                T::UnifiedError::new(
+                    "MERCHANT_NOT_FOUND",
+                    "Merchant not found",
+                    "Merchant not found",
+                ),
+            ))?;
     let enforced_gateway_filter = handle_enforced_gateway(dreq_.clone().eligible_gateway_list);
 
     // check if type formation is correct
@@ -234,27 +229,13 @@ pub async fn decider_full_payload_hs_function(
                 "Debit routing requested but not enabled for merchant: {}",
                 dreq_.merchant_id
             );
-            return Err(T::ErrorResponse {
-                status: "Forbidden".to_string(),
-                error_code: "debit_routing_not_enabled".to_string(),
-                error_message: format!(
+            return Err(T::ErrorResponse::new("Forbidden", "debit_routing_not_enabled", format!(
                     "Debit routing is not enabled for merchant: {}",
                     dreq_.merchant_id
-                ),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: crate::error::error_codes::TE_05.to_string(),
-                    user_message: "Debit routing is not enabled for this merchant".to_string(),
-                    developer_message: format!(
+                ), T::UnifiedError::new(crate::error::error_codes::TE_05.to_string(), "Debit routing is not enabled for this merchant", format!(
                         "Merchant {} does not have debit routing enabled. Enable it via the /merchant-account/:merchant_id/debit-routing API.",
                         dreq_.merchant_id
-                    ),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            });
+                    ))));
         }
 
         if is_hybrid_routing {

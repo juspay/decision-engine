@@ -147,21 +147,16 @@ pub async fn decider_full_payload_hs_function(
                 "Merchant account not found for id: {:?}",
                 dreq.txnDetail.merchantId
             );
-            Err(T::ErrorResponse {
-                status: "400".to_string(),
-                error_code: "DATA_NOT_FOUND".to_string(),
-                error_message: "Merchant not found".to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: "MERCHANT_NOT_FOUND".to_string(),
-                    user_message: "Merchant not found".to_string(),
-                    developer_message: "Merchant not found".to_string(),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            })?
+            Err(T::ErrorResponse::new(
+                "400",
+                "DATA_NOT_FOUND",
+                "Merchant not found",
+                T::UnifiedError::new(
+                    "MERCHANT_NOT_FOUND",
+                    "Merchant not found",
+                    "Merchant not found",
+                ),
+            ))?
         }
     };
     let merchant_prefs = match ETM::merchant_iframe_preferences::getMerchantIPrefsByMId(
@@ -177,23 +172,16 @@ pub async fn decider_full_payload_hs_function(
                 "Merchant iframe preferences not found for id: {:?}",
                 dreq.txnDetail.merchantId
             );
-            Err(T::ErrorResponse {
-                status: "400".to_string(),
-                error_code: "DATA_NOT_FOUND".to_string(),
-                error_message: "merchant iframe preferences not found".to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: "MERCHANT_IFRAME_PREFERENCES_NOT_FOUND".to_string(),
-                    user_message:
-                        "merchant iframe preferences not found with the given merchant id"
-                            .to_string(),
-                    developer_message: "merchant iframe preferences not found".to_string(),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            })?
+            Err(T::ErrorResponse::new(
+                "400",
+                "DATA_NOT_FOUND",
+                "merchant iframe preferences not found",
+                T::UnifiedError::new(
+                    "MERCHANT_IFRAME_PREFERENCES_NOT_FOUND",
+                    "merchant iframe preferences not found with the given merchant id",
+                    "merchant iframe preferences not found",
+                ),
+            ))?
         }
     };
     let enforced_gateway_filter = handle_enforced_gateway(dreq.enforceGatewayList);

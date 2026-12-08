@@ -131,21 +131,7 @@ pub async fn update_score(
             let merchant_id_txt = crate::types::merchant::id::merchant_id_to_text(merchant_id);
             tracing::Span::current().record("merchant_id", merchant_id_txt.clone());
             if payload.txn_detail.gateway.is_none() {
-                let error_response = ErrorResponse {
-                    status: "400".to_string(),
-                    error_code: "400".to_string(),
-                    error_message: "Gateway is empty".to_string(),
-                    priority_logic_tag: None,
-                    routing_approach: None,
-                    filter_wise_gateways: None,
-                    error_info: UnifiedError {
-                        code: "GATEWAY_NOT_FOUND".to_string(),
-                        user_message: "Request params does not have gateway, please provide the gateway to update score.".to_string(),
-                        developer_message: "Gateway field is empty. Not able to update score.".to_string(),
-                    },
-                    priority_logic_output: None,
-                    is_dynamic_mga_enabled: false,
-                };
+                let error_response = ErrorResponse::new("400", "400", "Gateway is empty", UnifiedError::new("GATEWAY_NOT_FOUND", "Request params does not have gateway, please provide the gateway to update score.", "Gateway field is empty. Not able to update score."));
 
                 // Log the error
                 let latency = start_time.elapsed().as_millis() as u64;
@@ -282,21 +268,10 @@ pub async fn update_score(
             Ok("Success")
         }
         Err(e) => {
-            let error_response = ErrorResponse {
-                status: "400".to_string(),
-                error_code: "400".to_string(),
-                error_message: "Error parsing request".to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: "INVALID_INPUT".to_string(),
-                    user_message: "Invalid request params. Please verify your input.".to_string(),
-                    developer_message: crate::custom_extractors::json_rejection_message(&e),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            };
+            let error_response = ErrorResponse::request_parse_error(
+                "Error parsing request",
+                crate::custom_extractors::json_rejection_message(&e),
+            );
 
             let latency = start_time.elapsed().as_millis() as u64;
             let cpu_time = cpu_start.elapsed().as_millis() as u64;

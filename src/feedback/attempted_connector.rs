@@ -39,21 +39,12 @@ impl Refusal {
                 ),
             ),
         };
-        ErrorResponse {
-            status: status.to_string(),
-            error_code: code.to_string(),
-            error_message: message.clone(),
-            priority_logic_tag: None,
-            routing_approach: None,
-            filter_wise_gateways: None,
-            error_info: UnifiedError {
-                code: code.to_string(),
-                user_message: message.clone(),
-                developer_message: message,
-            },
-            priority_logic_output: None,
-            is_dynamic_mga_enabled: false,
-        }
+        ErrorResponse::new(
+            status.to_string(),
+            code.to_string(),
+            message.clone(),
+            UnifiedError::new(code.to_string(), message.clone(), message),
+        )
     }
 }
 
