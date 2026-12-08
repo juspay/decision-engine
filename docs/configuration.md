@@ -404,7 +404,7 @@ tenant_id = "public"
 
 Decision Engine calls Hyperswitch as a merchant, with `api_key` and `x-tenant-id`, for:
 
-- **Card info:** `GET {base_url}/cards/{bin}` fills in a payment's card attributes from its BIN.
+- **Card info:** `GET {base_url}/cards/{bin}` fills in a payment's card attributes from its BIN. Each pod keeps the answer for a BIN, including "unknown BIN" (404), for `[mem_cache] card_info_ttl_ms` (default 1 hour), so only the first payment for a BIN in that window waits on Hyperswitch. A failed call is not kept.
 - **GSM rules**, when `[gsm] hyperswitch_lookup = true`: `POST {base_url}/gsm/get`.
 
 The section was named `[card_info_service]`, and that name is still read. `base_url` must be Hyperswitch's root, not the cards endpoint it used to name (`…/api`, not `…/api/cards`). `api_key` can be a managed secret (see [Secrets Management](#secrets-management)).

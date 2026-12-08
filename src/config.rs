@@ -1141,6 +1141,9 @@ pub struct MemCacheConfig {
     /// Per-merchant payment-flow config cache TTL in milliseconds (default: 60 000 = 60s).
     #[serde(default = "MemCacheConfig::default_payment_flow_ttl_ms")]
     pub payment_flow_ttl_ms: u64,
+    /// Hyperswitch cards-info answer per BIN, in milliseconds (default: 3 600 000 = 1h).
+    #[serde(default = "MemCacheConfig::default_card_info_ttl_ms")]
+    pub card_info_ttl_ms: u64,
 }
 
 impl MemCacheConfig {
@@ -1153,6 +1156,9 @@ impl MemCacheConfig {
     fn default_payment_flow_ttl_ms() -> u64 {
         60_000
     }
+    fn default_card_info_ttl_ms() -> u64 {
+        3_600_000
+    }
 }
 
 impl Default for MemCacheConfig {
@@ -1161,6 +1167,7 @@ impl Default for MemCacheConfig {
             sr_score_ttl_ms: Self::default_sr_score_ttl_ms(),
             gw_outage_ttl_ms: Self::default_gw_outage_ttl_ms(),
             payment_flow_ttl_ms: Self::default_payment_flow_ttl_ms(),
+            card_info_ttl_ms: Self::default_card_info_ttl_ms(),
         }
     }
 }

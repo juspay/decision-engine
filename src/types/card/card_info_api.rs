@@ -2,10 +2,13 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use masking::PeekInterface;
+use once_cell::sync::Lazy;
 use serde::Deserialize;
 
 use crate::app::get_tenant_app_state;
+use crate::config::HyperswitchServiceConfig;
 use crate::logger;
+use crate::redis::mem_cache::{mem_cache_config, TypedCache};
 use crate::types::card::card_info::CardInfo;
 use crate::types::card::card_type::to_card_type;
 use crate::types::card::isin::to_isin;
@@ -53,6 +56,20 @@ pub(crate) fn client() -> &'static reqwest::Client {
 }
 
 const RESPONSE_BODY_SNIPPET_MAX_BYTES: usize = 2048;
+
+/// Card info per tenant and BIN, as the cards API answered it: `None` for a BIN it does not know.
+/// A BIN's card info does not change between payments, so a payment for a BIN seen within
+/// `[mem_cache] card_info_ttl_ms` is enriched without a call to Hyperswitch.
+static CARD_INFO_CACHE: Lazy<TypedCache<Option<CardInfo>>> =
+    Lazy::new(|| TypedCache::new(mem_cache_config().card_info_ttl_ms, 50_000));
+
+/// The cards API's answer for a BIN.
+enum CardInfoLookup {
+    /// The API answered: the BIN's card info, or `None` for a BIN it does not know (404).
+    Answered(Option<CardInfo>),
+    /// No answer: a request error, a timeout, an error status or an unreadable body.
+    Unavailable,
+}
 
 pub(crate) async fn read_body_snippet(mut response: reqwest::Response) -> Option<String> {
     let mut buf: Vec<u8> = Vec::new();
@@ -172,6 +189,20 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
         return None;
     }
 
+    let cache_key = format!("{}:{}", cfg.tenant_id, bin);
+    if let Some(card_info) = CARD_INFO_CACHE.get(&cache_key) {
+        return card_info;
+    }
+    match fetch_card_info(cfg, &bin).await {
+        CardInfoLookup::Answered(card_info) => {
+            CARD_INFO_CACHE.store(cache_key, card_info.clone());
+            card_info
+        }
+        CardInfoLookup::Unavailable => None,
+    }
+}
+
+async fn fetch_card_info(cfg: &HyperswitchServiceConfig, bin: &str) -> CardInfoLookup {
     let cards_url = cfg.cards_url();
     let endpoint = cards_url.as_str();
     let url = format!("{}/{}", endpoint, bin);
@@ -195,7 +226,7 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
                 bin,
             );
             record_hyperswitch_call_failure(CARD_INFO_API, "REQUEST_ERROR", "", &error_message);
-            return None;
+            return CardInfoLookup::Unavailable;
         }
         Err(_) => {
             logger::warn!(
@@ -212,7 +243,7 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
                 "",
                 &format!("no response within {}ms", cfg.timeout_ms),
             );
-            return None;
+            return CardInfoLookup::Unavailable;
         }
     };
 
@@ -240,11 +271,15 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
             &upstream_code,
             &upstream_message,
         );
-        return None;
+        return if status == reqwest::StatusCode::NOT_FOUND {
+            CardInfoLookup::Answered(None)
+        } else {
+            CardInfoLookup::Unavailable
+        };
     }
 
     match response.json::<CardInfoResponse>().await {
-        Ok(body) => map_response_to_card_info(body),
+        Ok(body) => CardInfoLookup::Answered(map_response_to_card_info(body)),
         Err(e) => {
             let error_message = e.without_url().to_string();
             logger::warn!(
@@ -257,7 +292,7 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
                 bin,
             );
             record_hyperswitch_call_failure(CARD_INFO_API, "PARSE_ERROR", "", &error_message);
-            None
+            CardInfoLookup::Unavailable
         }
     }
 }
