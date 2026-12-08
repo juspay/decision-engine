@@ -1075,18 +1075,9 @@ pub async fn get_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> Sco
 /// `get_score_from_redis` directly and intentionally bypasses this cache.
 async fn get_cached_score_from_redis(bucket_size: i32, redis_key: &RedisKey) -> ScoreRead<f64> {
     let cache_key = format!("{}:{}", redis_key, bucket_size);
-    if let Some(cached) = crate::redis::mem_cache::SR_SCORE_CACHE.get(&cache_key) {
-        logger::debug!(
-            tag = "get_score_from_redis",
-            action = "get_score_from_redis",
-            "SR score cache hit for redis_key {:?}",
-            redis_key
-        );
-        return Ok(cached);
-    }
-    let score = get_score_from_redis(bucket_size, redis_key).await?;
-    crate::redis::mem_cache::SR_SCORE_CACHE.store(cache_key, score);
-    Ok(score)
+    crate::redis::mem_cache::SR_SCORE_CACHE
+        .get_or_load(&cache_key, || get_score_from_redis(bucket_size, redis_key))
+        .await
 }
 
 pub fn create_score_map(gateways: Vec<String>) -> GatewayScoreMap {
@@ -1370,30 +1361,27 @@ fn check_scheduled_outage_metadata(
 }
 
 async fn get_scheduled_outage(scheduled_outage_validation_duration: i64) -> Vec<GatewayOutage> {
-    const CACHE_KEY: &str = "gw_outages";
-    if let Some(cached) = GW_OUTAGE_CACHE.get(CACHE_KEY) {
-        return cached;
-    }
-    let current_time = OffsetDateTime::from(SystemTime::now());
-    let primitive_time = PrimitiveDateTime::new(current_time.date(), current_time.time());
-    let scheduled_outages = ETGO::getPotentialGwOutages(primitive_time).await;
-    let validated_outages: Vec<GatewayOutage> = scheduled_outages
-        .iter()
-        .filter(|&outage| {
-            validate_scheduled_outage(scheduled_outage_validation_duration, outage.clone())
+    GW_OUTAGE_CACHE
+        .get_or_load("gw_outages", || async {
+            let current_time = OffsetDateTime::from(SystemTime::now());
+            let primitive_time = PrimitiveDateTime::new(current_time.date(), current_time.time());
+            let scheduled_outages = ETGO::getPotentialGwOutages(primitive_time).await;
+            let validated_outages: Vec<GatewayOutage> = scheduled_outages
+                .iter()
+                .filter(|&outage| {
+                    validate_scheduled_outage(scheduled_outage_validation_duration, outage.clone())
+                })
+                .cloned()
+                .collect();
+            logger::debug!(
+                "Scheduled Outages filtered {:?} {:?}",
+                validated_outages.len(),
+                scheduled_outages.len()
+            );
+            Ok::<_, std::convert::Infallible>(validated_outages)
         })
-        .cloned()
-        .collect();
-    logger::debug!("scheduled Outages length: {:?}", scheduled_outages.len());
-    // if validated_outages.len() != scheduled_outages.len() {
-
-    logger::debug!(
-        "Scheduled Outages filtered {:?} {:?}",
-        validated_outages.len(),
-        scheduled_outages.len()
-    );
-    GW_OUTAGE_CACHE.store(CACHE_KEY.to_string(), validated_outages.clone());
-    validated_outages
+        .await
+        .unwrap_or_else(|never| match never {})
 }
 
 fn validate_scheduled_outage(

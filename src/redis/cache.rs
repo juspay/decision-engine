@@ -1,4 +1,4 @@
-use super::mem_cache::GLOBAL_CACHE;
+use super::mem_cache::{service_config_ttl_ms, TypedCache};
 use crate::app::get_tenant_app_state;
 use crate::logger;
 use crate::redis::feature::RedisDataStruct;
@@ -10,26 +10,23 @@ use serde::Deserialize;
 // Original Haskell type: KVDBName
 pub type KVDBName = String;
 
-async fn get_from_memory_cache(prefixed_key: &str) -> Result<String, String> {
-    match GLOBAL_CACHE.get::<String>(prefixed_key) {
-        Ok(value) => Ok(value),
-        Err(e) => Err(format!("Memory cache get failed: {}", e)),
-    }
+/// Service-config values this process read, by prefixed key. An empty value marks a key with none.
+static SERVICE_CONFIG_MEMORY: once_cell::sync::Lazy<TypedCache<String>> =
+    once_cell::sync::Lazy::new(|| TypedCache::new(service_config_ttl_ms(), 50_000));
+
+fn get_from_memory_cache(prefixed_key: &str) -> Option<String> {
+    SERVICE_CONFIG_MEMORY.get(prefixed_key)
 }
 
-async fn set_to_memory_cache(prefixed_key: &str, value: &str, ttl_seconds: Option<u64>) {
-    match GLOBAL_CACHE.store(prefixed_key.to_string(), value.to_string(), ttl_seconds) {
-        Ok(_) => {}
-        Err(e) => {
-            crate::logger::warn!(
-                tag = "memory_cache_write_failed",
-                action = "memory_cache_write_failed",
-                "Failed to write cache for key: {}, error: {:?}",
-                prefixed_key,
-                e
-            );
-        }
-    }
+/// Keeps a value a read found. Skipped when another request holds the cache: the next read finds
+/// it in Redis.
+fn set_to_memory_cache(prefixed_key: &str, value: &str) {
+    SERVICE_CONFIG_MEMORY.store(prefixed_key.to_string(), value.to_string());
+}
+
+/// Drops every service config this process holds.
+pub(crate) fn clear_service_config_memory() {
+    SERVICE_CONFIG_MEMORY.clear();
 }
 
 async fn get_from_redis_cache(prefixed_key: &str) -> Result<String, String> {
@@ -130,10 +127,9 @@ where
     let app_state = get_tenant_app_state().await;
     let prefixed_key = app_state.config.cache_config.add_prefix(&key);
     let ttl_seconds = app_state.config.cache_config.service_config_ttl;
-    let ttl_seconds_u64 = Some(ttl_seconds as u64);
 
-    match get_from_memory_cache(&prefixed_key).await {
-        Ok(cache_value) => {
+    match get_from_memory_cache(&prefixed_key) {
+        Some(cache_value) => {
             logger::debug!(
                 tag = "memory_cache",
                 action = "hit",
@@ -148,7 +144,7 @@ where
                 None => extractValue(cache_value),
             };
         }
-        Err(_) => {
+        None => {
             logger::debug!(
                 tag = "memory_cache",
                 action = "miss",
@@ -166,7 +162,7 @@ where
                 "Redis cache hit for key: {}",
                 key
             );
-            set_to_memory_cache(&prefixed_key, &redis_value, ttl_seconds_u64).await;
+            set_to_memory_cache(&prefixed_key, &redis_value);
             return match &decode_fn {
                 Some(func) => func(redis_value),
                 None => extractValue(redis_value),
@@ -182,7 +178,7 @@ where
                 "Redis negative cache hit for key: {}",
                 key
             );
-            set_to_memory_cache(&prefixed_key, "", ttl_seconds_u64).await;
+            set_to_memory_cache(&prefixed_key, "");
             return None;
         }
         _ => {
@@ -201,7 +197,7 @@ where
         Ok(Some(service_config)) => match service_config.value {
             Some(value) => {
                 fill_redis_cache(prefixed_key.clone(), value.clone(), ttl_seconds);
-                set_to_memory_cache(&prefixed_key, &value, ttl_seconds_u64).await;
+                set_to_memory_cache(&prefixed_key, &value);
 
                 match decode_fn {
                     Some(func) => func(value),
@@ -211,12 +207,12 @@ where
             None => {
                 // Only cache the negative result in memory, not Redis, so a subsequent
                 // SET in Redis can be picked up after the memory TTL expires.
-                set_to_memory_cache(&prefixed_key, "", ttl_seconds_u64).await;
+                set_to_memory_cache(&prefixed_key, "");
                 None
             }
         },
         Ok(None) => {
-            set_to_memory_cache(&prefixed_key, "", ttl_seconds_u64).await;
+            set_to_memory_cache(&prefixed_key, "");
             None
         }
         Err(_) => None,
@@ -241,10 +237,9 @@ where
                     let app_state = get_tenant_app_state().await;
                     let prefixed_key = app_state.config.cache_config.add_prefix(&key);
                     let ttl_seconds = app_state.config.cache_config.service_config_ttl;
-                    let ttl_seconds_u64 = Some(ttl_seconds as u64);
 
                     fill_redis_cache(prefixed_key.clone(), default_json.clone(), ttl_seconds);
-                    set_to_memory_cache(&prefixed_key, &default_json, ttl_seconds_u64).await;
+                    set_to_memory_cache(&prefixed_key, &default_json);
 
                     logger::debug!(
                         tag = "cache",
@@ -276,7 +271,7 @@ pub async fn write_through_service_config(key: String, value: &str) {
     let prefixed_key = app_state.config.cache_config.add_prefix(&key);
     let ttl = app_state.config.cache_config.service_config_ttl;
     set_to_redis_cache(&prefixed_key, value, ttl).await;
-    set_to_memory_cache(&prefixed_key, value, Some(ttl as u64)).await;
+    SERVICE_CONFIG_MEMORY.put(prefixed_key, value.to_string());
     super::invalidation::publish(super::invalidation::CacheKind::ServiceConfig(key)).await;
 }
 
@@ -287,7 +282,7 @@ pub async fn evict_service_config(key: String) {
     let prefixed_key = app_state.config.cache_config.add_prefix(&key);
     let ttl = app_state.config.cache_config.service_config_ttl;
     set_to_redis_cache(&prefixed_key, "", ttl).await;
-    set_to_memory_cache(&prefixed_key, "", Some(ttl as u64)).await;
+    SERVICE_CONFIG_MEMORY.put(prefixed_key, String::new());
     super::invalidation::publish(super::invalidation::CacheKind::ServiceConfig(key)).await;
 }
 
@@ -296,7 +291,7 @@ pub(crate) fn evict_service_config_from_memory(
     cache_config: &crate::config::CacheConfig,
     key: &str,
 ) {
-    let _ = GLOBAL_CACHE.remove(&cache_config.add_prefix(key));
+    SERVICE_CONFIG_MEMORY.remove(&cache_config.add_prefix(key));
 }
 
 pub fn extractValue<A>(value: String) -> Option<A>

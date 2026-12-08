@@ -29,7 +29,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .expect("Failed to fetch raw application secrets");
 
-    open_router::redis::mem_cache::init(global_config.mem_cache.clone());
+    open_router::redis::mem_cache::init(
+        global_config.mem_cache.clone(),
+        global_config.cache_config.service_config_ttl,
+    );
 
     log_startup_configuration(&global_config);
 

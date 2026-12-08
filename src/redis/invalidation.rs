@@ -251,9 +251,9 @@ fn flush(reason: FlushReason, clickhouse: &ClickHouseAnalyticsConfig) {
         "Invalidations may have been missed; dropping cached service configs, merchant accounts and routing rules, and rebuilding cost models"
     );
 
-    if let Err(error) = crate::redis::mem_cache::GLOBAL_CACHE.clear() {
-        logger::error!(tag = "cache_invalidation", error = %error, "Failed to clear the in-memory cache");
-    }
+    crate::redis::cache::clear_service_config_memory();
+    crate::types::merchant::merchant_account::clear_cached();
+    crate::merchant_config_util::clear_cached_payment_flows();
     crate::euclid::handlers::routing_rules::clear_cached_routing_algorithms();
 
     if COST_REBUILD_QUEUED.swap(true, Ordering::AcqRel) {
