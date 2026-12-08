@@ -6,7 +6,7 @@ use crate::analytics::clickhouse::common::STATIC_ROUTING_APPROACH;
 use crate::analytics::payload::{current_response_snapshot, masked_payload, omitted_payload};
 use crate::analytics::{
     serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-    FlowType,
+    EventScope, FlowType,
 };
 use crate::custom_extractors::{Json, RequestIds};
 use crate::decider::gatewaydecider::flow_new::{
@@ -330,8 +330,6 @@ pub(crate) async fn evaluate(
         ..ids
     };
     let request_id = ids.request_id.clone().unwrap_or_default();
-    let global_request_id = ids.global_request_id.clone();
-    let trace_id = ids.trace_id.clone();
 
     let merchant_id = dynamic_routing_request
         .as_ref()
@@ -356,22 +354,23 @@ pub(crate) async fn evaluate(
     if let Some(value) = payment_id.as_deref().filter(|value| !value.is_empty()) {
         span.record("payment_id", value);
     }
+    let scope = EventScope {
+        merchant_id: merchant_id.clone(),
+        payment_id: payment_id.clone(),
+        ..EventScope::new(&ids)
+    };
     let auth_type = dynamic_routing_request
         .as_ref()
         .and_then(|request| request.auth_type());
 
     DomainAnalyticsEvent {
-        merchant_id: merchant_id.clone(),
-        payment_id: payment_id.clone(),
-        request_id: Some(request_id.clone()),
-        global_request_id: global_request_id.clone(),
-        trace_id: trace_id.clone(),
         auth_type: auth_type.clone(),
         ..DomainAnalyticsEvent::request_hit(
             AnalyticsFlowContext::new(ApiFlow::DynamicRouting, FlowType::RoutingHybridRequestHit),
             route,
         )
     }
+    .in_scope(&scope)
     .emit();
 
     let is_empty_request = static_routing_request.is_none() && dynamic_routing_request.is_none();
@@ -668,11 +667,6 @@ pub(crate) async fn evaluate(
         .unwrap_or_default();
     let record_failure = |error_code: String, error_message: String, error: serde_json::Value| {
         DomainAnalyticsEvent {
-            merchant_id: merchant_id.clone(),
-            payment_id: payment_id.clone(),
-            request_id: Some(request_id.clone()),
-            global_request_id: global_request_id.clone(),
-            trace_id: trace_id.clone(),
             details: serialize_details(&HybridRoutingFailureDetail {
                 request: &recorded_request,
                 api_request: decide_request.as_ref(),
@@ -687,6 +681,7 @@ pub(crate) async fn evaluate(
                 error_message,
             )
         }
+        .in_scope(&scope)
         .emit();
     };
 
@@ -701,7 +696,6 @@ pub(crate) async fn evaluate(
                 .map(|_| current_response_snapshot().unwrap_or_else(omitted_payload));
             crate::logger::debug!(decision_engine_success_response = ?analytics_record);
             DomainAnalyticsEvent {
-                merchant_id: merchant_id.clone(),
                 routing_approach: Some(summary.routing_approach.clone()),
                 gateway: summary.decided_gateway.clone(),
                 status: Some("success".to_string()),
@@ -714,10 +708,6 @@ pub(crate) async fn evaluate(
                     score_context: summary.score_context.as_ref(),
                     selection_reason: &summary,
                 }),
-                payment_id: payment_id.clone(),
-                request_id: Some(request_id.clone()),
-                global_request_id: global_request_id.clone(),
-                trace_id: trace_id.clone(),
                 event_stage: Some(routed_stage.to_string()),
                 payment_method_type: payment_method_type.clone(),
                 payment_method: payment_method.clone(),
@@ -733,6 +723,7 @@ pub(crate) async fn evaluate(
                     route,
                 )
             }
+            .in_scope(&scope)
             .emit_decision();
             Ok(api_response.unwrap_or_else(|| {
                 crate::custom_extractors::json_response_with_masked(

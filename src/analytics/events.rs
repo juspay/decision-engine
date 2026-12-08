@@ -95,6 +95,20 @@ impl DomainAnalyticsEvent {
         }
     }
 
+    /// Fills each ID the event leaves empty from `scope`.
+    pub fn in_scope(self, scope: &EventScope) -> Self {
+        Self {
+            merchant_id: self.merchant_id.or_else(|| scope.merchant_id.clone()),
+            payment_id: self.payment_id.or_else(|| scope.payment_id.clone()),
+            request_id: self.request_id.or_else(|| scope.request_id.clone()),
+            global_request_id: self
+                .global_request_id
+                .or_else(|| scope.global_request_id.clone()),
+            trace_id: self.trace_id.or_else(|| scope.trace_id.clone()),
+            ..self
+        }
+    }
+
     /// A request that reached its handler.
     pub fn request_hit(flow: AnalyticsFlowContext, route: AnalyticsRoute) -> Self {
         Self {
@@ -315,5 +329,72 @@ mod tests {
         let parsed = Uuid::parse_str(&event_id).expect("event id should be a valid uuid");
 
         assert_eq!(parsed.get_version(), Some(Version::SortRand));
+    }
+}
+
+/// The IDs every analytics event of one request carries: the request's own from its headers, and
+/// its merchant and payment once the body names them.
+#[derive(Debug, Clone, Default)]
+pub struct EventScope {
+    pub merchant_id: Option<String>,
+    pub payment_id: Option<String>,
+    pub request_id: Option<String>,
+    pub global_request_id: Option<String>,
+    pub trace_id: Option<String>,
+}
+
+impl EventScope {
+    pub fn new(ids: &crate::custom_extractors::RequestIds) -> Self {
+        Self {
+            request_id: ids.request_id.clone(),
+            global_request_id: ids.global_request_id.clone(),
+            trace_id: ids.trace_id.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_merchant(&self, merchant_id: &str) -> Self {
+        Self {
+            merchant_id: Some(merchant_id.to_string()),
+            ..self.clone()
+        }
+    }
+
+    pub fn for_payment(&self, merchant_id: &str, payment_id: &str) -> Self {
+        Self {
+            payment_id: Some(payment_id.to_string()),
+            ..self.for_merchant(merchant_id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod event_scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_fills_only_the_ids_an_event_leaves_empty() {
+        let scope = EventScope {
+            request_id: Some("req".to_string()),
+            trace_id: Some("trace".to_string()),
+            ..EventScope::default()
+        }
+        .for_payment("merchant", "payment");
+        let event = DomainAnalyticsEvent {
+            request_id: Some("own".to_string()),
+            ..DomainAnalyticsEvent::new(
+                AnalyticsFlowContext::new(
+                    ApiFlow::DynamicRouting,
+                    FlowType::DecideGatewayRequestHit,
+                ),
+                AnalyticsRoute::DecideGateway,
+            )
+        }
+        .in_scope(&scope);
+        assert_eq!(event.merchant_id.as_deref(), Some("merchant"));
+        assert_eq!(event.payment_id.as_deref(), Some("payment"));
+        assert_eq!(event.request_id.as_deref(), Some("own"));
+        assert_eq!(event.trace_id.as_deref(), Some("trace"));
+        assert_eq!(event.global_request_id, None);
     }
 }

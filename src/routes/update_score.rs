@@ -1,7 +1,7 @@
 use crate::analytics::payload::{masked_payload, omitted_payload};
 use crate::analytics::{
     serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-    FlowType,
+    EventScope, FlowType,
 };
 use crate::custom_extractors::{RequestIds, ScopedJson, ScopedJsonRejection};
 use crate::decider::gatewaydecider::types::{ErrorResponse, UnifiedError};
@@ -52,8 +52,7 @@ pub async fn update_score(
 ) -> Result<&'static str, ErrorResponse> {
     let ids = RequestIds::from_headers(&headers);
     let x_request_id = ids.request_id.as_deref().unwrap_or("unknown");
-    let global_request_id = ids.global_request_id.clone();
-    let trace_id = ids.trace_id.clone();
+    let scope = EventScope::new(&ids);
     let log = IncomingApiLog::start(
         &uri,
         &headers,
@@ -72,8 +71,6 @@ pub async fn update_score(
             let error_response = e.into_error_response();
 
             DomainAnalyticsEvent {
-                global_request_id: global_request_id.clone(),
-                trace_id: trace_id.clone(),
                 details: serialize_details(&UpdateScoreReadFailureDetail {
                     request_id: x_request_id,
                     query_params: log.query_params(),
@@ -89,6 +86,7 @@ pub async fn update_score(
                     error_response.error_message.clone(),
                 )
             }
+            .in_scope(&scope)
             .emit();
 
             log.error(
@@ -107,6 +105,7 @@ pub async fn update_score(
             let merchant_id = payload.txn_detail.merchantId.clone();
             let merchant_id_txt = crate::types::merchant::id::merchant_id_to_text(merchant_id);
             tracing::Span::current().record("merchant_id", merchant_id_txt.clone());
+            let scope = scope.for_payment(&merchant_id_txt, &payload.txn_detail.txnUuid);
             if payload.txn_detail.gateway.is_none() {
                 let error_response = ErrorResponse::new(
                     "400",
@@ -120,9 +119,6 @@ pub async fn update_score(
                 );
 
                 DomainAnalyticsEvent {
-                    merchant_id: Some(merchant_id_txt.clone()),
-                    global_request_id: global_request_id.clone(),
-                    trace_id: trace_id.clone(),
                     details: serialize_details(&UpdateScoreValidationFailureDetail {
                         request_id: x_request_id,
                         reason: "gateway_missing",
@@ -138,6 +134,7 @@ pub async fn update_score(
                         error_response.error_message.clone(),
                     )
                 }
+                .in_scope(&scope)
                 .emit();
 
                 log.error(

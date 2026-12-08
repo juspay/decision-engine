@@ -5,7 +5,7 @@ use crate::euclid::types::ExperimentEndpoint;
 use crate::{
     analytics::{
         serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-        FlowType,
+        EventScope, FlowType,
     },
     decider::gatewaydecider::{
         flow_new::decider_full_payload_hs_function,
@@ -101,24 +101,19 @@ impl IntoResponse for DecidedGateway {
 /// read and parse-failure reporting that only an HTTP entry point can do.
 pub(crate) async fn run_decider_with_analytics(
     payload: DomainDeciderRequestForApiCallV2,
-    x_request_id: &str,
-    global_request_id: Option<String>,
-    trace_id: Option<String>,
+    scope: &EventScope,
     cpu_start: Instant,
 ) -> Result<DecidedGateway, ErrorResponse> {
+    let scope = scope.for_payment(&payload.merchant_id, payload.payment_id());
     let auth_type = payload.auth_type();
     DomainAnalyticsEvent {
-        merchant_id: Some(payload.merchant_id.clone()),
-        payment_id: Some(payload.payment_id().to_string()),
-        request_id: Some(x_request_id.to_string()),
-        global_request_id: global_request_id.clone(),
-        trace_id: trace_id.clone(),
         auth_type: auth_type.clone(),
         ..DomainAnalyticsEvent::request_hit(
             AnalyticsFlowContext::new(ApiFlow::DynamicRouting, FlowType::DecideGatewayRequestHit),
             AnalyticsRoute::DecideGateway,
         )
     }
+    .in_scope(&scope)
     .emit();
 
     match decider_full_payload_hs_function(
@@ -133,7 +128,6 @@ pub(crate) async fn run_decider_with_analytics(
             let (payment_method, payment_method_type) = payload.instrument().analytics_columns();
 
             DomainAnalyticsEvent {
-                merchant_id: Some(payload.merchant_id.clone()),
                 routing_approach: Some(routing_approach),
                 gateway: Some(decided_gateway.decided_gateway.clone()),
                 status: Some("success".to_string()),
@@ -152,10 +146,6 @@ pub(crate) async fn run_decider_with_analytics(
                         reset_approach: &decided_gateway.reset_approach,
                     },
                 }),
-                payment_id: Some(payload.payment_id().to_string()),
-                request_id: Some(x_request_id.to_string()),
-                global_request_id,
-                trace_id,
                 event_stage: Some("gateway_decided".to_string()),
                 payment_method_type,
                 payment_method,
@@ -171,6 +161,7 @@ pub(crate) async fn run_decider_with_analytics(
                     AnalyticsRoute::DecideGateway,
                 )
             }
+            .in_scope(&scope)
             .emit_decision();
             Ok(decided_gateway)
         }
@@ -181,14 +172,9 @@ pub(crate) async fn run_decider_with_analytics(
                 e.routing_approach.as_ref(),
             );
             DomainAnalyticsEvent {
-                merchant_id: Some(payload.merchant_id.clone()),
-                payment_id: Some(payload.payment_id().to_string()),
-                request_id: Some(x_request_id.to_string()),
-                global_request_id,
-                trace_id,
                 routing_approach,
                 details: serialize_details(&DecideGatewayFailureDetail {
-                    request_id: x_request_id,
+                    request_id: scope.request_id.as_deref().unwrap_or_default(),
                     request: &payload,
                     routing_approach: e.routing_approach.as_ref(),
                     response: &e,
@@ -205,6 +191,7 @@ pub(crate) async fn run_decider_with_analytics(
                     e.error_message.clone(),
                 )
             }
+            .in_scope(&scope)
             .emit();
             Err(e)
         }
@@ -218,12 +205,16 @@ pub async fn decide_gateway(
 ) -> Result<DecidedGateway, ErrorResponse> {
     let cpu_start = Instant::now();
 
-    let RequestIds {
-        request_id,
-        global_request_id,
-        trace_id,
-    } = RequestIds::from_headers(&headers);
-    let x_request_id = request_id.unwrap_or_else(|| "unknown".to_string());
+    let ids = RequestIds::from_headers(&headers);
+    let x_request_id = ids
+        .request_id
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
+    // An absent x-request-id is recorded as "unknown".
+    let scope = EventScope {
+        request_id: Some(x_request_id.clone()),
+        ..EventScope::new(&ids)
+    };
     // Mask values by default and consolidate header diagnostics into one event.
     logger::debug!(
         tag = "DecideGateway",
@@ -250,9 +241,6 @@ pub async fn decide_gateway(
             let analytics_stage = e.analytics_stage().to_string();
             let error_response = e.into_error_response();
             DomainAnalyticsEvent {
-                request_id: Some(x_request_id.clone()),
-                global_request_id: global_request_id.clone(),
-                trace_id: trace_id.clone(),
                 details: serialize_details(&DecideGatewayReadFailureDetail {
                     request_id: &x_request_id,
                     response: &error_response,
@@ -268,6 +256,7 @@ pub async fn decide_gateway(
                     error_message.to_string(),
                 )
             }
+            .in_scope(&scope)
             .emit();
             return Err(error_response);
         }
@@ -291,20 +280,10 @@ pub async fn decide_gateway(
             if !payload.payment_id().is_empty() {
                 span.record("payment_id", payload.payment_id());
             }
-            run_decider_with_analytics(
-                payload,
-                &x_request_id,
-                global_request_id,
-                trace_id,
-                cpu_start,
-            )
-            .await
+            run_decider_with_analytics(payload, &scope, cpu_start).await
         }
         Err(error_response) => {
             DomainAnalyticsEvent {
-                request_id: Some(x_request_id.clone()),
-                global_request_id,
-                trace_id,
                 details: serialize_details(&DecideGatewayParseFailureDetail {
                     request_id: &x_request_id,
                     raw_request: masking::Secret::new(String::from_utf8_lossy(&body).into_owned()),
@@ -321,6 +300,7 @@ pub async fn decide_gateway(
                     error_response.error_message.clone(),
                 )
             }
+            .in_scope(&scope)
             .emit();
             Err(error_response)
         }

@@ -37,11 +37,8 @@ fn record_rule_config_event<Request: Serialize, Response: Serialize>(
     (request, response): (&Request, &Response),
     event_stage: &str,
 ) {
+    let scope = crate::analytics::EventScope::new(&ids).for_merchant(merchant.as_str());
     crate::analytics::DomainAnalyticsEvent {
-        merchant_id: Some(merchant.as_str().to_string()),
-        request_id: ids.request_id,
-        global_request_id: ids.global_request_id,
-        trace_id: ids.trace_id,
         status: Some("success".to_string()),
         details: crate::analytics::serialize_details(&RuleConfigAnalyticsDetails {
             request,
@@ -56,6 +53,7 @@ fn record_rule_config_event<Request: Serialize, Response: Serialize>(
             route,
         )
     }
+    .in_scope(&scope)
     .emit();
 }
 
