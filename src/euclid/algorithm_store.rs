@@ -118,9 +118,8 @@ pub async fn replace_definition_if_unchanged(
     algorithm_data: String,
     modified_at: PrimitiveDateTime,
 ) -> StoreResult<bool> {
-    let conn = db.get_conn().await.map_err(Report::new)?;
-    generics::generic_update_if_present::<<RoutingAlgorithm as HasTable>::Table, _, _>(
-        &conn,
+    RoutingAlgorithm::update_where(
+        db,
         dsl::id
             .eq(id.to_string())
             .and(dsl::created_by.eq(merchant.as_str().to_string()))
@@ -136,9 +135,8 @@ pub async fn replace_definition_if_unchanged(
 
 /// Delete the merchant's algorithm. Deleting one the merchant does not own deletes nothing.
 pub async fn delete(db: &Storage, merchant: &AuthorizedMerchant, id: &str) -> StoreResult<()> {
-    let conn = db.get_conn().await.map_err(Report::new)?;
-    generics::generic_delete::<<RoutingAlgorithm as HasTable>::Table, _>(
-        &conn,
+    RoutingAlgorithm::delete_where(
+        db,
         dsl::id
             .eq(id.to_string())
             .and(dsl::created_by.eq(merchant.as_str().to_string())),
@@ -197,13 +195,8 @@ pub async fn repoint_slot(
     slot: &str,
     algorithm: &RoutingAlgorithm,
 ) -> StoreResult<()> {
-    let conn = db.get_conn().await.map_err(Report::new)?;
-    generics::generic_update_if_present::<
-        <RoutingAlgorithmMapper as HasTable>::Table,
-        RoutingAlgorithmMapperUpdate,
-        _,
-    >(
-        &conn,
+    RoutingAlgorithmMapper::update_where(
+        db,
         mapper_dsl::created_by
             .eq(merchant.as_str().to_string())
             .and(mapper_dsl::algorithm_for.eq(slot.to_string())),
@@ -223,7 +216,7 @@ pub async fn occupy_slot(
     slot: &str,
     algorithm: &RoutingAlgorithm,
 ) -> StoreResult<()> {
-    generics::generic_insert(
+    RoutingAlgorithmMapper::insert(
         db,
         RoutingAlgorithmMapperNew::new(
             merchant.as_str().to_string(),
@@ -241,9 +234,8 @@ pub async fn vacate(
     merchant: &AuthorizedMerchant,
     mapping: &RoutingAlgorithmMapper,
 ) -> StoreResult<()> {
-    let conn = db.get_conn().await.map_err(Report::new)?;
-    generics::generic_delete::<<RoutingAlgorithmMapper as HasTable>::Table, _>(
-        &conn,
+    RoutingAlgorithmMapper::delete_where(
+        db,
         mapper_dsl::id
             .eq(mapping.id)
             .and(mapper_dsl::created_by.eq(merchant.as_str().to_string())),
@@ -261,9 +253,8 @@ pub async fn vacate_slot_holding(
     slot: &str,
     algorithm_id: &str,
 ) -> StoreResult<bool> {
-    let conn = db.get_conn().await.map_err(Report::new)?;
-    match generics::generic_delete::<<RoutingAlgorithmMapper as HasTable>::Table, _>(
-        &conn,
+    match RoutingAlgorithmMapper::delete_where(
+        db,
         mapper_dsl::created_by
             .eq(merchant.as_str().to_string())
             .and(mapper_dsl::algorithm_for.eq(slot.to_string()))

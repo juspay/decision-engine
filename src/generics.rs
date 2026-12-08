@@ -343,6 +343,66 @@ pub trait Repository: HasTable + Sized + Send + 'static {
     {
         generic_find_one_optional::<Self::Table, P, Self>(storage, predicate)
     }
+
+    /// Adds `values` as new rows.
+    fn insert<V>(
+        storage: &Storage,
+        values: V,
+    ) -> impl std::future::Future<Output = Result<usize, Report<MeshError>>> + Send
+    where
+        Self::Table: HasTable<Table = Self::Table> + Table + Debug,
+        V: Debug + Insertable<Self::Table> + Send,
+        <Self::Table as QuerySource>::FromClause: QueryFragment<Db> + Debug,
+        <V as Insertable<Self::Table>>::Values:
+            CanInsertInSingleQuery<Db> + QueryFragment<Db> + Send + 'static,
+        InsertStatement<Self::Table, <V as Insertable<Self::Table>>::Values>:
+            AsQuery + ExecuteDsl<DbConnection, Db> + Send,
+    {
+        generic_insert::<Self::Table, V>(storage, values)
+    }
+
+    /// Sets `values` on every row matching `predicate`; how many rows changed, 0 when none match.
+    fn update_where<P, V>(
+        storage: &Storage,
+        predicate: P,
+        values: V,
+    ) -> impl std::future::Future<Output = Result<usize, Report<MeshError>>> + Send
+    where
+        Self::Table: FilterDsl<P> + HasTable<Table = Self::Table> + Table + 'static,
+        V: AsChangeset<Target = <Filter<Self::Table, P> as HasTable>::Table> + Debug + Send,
+        Filter<Self::Table, P>: IntoUpdateTarget,
+        UpdateStatement<
+            <Filter<Self::Table, P> as HasTable>::Table,
+            <Filter<Self::Table, P> as IntoUpdateTarget>::WhereClause,
+            <V as AsChangeset>::Changeset,
+        >: AsQuery + QueryFragment<Db> + QueryId + Send + 'static,
+        P: Send,
+    {
+        async move {
+            let conn = storage.get_conn().await.map_err(Report::new)?;
+            generic_update_if_present::<Self::Table, V, P>(&conn, predicate, values).await
+        }
+    }
+
+    /// Deletes every row matching `predicate`; [`MeshError::NoRowstoDelete`] when none match.
+    fn delete_where<P>(
+        storage: &Storage,
+        predicate: P,
+    ) -> impl std::future::Future<Output = StorageResult<usize>> + Send
+    where
+        Self::Table: FilterDsl<P> + HasTable<Table = Self::Table> + Table + 'static,
+        Filter<Self::Table, P>: IntoUpdateTarget,
+        DeleteStatement<
+            <Filter<Self::Table, P> as HasTable>::Table,
+            <Filter<Self::Table, P> as IntoUpdateTarget>::WhereClause,
+        >: AsQuery + QueryFragment<Db> + QueryId + Send + 'static,
+        P: Send,
+    {
+        async move {
+            let conn = storage.get_conn().await?;
+            generic_delete::<Self::Table, P>(&conn, predicate).await
+        }
+    }
 }
 
 impl<R: HasTable + Sized + Send + 'static> Repository for R {}
