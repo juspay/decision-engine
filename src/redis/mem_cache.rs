@@ -1,5 +1,6 @@
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -99,10 +100,16 @@ impl SrScoreCache {
 //     same reason.
 //   - Bounded by `max_size` with expired-first eviction (falls back to
 //     arbitrary eviction only when no expired entry exists).
+//   - `remove` and `clear` take the lock even under contention: an
+//     invalidation must never be skipped. Each one advances a generation, and
+//     `store_unless_invalidated` drops a value read before it, so a read that
+//     raced an invalidation cannot put the stale value back.
 pub struct TypedCache<T: Clone + Send + Sync> {
     data: std::sync::Mutex<HashMap<String, (Arc<T>, Instant)>>,
     ttl: Duration,
     max_size: usize,
+    /// Advanced, under the lock, by every `remove` and `clear`.
+    generation: AtomicU64,
 }
 
 impl<T: Clone + Send + Sync> TypedCache<T> {
@@ -111,7 +118,41 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
             data: std::sync::Mutex::new(HashMap::new()),
             ttl: Duration::from_millis(ttl_ms),
             max_size,
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// The invalidation generation; take it before reading the source of a value that
+    /// `store_unless_invalidated` will store.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Stores a value read from its source after `generation` was taken, unless an entry was
+    /// removed or the cache cleared since: that value may predate the invalidation.
+    pub fn store_unless_invalidated(&self, key: String, value: T, generation: u64) {
+        self.store_if(key, value, |current| current == generation);
+    }
+
+    /// Drops `key`, waiting for the lock if it is held.
+    pub fn remove(&self, key: &str) {
+        let mut data = self.lock();
+        data.remove(key);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Drops every entry, waiting for the lock if it is held.
+    pub fn clear(&self) {
+        let mut data = self.lock();
+        data.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Arc<T>, Instant)>> {
+        // The map stays consistent if a holder panicked: every update is a single insert or remove.
+        self.data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the cached value if present and within TTL.
@@ -134,10 +175,17 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
     /// Silently skips on lock contention or when at capacity
     /// with no expired entries to evict.
     pub fn store(&self, key: String, value: T) {
+        self.store_if(key, value, |_| true);
+    }
+
+    fn store_if(&self, key: String, value: T, generation_ok: impl FnOnce(u64) -> bool) {
         let arc = Arc::new(value); // heap allocation before the lock
         let Ok(mut data) = self.data.try_lock() else {
             return;
         };
+        if !generation_ok(self.generation.load(Ordering::Acquire)) {
+            return;
+        }
         if data.len() >= self.max_size {
             let ttl = self.ttl;
             let evict_key = data
@@ -318,5 +366,59 @@ impl Registry {
             .map_err(|e| format!("Write lock error: {}", e))?;
         data.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod typed_cache_tests {
+    use super::TypedCache;
+
+    #[test]
+    fn a_stored_value_is_served_until_removed() {
+        let cache = TypedCache::new(60_000, 10);
+        cache.store("k".to_string(), 1);
+        assert_eq!(cache.get("k"), Some(1));
+        cache.remove("k");
+        assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn clear_drops_every_entry() {
+        let cache = TypedCache::new(60_000, 10);
+        cache.store("a".to_string(), 1);
+        cache.store("b".to_string(), 2);
+        cache.clear();
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.get("b"), None);
+    }
+
+    #[test]
+    fn a_value_read_before_an_invalidation_is_not_stored() {
+        let cache = TypedCache::new(60_000, 10);
+        let before_remove = cache.generation();
+        cache.remove("k");
+        cache.store_unless_invalidated("k".to_string(), 1, before_remove);
+        assert_eq!(cache.get("k"), None);
+
+        let before_clear = cache.generation();
+        cache.clear();
+        cache.store_unless_invalidated("k".to_string(), 2, before_clear);
+        assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn a_value_read_after_the_last_invalidation_is_stored() {
+        let cache = TypedCache::new(60_000, 10);
+        cache.remove("k");
+        let generation = cache.generation();
+        cache.store_unless_invalidated("k".to_string(), 3, generation);
+        assert_eq!(cache.get("k"), Some(3));
+    }
+
+    #[test]
+    fn an_entry_expires_after_its_ttl() {
+        let cache = TypedCache::new(0, 10);
+        cache.store("k".to_string(), 1);
+        assert_eq!(cache.get("k"), None);
     }
 }

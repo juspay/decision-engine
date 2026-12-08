@@ -1144,6 +1144,18 @@ pub struct MemCacheConfig {
     /// Hyperswitch cards-info answer per BIN, in milliseconds (default: 3 600 000 = 1h).
     #[serde(default = "MemCacheConfig::default_card_info_ttl_ms")]
     pub card_info_ttl_ms: u64,
+    /// Token-BIN to card-BIN resolution per BIN, including "not a token BIN", in milliseconds
+    /// (default: 300 000 = 5 min).
+    #[serde(default = "MemCacheConfig::default_token_bin_ttl_ms")]
+    pub token_bin_ttl_ms: u64,
+    /// A merchant's active routing rule and experiment, in milliseconds (default: 30 000 = 30s).
+    /// Every change drops them on all pods at once; the TTL bounds an invalidation that is lost.
+    #[serde(default = "MemCacheConfig::default_routing_algorithm_ttl_ms")]
+    pub routing_algorithm_ttl_ms: u64,
+    /// A profile's connector eligibility snapshot, in milliseconds (default: 30 000 = 30s).
+    /// Replacing the snapshot drops it on all pods at once; the TTL bounds a lost invalidation.
+    #[serde(default = "MemCacheConfig::default_connector_eligibility_ttl_ms")]
+    pub connector_eligibility_ttl_ms: u64,
 }
 
 impl MemCacheConfig {
@@ -1159,6 +1171,15 @@ impl MemCacheConfig {
     fn default_card_info_ttl_ms() -> u64 {
         3_600_000
     }
+    fn default_token_bin_ttl_ms() -> u64 {
+        300_000
+    }
+    fn default_routing_algorithm_ttl_ms() -> u64 {
+        30_000
+    }
+    fn default_connector_eligibility_ttl_ms() -> u64 {
+        30_000
+    }
 }
 
 impl Default for MemCacheConfig {
@@ -1168,6 +1189,9 @@ impl Default for MemCacheConfig {
             gw_outage_ttl_ms: Self::default_gw_outage_ttl_ms(),
             payment_flow_ttl_ms: Self::default_payment_flow_ttl_ms(),
             card_info_ttl_ms: Self::default_card_info_ttl_ms(),
+            token_bin_ttl_ms: Self::default_token_bin_ttl_ms(),
+            routing_algorithm_ttl_ms: Self::default_routing_algorithm_ttl_ms(),
+            connector_eligibility_ttl_ms: Self::default_connector_eligibility_ttl_ms(),
         }
     }
 }

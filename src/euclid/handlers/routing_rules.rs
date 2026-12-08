@@ -26,10 +26,12 @@ use crate::euclid::{
     errors::EuclidErrors, errors::ValidationErrorDetails, types::RoutingAlgorithmMapper,
 };
 use crate::generics::MeshError;
+use crate::redis::mem_cache::{mem_cache_config, TypedCache};
 use crate::{euclid::types::RoutingAlgorithm, logger};
 use axum::response::IntoResponse;
 use diesel::{associations::HasTable, BoolExpressionMethods, ExpressionMethods};
 use error_stack::ResultExt;
+use once_cell::sync::Lazy;
 
 use crate::app::get_tenant_app_state;
 
@@ -48,6 +50,44 @@ use crate::error::ContainerError;
 // TTL  : cache_config.service_config_ttl (default 300s)
 
 const ROUTING_ALGO_CACHE_PREFIX: &str = "DE_routing_algo_eval:";
+
+// ── In-process copy ───────────────────────────────────────────────────────────
+//
+// Each pod keeps what it last read from the Redis entries above (or the database behind them)
+// under the same keys, for `[mem_cache] routing_algorithm_ttl_ms`, so an evaluate reads no Redis.
+// Every write path drops a merchant's entries on this pod and, over the invalidation channel, on
+// every other pod; a pod that may have missed a message drops them all. The TTL bounds a lost one.
+
+static ACTIVE_ALGORITHM_MEMORY: Lazy<TypedCache<CachedRoutingAlgorithm>> =
+    Lazy::new(|| TypedCache::new(mem_cache_config().routing_algorithm_ttl_ms, 10_000));
+
+static EXPERIMENT_SLOT_MEMORY: Lazy<TypedCache<Option<CachedRoutingAlgorithm>>> =
+    Lazy::new(|| TypedCache::new(mem_cache_config().routing_algorithm_ttl_ms, 10_000));
+
+/// Drop this pod's copies of a merchant's active rules and experiments.
+pub(crate) fn evict_cached_routing_algorithms(merchant_id: &str) {
+    for algorithm_for in ALGORITHM_FOR_VALUES {
+        ACTIVE_ALGORITHM_MEMORY.remove(&routing_algo_cache_key(merchant_id, Some(algorithm_for)));
+        EXPERIMENT_SLOT_MEMORY.remove(&experiment_cache_key(merchant_id, algorithm_for));
+    }
+    ACTIVE_ALGORITHM_MEMORY.remove(&routing_algo_cache_key(merchant_id, None));
+}
+
+/// Drop this pod's copies of every merchant's active rules and experiments.
+pub(crate) fn clear_cached_routing_algorithms() {
+    ACTIVE_ALGORITHM_MEMORY.clear();
+    EXPERIMENT_SLOT_MEMORY.clear();
+}
+
+/// Drop a merchant's active rules and experiments from this pod's memory and every other pod's.
+/// Called after the Redis entries are written or deleted, so the next read finds the new state.
+async fn forget_routing_algorithms(merchant_id: &str) {
+    evict_cached_routing_algorithms(merchant_id);
+    crate::redis::invalidation::publish(crate::redis::invalidation::CacheKind::RoutingAlgorithm(
+        merchant_id.to_string(),
+    ))
+    .await;
+}
 
 /// Kept in sync with AlgorithmType (enforced by the test below).
 const ALGORITHM_FOR_VALUES: [&str; 4] = [
@@ -154,6 +194,7 @@ async fn cache_activated_algorithm(
     } else {
         cache_routing_algorithm(state, merchant_id, algorithm).await;
     }
+    forget_routing_algorithms(merchant_id).await;
 }
 
 /// The experiment active in the experiment slot for `algorithm_for`, if any: Redis first, then the
@@ -164,12 +205,8 @@ async fn resolve_slot_experiment(
     algorithm_for: &str,
 ) -> Result<Option<RoutingAlgorithm>, ContainerError<EuclidErrors>> {
     let key = experiment_cache_key(merchant_id, algorithm_for);
-    if let Ok(cached) = state
-        .redis_conn
-        .get_key::<CachedExperimentSlot>(&key, "CachedExperimentSlot")
-        .await
-    {
-        return Ok(cached.experiment.map(|experiment| RoutingAlgorithm {
+    let from_cache = |experiment: Option<CachedRoutingAlgorithm>| {
+        experiment.map(|experiment| RoutingAlgorithm {
             id: experiment.id,
             created_by: merchant_id.to_string(),
             name: String::new(),
@@ -179,7 +216,19 @@ async fn resolve_slot_experiment(
             algorithm_for: algorithm_for.to_string(),
             created_at: time::PrimitiveDateTime::MIN,
             modified_at: time::PrimitiveDateTime::MIN,
-        }));
+        })
+    };
+    if let Some(experiment) = EXPERIMENT_SLOT_MEMORY.get(&key) {
+        return Ok(from_cache(experiment));
+    }
+    let generation = EXPERIMENT_SLOT_MEMORY.generation();
+    if let Ok(cached) = state
+        .redis_conn
+        .get_key::<CachedExperimentSlot>(&key, "CachedExperimentSlot")
+        .await
+    {
+        EXPERIMENT_SLOT_MEMORY.store_unless_invalidated(key, cached.experiment.clone(), generation);
+        return Ok(from_cache(cached.experiment));
     }
 
     let mapping = RoutingAlgorithmMapper::find_optional(
@@ -199,6 +248,14 @@ async fn resolve_slot_experiment(
         None => None,
     };
     cache_experiment_slot(state, merchant_id, algorithm_for, experiment.as_ref()).await;
+    EXPERIMENT_SLOT_MEMORY.store_unless_invalidated(
+        key,
+        experiment.as_ref().map(|algorithm| CachedRoutingAlgorithm {
+            id: algorithm.id.clone(),
+            algorithm_data: algorithm.algorithm_data.clone(),
+        }),
+        generation,
+    );
     Ok(experiment)
 }
 
@@ -257,7 +314,7 @@ async fn experiment_covering_payment(
         .then_some((experiment, data))
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedRoutingAlgorithm {
     id: String,
     algorithm_data: String,
@@ -318,6 +375,7 @@ async fn invalidate_routing_algorithm_cache(state: &crate::app::TenantAppState, 
             logger::warn!(error = ?e, merchant_id = %merchant_id, cache_key = %key, "Failed to invalidate routing algorithm cache");
         }
     }
+    forget_routing_algorithms(merchant_id).await;
 }
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -836,6 +894,22 @@ async fn resolve_active_algorithm(
     algorithm_for: Option<&str>,
 ) -> Result<RoutingAlgorithm, ContainerError<EuclidErrors>> {
     let cache_key = routing_algo_cache_key(created_by, algorithm_for);
+    let from_cache = |cached: CachedRoutingAlgorithm| RoutingAlgorithm {
+        id: cached.id,
+        created_by: created_by.to_string(),
+        name: String::new(),
+        description: String::new(),
+        metadata: None,
+        algorithm_data: cached.algorithm_data,
+        algorithm_for: String::new(),
+        created_at: time::PrimitiveDateTime::MIN,
+        modified_at: time::PrimitiveDateTime::MIN,
+    };
+
+    if let Some(cached) = ACTIVE_ALGORITHM_MEMORY.get(&cache_key) {
+        return Ok(from_cache(cached));
+    }
+    let generation = ACTIVE_ALGORITHM_MEMORY.generation();
 
     match state
         .redis_conn
@@ -848,21 +922,22 @@ async fn resolve_active_algorithm(
                 algorithm_id = %cached.id,
                 "routing_evaluate: cache hit"
             );
-            Ok(RoutingAlgorithm {
-                id: cached.id,
-                created_by: created_by.to_string(),
-                name: String::new(),
-                description: String::new(),
-                metadata: None,
-                algorithm_data: cached.algorithm_data,
-                algorithm_for: String::new(),
-                created_at: time::PrimitiveDateTime::MIN,
-                modified_at: time::PrimitiveDateTime::MIN,
-            })
+            ACTIVE_ALGORITHM_MEMORY.store_unless_invalidated(cache_key, cached.clone(), generation);
+            Ok(from_cache(cached))
         }
         Err(_) => {
             // Cache miss or stale entry — fetch from DB and back-fill
-            fetch_algorithm_from_db_and_cache(state, created_by, algorithm_for).await
+            let algorithm =
+                fetch_algorithm_from_db_and_cache(state, created_by, algorithm_for).await?;
+            ACTIVE_ALGORITHM_MEMORY.store_unless_invalidated(
+                cache_key,
+                CachedRoutingAlgorithm {
+                    id: algorithm.id.clone(),
+                    algorithm_data: algorithm.algorithm_data.clone(),
+                },
+                generation,
+            );
+            Ok(algorithm)
         }
     }
 }
@@ -2077,12 +2152,14 @@ async fn drop_cached_experiment(
     merchant_id: &str,
 ) -> Result<(), String> {
     let key = experiment_cache_key(merchant_id, &AlgorithmType::Payment.to_string());
-    state
+    let deleted = state
         .redis_conn
         .delete_key(&key)
         .await
         .map(|_| ())
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| format!("{e:?}"));
+    forget_routing_algorithms(merchant_id).await;
+    deleted
 }
 
 /// Stop the experiment whose last running variant breached its guardrail.

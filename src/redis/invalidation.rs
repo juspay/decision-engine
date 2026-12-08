@@ -19,6 +19,10 @@ pub enum CacheKind {
     MerchantAccount(String),
     CostModel(String),
     ServiceConfig(String),
+    /// A merchant's active routing rules and experiments.
+    RoutingAlgorithm(String),
+    /// A profile's connector eligibility snapshot.
+    ConnectorEligibility(String),
 }
 
 impl CacheKind {
@@ -27,6 +31,8 @@ impl CacheKind {
             Self::MerchantAccount(_) => "merchant_account",
             Self::CostModel(_) => "cost_model",
             Self::ServiceConfig(_) => "service_config",
+            Self::RoutingAlgorithm(_) => "routing_algorithm",
+            Self::ConnectorEligibility(_) => "connector_eligibility",
         }
     }
 }
@@ -245,12 +251,14 @@ fn flush(reason: FlushReason, clickhouse: &ClickHouseAnalyticsConfig) {
     logger::warn!(
         tag = "cache_invalidation",
         reason = reason.label(),
-        "Invalidations may have been missed; dropping cached service configs and merchant accounts and rebuilding cost models"
+        "Invalidations may have been missed; dropping cached service configs, merchant accounts, routing rules and connector eligibility, and rebuilding cost models"
     );
 
     if let Err(error) = crate::redis::mem_cache::GLOBAL_CACHE.clear() {
         logger::error!(tag = "cache_invalidation", error = %error, "Failed to clear the in-memory cache");
     }
+    crate::euclid::handlers::routing_rules::clear_cached_routing_algorithms();
+    crate::routes::profile_connectors::clear_cached_snapshots();
 
     if COST_REBUILD_QUEUED.swap(true, Ordering::AcqRel) {
         return;
@@ -295,6 +303,12 @@ fn apply(kind: CacheKind, cache_config: &CacheConfig, clickhouse: &ClickHouseAna
         }
         CacheKind::ServiceConfig(name) => {
             crate::redis::cache::evict_service_config_from_memory(cache_config, &name);
+        }
+        CacheKind::RoutingAlgorithm(merchant_id) => {
+            crate::euclid::handlers::routing_rules::evict_cached_routing_algorithms(&merchant_id);
+        }
+        CacheKind::ConnectorEligibility(profile_id) => {
+            crate::routes::profile_connectors::evict_cached_snapshot(&profile_id);
         }
         CacheKind::CostModel(merchant_id) => {
             // Off the receive loop, so a slow ClickHouse doesn't hold up other invalidations.

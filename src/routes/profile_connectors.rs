@@ -1,5 +1,6 @@
 use crate::custom_extractors::Json;
 use crate::error::RouteError;
+use crate::redis::mem_cache::{mem_cache_config, TypedCache};
 use crate::{
     app::get_tenant_app_state,
     error::ContainerError,
@@ -12,8 +13,10 @@ use crate::{
 use axum::extract::Path;
 use error_stack::ResultExt;
 use fred::interfaces::KeysInterface;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ConnectorInput {
@@ -47,6 +50,60 @@ struct ConnectorEligibility {
 
 fn redis_key(profile_id: &str) -> String {
     format!("profile_connector_eligibility:{profile_id}")
+}
+
+/// Each pod's copy of the snapshots it read from Redis, `None` for a profile without one, for
+/// `[mem_cache] connector_eligibility_ttl_ms`. Replacing a snapshot drops it on this pod and, over
+/// the invalidation channel, on every other pod; the TTL bounds a lost invalidation.
+static SNAPSHOT_MEMORY: Lazy<TypedCache<Option<Arc<Vec<ConnectorEligibility>>>>> =
+    Lazy::new(|| TypedCache::new(mem_cache_config().connector_eligibility_ttl_ms, 10_000));
+
+/// Drop this pod's copy of a profile's snapshot.
+pub(crate) fn evict_cached_snapshot(profile_id: &str) {
+    SNAPSHOT_MEMORY.remove(profile_id);
+}
+
+/// Drop this pod's copies of every profile's snapshot.
+pub(crate) fn clear_cached_snapshots() {
+    SNAPSHOT_MEMORY.clear();
+}
+
+/// A stored snapshot: `None` when the profile has none (Redis returns no bytes).
+fn decode_snapshot(bytes: &[u8]) -> Result<Option<Vec<ConnectorEligibility>>, EuclidErrors> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(bytes)
+        .map(Some)
+        .map_err(|_| EuclidErrors::StorageError)
+}
+
+/// The profile's snapshot, `None` when it has none or Redis cannot be read; a read Redis
+/// answered is kept in this pod's memory.
+async fn load_snapshot(
+    profile_id: &str,
+) -> Result<Option<Arc<Vec<ConnectorEligibility>>>, ContainerError<EuclidErrors>> {
+    if let Some(snapshot) = SNAPSHOT_MEMORY.get(profile_id) {
+        return Ok(snapshot);
+    }
+    let generation = SNAPSHOT_MEMORY.generation();
+    let state = get_tenant_app_state().await;
+    // Without a snapshot from Redis the request's fallback connectors stand unfiltered.
+    let bytes: Vec<u8> = match state
+        .redis_conn
+        .commands()
+        .get_key(&redis_key(profile_id).into())
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            crate::logger::warn!(error = ?error, "Connector snapshot unreadable");
+            return Ok(None);
+        }
+    };
+    let snapshot = decode_snapshot(&bytes)?.map(Arc::new);
+    SNAPSHOT_MEMORY.store_unless_invalidated(profile_id.to_string(), snapshot.clone(), generation);
+    Ok(snapshot)
 }
 
 fn compact_snapshot(
@@ -125,6 +182,11 @@ pub async fn replace_profile_connectors(
     store_snapshot(&state.redis_conn.conn, &profile_id, &snapshot)
         .await
         .map_err(RouteError::internal)?;
+    evict_cached_snapshot(&profile_id);
+    crate::redis::invalidation::publish(
+        crate::redis::invalidation::CacheKind::ConnectorEligibility(profile_id.clone()),
+    )
+    .await;
     Ok(Json(
         serde_json::json!({"profile_id": profile_id, "connector_count": snapshot.len()}),
     ))
@@ -183,20 +245,7 @@ pub async fn transform_fallback(
     request: &mut RoutingRequest,
 ) -> Result<(), ContainerError<EuclidErrors>> {
     if request.fallback_output.is_some() {
-        let state = get_tenant_app_state().await;
-        // Without a snapshot from Redis the request's fallback connectors stand unfiltered.
-        let bytes: Vec<u8> = state
-            .redis_conn
-            .commands()
-            .get_key(&redis_key(&request.created_by).into())
-            .await
-            .unwrap_or_else(|error| {
-                crate::logger::warn!(error = ?error, "Connector snapshot unreadable");
-                Vec::new()
-            });
-        if !bytes.is_empty() {
-            let snapshot: Vec<ConnectorEligibility> =
-                serde_json::from_slice(&bytes).map_err(|_| EuclidErrors::StorageError)?;
+        if let Some(snapshot) = load_snapshot(&request.created_by).await? {
             let fallback = eligible_fallback(request, &snapshot);
             if fallback.is_empty() {
                 Err(EuclidErrors::InvalidRequest(
@@ -306,6 +355,17 @@ mod tests {
         );
         request.fallback_output = None;
         assert!(eligible_fallback(&request, &[]).is_empty());
+    }
+
+    #[test]
+    fn decodes_absent_empty_and_stored_snapshots_distinctly() {
+        assert_eq!(decode_snapshot(b"").ok(), Some(None));
+        assert_eq!(decode_snapshot(b"[]").ok(), Some(Some(vec![])));
+        let snapshot = compact_snapshot("profile", vec![input("card", "card", "credit", false)])
+            .expect("valid connector fixtures must compact successfully");
+        let bytes = serde_json::to_vec(&snapshot).expect("a snapshot serializes");
+        assert_eq!(decode_snapshot(&bytes).ok(), Some(Some(snapshot)));
+        assert!(decode_snapshot(b"{not json").is_err());
     }
 
     #[test]

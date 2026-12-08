@@ -437,6 +437,55 @@ test.describe('Routing configuration across instances (API)', () => {
       await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_rule')), { timeout: 10_000, intervals: [300] }).toBe('adyen')
     }
   })
+
+  // Each instance keeps the active rule and the connector snapshot in memory for 30s; a change on
+  // one instance must reach the other well inside that, which only the invalidation explains.
+  const PROMPTLY = { timeout: 5_000, intervals: [200] }
+
+  test('a rule deactivated on one instance stops routing on the other', async ({ api, merchant }) => {
+    const m = merchant.id
+    const rule = await api.createRoutingAlgorithm(factory.singleRoutingPayload(m, { gateway: 'adyen' }))
+    await api.raw('POST', `${POD_A}/routing/activate`, { body: { created_by: m, routing_algorithm_id: rule.body.rule_id } })
+    for (const pod of PODS) {
+      await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_rule')), PROMPTLY).toBe('adyen')
+    }
+
+    const off = await api.raw('POST', `${POD_B}/routing/deactivate`, { body: { created_by: m, routing_algorithm_id: rule.body.rule_id } })
+    expect(off.status).toBe(200)
+    // Without a rule, /decide routes by the payment's own connectors, stripe first.
+    for (const pod of PODS) {
+      await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_rule')), PROMPTLY).toBe('stripe')
+    }
+  })
+
+  test("a profile's connectors replaced on one instance apply on the other", async ({ api, merchant }) => {
+    const m = merchant.id
+    const eligible = (name: string) => {
+      const { gateway_name, gateway_id } = factory.gatewayConnector(name)
+      return {
+        connector_name: gateway_name,
+        merchant_connector_id: gateway_id,
+        profile_id: m,
+        connector_type: 'payment_processor',
+        disabled: false,
+        status: 'active',
+        payment_methods_enabled: [{ payment_method: 'card', payment_method_types: [{ payment_method_type: 'credit' }] }],
+      }
+    }
+    const replace = (pod: string, names: string[]) =>
+      api.asService().raw('POST', `${pod}/admin/profiles/${m}/connectors`, { body: names.map(eligible) })
+
+    // Only checkout is eligible, and both instances route by that snapshot.
+    expect((await replace(POD_A, ['checkout'])).status).toBe(200)
+    for (const pod of PODS) {
+      await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_mca')), PROMPTLY).toBe('checkout')
+    }
+
+    expect((await replace(POD_B, ['adyen'])).status).toBe(200)
+    for (const pod of PODS) {
+      await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_mca')), PROMPTLY).toBe('adyen')
+    }
+  })
 })
 
 test.describe('Sessions across instances (API)', () => {

@@ -891,37 +891,79 @@ pub fn get_true_string(val: Option<String>) -> Option<String> {
     }
 }
 
+/// A token BIN's card BIN (`Some`), or `None` when the BIN is not a token BIN, as resolved within
+/// `[mem_cache] token_bin_ttl_ms`. Most BINs are card BINs, found in neither Redis nor the
+/// database, so the "not a token BIN" answer is kept too.
+static TOKEN_BIN_RESOLUTION_CACHE: once_cell::sync::Lazy<
+    crate::redis::mem_cache::TypedCache<Option<String>>,
+> = once_cell::sync::Lazy::new(|| {
+    crate::redis::mem_cache::TypedCache::new(
+        crate::redis::mem_cache::mem_cache_config().token_bin_ttl_ms,
+        50_000,
+    )
+});
+
 pub async fn get_card_bin_from_token_bin(
     length: usize,
     token_bin: &str,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
 ) -> String {
+    let resolved = match TOKEN_BIN_RESOLUTION_CACHE.get(token_bin) {
+        Some(resolved) => Some(resolved),
+        None => {
+            let resolved = resolve_token_bin(token_bin, redis_compression_config).await;
+            if let Some(resolved) = &resolved {
+                TOKEN_BIN_RESOLUTION_CACHE.store(token_bin.to_string(), resolved.clone());
+            }
+            resolved
+        }
+    };
+    match resolved {
+        Some(Some(card_bin)) => card_bin.chars().take(length).collect(),
+        Some(None) | None => token_bin.to_string(),
+    }
+}
+
+/// `Some(Some(card_bin))` for a token BIN, `Some(None)` for a BIN that is not one, `None` when the
+/// database could not answer.
+async fn resolve_token_bin(
+    token_bin: &str,
+    redis_compression_config: Option<RedisCompressionConfigCombined>,
+) -> Option<Option<String>> {
     let key = format!("token_bin_{}", token_bin);
     let app_state = get_tenant_app_state().await;
     // let redis = &decider_flow.state().redis_conn;
-    match app_state.redis_conn.get_key_string(&key).await.ok() {
-        Some(bin) => bin.chars().take(length).collect(),
-        None => match get_extended_token_bin_info(token_bin).await {
-            Some(token_bin_info) => {
-                let _ = app_state
-                    .redis_conn
-                    .set_key(
-                        &key,
-                        &token_bin_info.cardBin,
-                        redis_compression_config.clone(),
-                        RedisDataStruct::STRING,
-                    )
-                    .await;
-                token_bin_info.cardBin.chars().take(length).collect()
-            }
-            None => {
-                crate::logger::info!(
-                    "getCardBinFromTokenBin: tokenBin <> cardbin mapping not present {}",
-                    token_bin
-                );
-                token_bin.to_string()
-            }
-        },
+    if let Ok(bin) = app_state.redis_conn.get_key_string(&key).await {
+        return Some(Some(bin));
+    }
+    match find_extended_token_bin_info(token_bin).await {
+        Ok(Some(token_bin_info)) => {
+            let _ = app_state
+                .redis_conn
+                .set_key(
+                    &key,
+                    &token_bin_info.cardBin,
+                    redis_compression_config,
+                    RedisDataStruct::STRING,
+                )
+                .await;
+            Some(Some(token_bin_info.cardBin))
+        }
+        Ok(None) => {
+            crate::logger::info!(
+                "getCardBinFromTokenBin: tokenBin <> cardbin mapping not present {}",
+                token_bin
+            );
+            Some(None)
+        }
+        Err(error) => {
+            crate::logger::warn!(
+                ?error,
+                "getCardBinFromTokenBin: token BIN lookup failed for {}",
+                token_bin
+            );
+            None
+        }
     }
 }
 
@@ -930,10 +972,23 @@ pub fn string_to_int_default_zero(str: &str) -> i32 {
 }
 
 pub async fn get_extended_token_bin_info(token_bin_etbi: &str) -> Option<ETTB::TokenBinInfo> {
-    let token_bin_list: Vec<String> = (6..=9)
+    find_extended_token_bin_info(token_bin_etbi)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The longest token-BIN row matching a 6- to 9-digit prefix of `token_bin_etbi`; `Err` when the
+/// database did not answer.
+async fn find_extended_token_bin_info(
+    token_bin_etbi: &str,
+) -> Result<Option<ETTB::TokenBinInfo>, crate::generics::MeshError> {
+    let mut token_bin_list: Vec<String> = (6..=9)
         .map(|len| token_bin_etbi.chars().take(len).collect())
         .collect();
-    let token_bin_infos = ETTB::getAllTokenBinInfoByTokenBins(token_bin_list).await;
+    // A BIN shorter than 9 digits repeats its whole self as the longer prefixes.
+    token_bin_list.dedup();
+    let token_bin_infos = ETTB::find_all_by_token_bins(token_bin_list).await?;
     let token_bin_infos_in_db: Vec<i32> = token_bin_infos
         .iter()
         .map(|tbi| string_to_int_default_zero(&tbi.tokenBin))
@@ -943,9 +998,9 @@ pub async fn get_extended_token_bin_info(token_bin_etbi: &str) -> Option<ETTB::T
         .max()
         .map(|&max| max.to_string())
         .unwrap_or_default();
-    token_bin_infos
+    Ok(token_bin_infos
         .into_iter()
-        .find(|bin_info| bin_info.tokenBin == token_bin)
+        .find(|bin_info| bin_info.tokenBin == token_bin))
 }
 
 pub fn split(pattern: &str, text: &str) -> Vec<String> {

@@ -134,19 +134,36 @@ The first score read that fails ends scoring: the error is returned up to the de
 
 #### Cross-pod cache invalidation
 
-Each pod keeps merchant accounts and cost models in memory. When one pod changes them, it updates its own copy and publishes a message on the Redis pub/sub channel `invalidation_channel`. Every other pod listens on that channel and drops or rebuilds its copy:
+Each pod keeps merchant accounts, cost models, active routing rules and experiments, and profile connector snapshots in memory. When one pod changes them, it updates its own copy and publishes a message on the Redis pub/sub channel `invalidation_channel`. Every other pod listens on that channel and drops or rebuilds its copy:
 
 | Change | What the other pods do |
 |---|---|
 | Merchant account created, updated or deleted | Evict their cached account |
 | Cost models refitted (report upload or delete, ingest worker, invoice, connector-fee override) | Rebuild that merchant's models from ClickHouse |
 | Service config written (for example `/rule/*` SR config, `/config-sr-dimension`, merchant feature toggles, `/gateway-score/reset`, SR auto-calibration) | Drop their in-memory copy, so the next read takes the new value from Redis |
+| Routing rule or experiment activated, deactivated, updated or deleted, or an A/B variant or experiment stopped | Drop their copies of that merchant's active rules and experiments |
+| Profile connectors replaced (`/admin/profiles/:profile_id/connectors`) | Drop their copy of that profile's snapshot |
 
-Publishing is best effort. If Redis is unavailable, the write still succeeds and the other pods fall back to the existing TTLs (`service_config_ttl` for accounts and service configs, the 5-minute cost-model refresh). Deployments that share a Redis but must stay separate (for example, two environments) should each set their own `invalidation_channel`.
+Publishing is best effort. If Redis is unavailable, the write still succeeds and the other pods fall back to the existing TTLs (`service_config_ttl` for accounts and service configs, the 5-minute cost-model refresh, `[mem_cache] routing_algorithm_ttl_ms` and `connector_eligibility_ttl_ms` for rules and connector snapshots). Deployments that share a Redis but must stay separate (for example, two environments) should each set their own `invalidation_channel`.
 
-Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs and merchant accounts and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
+Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs, merchant accounts, routing rules and connector snapshots and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
 
 The metric `cache_invalidations_total{kind, outcome}` counts published, failed and applied invalidations, and flushes (`kind="all"`, `outcome` `flushed_after_reconnect` or `flushed_after_lag`).
+
+#### In-memory routing caches
+
+```toml
+[mem_cache]
+card_info_ttl_ms = 3600000             # Hyperswitch card info per BIN
+token_bin_ttl_ms = 300000              # token-BIN resolution per BIN
+routing_algorithm_ttl_ms = 30000       # active routing rule and experiment per merchant
+connector_eligibility_ttl_ms = 30000   # profile connector snapshot
+```
+
+These keep what a routing call reads in each pod's memory, so a steady stream of payments for a merchant reads them from Redis or the database only once per TTL. The values shown are the defaults.
+
+- **Token BIN:** a card BIN is checked against the token-BIN table once per TTL, including the answer "not a token BIN" that most BINs get. A row added to `token_bin_info` applies within `token_bin_ttl_ms`. A database error is not kept.
+- **Routing rule and connector snapshot:** a change made through the API applies on every pod at once, through the invalidation above. The TTL only bounds how long a pod that missed the message keeps the old value.
 
 ### Gateway scoring context TTL
 
