@@ -158,6 +158,8 @@ pub enum MerchantAccountConfigurationError {
     Unauthorized,
     #[error("Sub-merchants can only be added to an existing Decision Engine merchant, not to a sub-merchant or a Hyperswitch account")]
     InvalidSubMerchantParent,
+    #[error("Merchant id must be 1-64 characters of letters, digits, '_' or '-'")]
+    InvalidMerchantId,
 }
 
 impl axum::response::IntoResponse for MerchantAccountConfigurationError {
@@ -190,7 +192,7 @@ impl axum::response::IntoResponse for MerchantAccountConfigurationError {
                 ),
             )
                 .into_response(),
-            Self::InvalidSubMerchantParent => (
+            Self::InvalidSubMerchantParent | Self::InvalidMerchantId => (
                 hyper::StatusCode::BAD_REQUEST,
                 crate::error::ApiErrorResponse::new(
                     crate::error::error_codes::TE_04,

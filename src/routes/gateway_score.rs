@@ -42,10 +42,8 @@ pub async fn reset_gateway_scores(
 
     // Both SR v2 and SR v3 (the multi-objective path) share the
     // `<prefix>_<merchant_id>_...` layout, with `_}score` / `_}queue` suffixes.
-    //
-    // Not a client string, `ScopedJson` resolves the id against the caller's session. Widening the
-    // glob would need a provisioned id holding a metacharacter, which no creation path produces.
-    // Validate the charset at merchant creation.
+    // The id goes into the glob unescaped, which is safe only because every creation path
+    // rejects glob metacharacters with `is_valid_merchant_id`
     let patterns = [
         format!(
             "{}_{}_*",

@@ -317,6 +317,9 @@ pub async fn create_merchant_config(
     );
 
     let merchant_id = payload.merchant_id.clone();
+    if !crate::types::merchant::id::is_valid_merchant_id(&merchant_id) {
+        return Err(error::MerchantAccountConfigurationError::InvalidMerchantId.into());
+    }
     let gateway_success_rate_based_decider_input =
         payload.gateway_success_rate_based_decider_input.clone();
 

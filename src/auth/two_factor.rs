@@ -141,6 +141,8 @@ pub fn matching_step(totp: &TOTP, code: &str, now: u64) -> Option<u64> {
 
 /// A fresh set of recovery codes, as shown to the user once.
 pub fn generate_recovery_codes() -> Vec<String> {
+    // thread_rng in rand 0.8 is ChaCha12 seeded and reseeded from the OS, a CSPRNG
+    // Safe for generating secrets
     let mut rng = rand::thread_rng();
     let mut half = || -> String {
         (0..RECOVERY_CODE_HALF_LENGTH)

@@ -1,5 +1,5 @@
 use crate::app::{get_tenant_app_state, APP_STATE};
-use crate::auth::{self, TOKEN_TYPE_HS_REDIRECT, TOKEN_TYPE_STANDARD, TOKEN_TYPE_SUPER_ADMIN_VIEW};
+use crate::auth::{self, TokenType};
 use crate::custom_extractors::Json;
 use crate::error::{self, ContainerError, ResultContainerExt, UserAuthError};
 use crate::generics::Repository;
@@ -387,7 +387,7 @@ pub async fn signup(
         &payload.email,
         requested_merchant_id.as_deref().unwrap_or(""),
         "admin",
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -494,7 +494,7 @@ pub(crate) async fn issue_session(
         &user.email,
         &active_merchant_id,
         &role,
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -526,7 +526,7 @@ pub async fn create_merchant(
     // Only a full standard account session may create a merchant. HS-redirect sessions have no
     // real user row (would attach to a phantom user); super-admin-view sessions are scoped to
     // viewing someone else's merchant and must not mint merchants under the admin's own account.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -570,7 +570,7 @@ pub async fn create_merchant(
             &claims.email,
             &merchant_id,
             "admin",
-            TOKEN_TYPE_STANDARD,
+            TokenType::Standard,
             global_config.user_auth.jwt_secret.peek(),
             global_config.user_auth.jwt_expiry_seconds,
         )
@@ -627,7 +627,7 @@ pub async fn create_merchant(
         &claims.email,
         &merchant_id,
         "admin",
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -674,14 +674,11 @@ pub async fn switch_merchant(
     // A standard session moves within its DE memberships; a handed-over or super-admin-view one
     // moves within the node it was granted. Exit is unaffected by switching: it rebuilds the
     // admin's own session from the user id and the roster, neither of which a switch changes.
-    match claims.token_type.as_str() {
-        TOKEN_TYPE_STANDARD => switch_within_memberships(claims, payload, &global_config).await,
-        TOKEN_TYPE_HS_REDIRECT | TOKEN_TYPE_SUPER_ADMIN_VIEW => {
+    match claims.token_type {
+        TokenType::Standard => switch_within_memberships(claims, payload, &global_config).await,
+        TokenType::HsRedirect | TokenType::SuperAdminView => {
             switch_within_grant(claims, payload, &global_config).await
         }
-        _ => Err(error::ContainerError::from(
-            UserAuthError::UnsupportedOperation,
-        )),
     }
 }
 
@@ -703,7 +700,7 @@ async fn switch_within_memberships(
         &claims.email,
         &target.merchant_id,
         &target.role,
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -745,7 +742,7 @@ async fn switch_within_grant(
         &claims.role,
         // Kept as it was, so a super-admin view stays one — and stays able to Exit — rather than
         // turning into a handed-over session by moving inside itself.
-        &claims.token_type,
+        claims.token_type,
         Some(&grant),
         // Carried forward, so a limited session cannot switch its way into more.
         claims.perms.as_deref(),
@@ -803,7 +800,7 @@ pub async fn change_password(
 
     // Account management requires a full standard session. A super-admin-view session acts on
     // another merchant's dashboard and must never touch the admin's own credentials from there.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -937,7 +934,7 @@ pub async fn invite_member(
     // Only a full standard session may manage identity. HS-redirect tokens could otherwise mint
     // persistent real accounts from a leaked short-lived token; a super-admin-view session must not
     // add members to a merchant it is merely inspecting.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -1179,6 +1176,8 @@ pub async fn list_members(
 
 fn generate_random_password() -> String {
     use rand::Rng;
+    // thread_rng in rand 0.8 is ChaCha12 seeded and reseeded from the OS, a CSPRNG
+    // Safe for generating secrets
     let mut rng = rand::thread_rng();
     let uppercase = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let lowercase = b"abcdefghijklmnopqrstuvwxyz";
@@ -1266,7 +1265,7 @@ pub async fn me(
     // requests it would actually be refused on never disagree.
     let permissions = claims.permissions(global_config.user_auth.require_explicit_permissions);
 
-    if claims.token_type == TOKEN_TYPE_HS_REDIRECT {
+    if claims.token_type == TokenType::HsRedirect {
         // A session handed over from Hyperswitch has no DE user behind it, so both the account
         // context and the switcher come from the tree: the scope's own ancestry, and the scopes
         // under the node the handoff granted. A profile grant yields the one scope it already sits
@@ -1310,7 +1309,7 @@ pub async fn me(
         // Roster is keyed off the signed `email` claim, not the DB row, so the check matches the
         // identity the rest of this session authorizes against.
         is_super_admin: is_super_admin(&global_config, &claims),
-        is_super_admin_view: claims.token_type == TOKEN_TYPE_SUPER_ADMIN_VIEW,
+        is_super_admin_view: claims.token_type == TokenType::SuperAdminView,
         permissions,
         email: user.email,
         merchant_id: claims.merchant_id,
@@ -1381,9 +1380,9 @@ fn is_super_admin(global_config: &crate::config::GlobalConfig, claims: &auth::Jw
 
 /// The roster decision itself, taking the list rather than the whole config so it can be tested.
 fn roster_admits(roster: &[String], claims: &auth::JwtClaims) -> bool {
-    if claims.token_type != TOKEN_TYPE_STANDARD && claims.token_type != TOKEN_TYPE_SUPER_ADMIN_VIEW
-    {
-        return false;
+    match claims.token_type {
+        TokenType::Standard | TokenType::SuperAdminView => {}
+        TokenType::HsRedirect => return false,
     }
 
     !claims.email.is_empty()
@@ -2109,7 +2108,7 @@ pub async fn exchange_merchant_token(
         &email,
         &merchant_id,
         "admin",
-        TOKEN_TYPE_HS_REDIRECT,
+        TokenType::HsRedirect,
         Some(&grant),
         perms.as_deref(),
         global_config.user_auth.jwt_secret.peek().as_str(),
@@ -2153,7 +2152,7 @@ pub async fn enter_merchant(
 
     // Entry is only from a full standard session. A view session must Exit first — re-entering from
     // one would strand the admin with no way back to their own session.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -2179,7 +2178,7 @@ pub async fn enter_merchant(
         &claims.email,
         &payload.merchant_id,
         "admin",
-        TOKEN_TYPE_SUPER_ADMIN_VIEW,
+        TokenType::SuperAdminView,
         Some(&grant),
         // Named rather than left absent, exactly as `generate_jwt` does, so the reading never
         // depends on the explicit-permissions flag for a session Decision Engine issued.
@@ -2215,7 +2214,7 @@ pub async fn exit_merchant(
 
     let claims = verify_jwt_not_revoked(token, global_config.user_auth.jwt_secret.peek()).await?;
 
-    if claims.token_type != TOKEN_TYPE_SUPER_ADMIN_VIEW {
+    if claims.token_type != TokenType::SuperAdminView {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -2245,7 +2244,7 @@ pub async fn exit_merchant(
         &user.email,
         &home_merchant_id,
         &role,
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -2321,7 +2320,7 @@ pub async fn lookup_merchants(
 
     let claims = verify_jwt_not_revoked(token, global_config.user_auth.jwt_secret.peek()).await?;
 
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -2532,14 +2531,14 @@ mod tests {
         }
     }
 
-    fn claims_for(token_type: &str, email: &str) -> auth::JwtClaims {
+    fn claims_for(token_type: TokenType, email: &str) -> auth::JwtClaims {
         auth::JwtClaims {
             sub: "u1".to_string(),
             user_id: "u1".to_string(),
             email: email.to_string(),
             merchant_id: "pro_1".to_string(),
             role: "admin".to_string(),
-            token_type: token_type.to_string(),
+            token_type,
             jti: "jti".to_string(),
             exp: 0,
             iat: 0,
@@ -2585,7 +2584,7 @@ mod tests {
         let roster = vec!["admin@example.com".to_string()];
         assert!(!roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_HS_REDIRECT, "admin@example.com")
+            &claims_for(TokenType::HsRedirect, "admin@example.com")
         ));
     }
 
@@ -2594,17 +2593,17 @@ mod tests {
         let roster = vec!["admin@example.com".to_string()];
         assert!(roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "admin@example.com")
+            &claims_for(TokenType::Standard, "admin@example.com")
         ));
         // A view session is already inside the feature and needs the roster re-checked to Exit.
         assert!(roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_SUPER_ADMIN_VIEW, "admin@example.com")
+            &claims_for(TokenType::SuperAdminView, "admin@example.com")
         ));
         // Emails are not case-sensitive.
         assert!(roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "Admin@Example.COM")
+            &claims_for(TokenType::Standard, "Admin@Example.COM")
         ));
     }
 
@@ -2613,16 +2612,16 @@ mod tests {
         let roster = vec!["admin@example.com".to_string()];
         assert!(!roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "someone@example.com")
+            &claims_for(TokenType::Standard, "someone@example.com")
         ));
         assert!(!roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "")
+            &claims_for(TokenType::Standard, "")
         ));
         // An empty roster admits nobody, however the session was issued.
         assert!(!roster_admits(
             &[],
-            &claims_for(TOKEN_TYPE_STANDARD, "admin@example.com")
+            &claims_for(TokenType::Standard, "admin@example.com")
         ));
     }
 
