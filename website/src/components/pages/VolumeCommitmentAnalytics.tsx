@@ -32,7 +32,7 @@ import {
   bucketsPerDay,
   firstEliminationByConnector,
   formatMoney,
-  hatchId, pctOfGoal} from './volumeCommitmentChartBits'
+  hatchId, pctOfGoal, EXPIRED_HINT} from './volumeCommitmentChartBits'
 
 /** Stable empty fallbacks, so memos keyed on "no data yet" do not recompute every render. */
 const NO_SERIES: CommitmentConnectorSeries[] = []
@@ -321,10 +321,10 @@ export function VolumeCommitmentAnalytics() {
       if (eliminated) return isPastRun ? 'missed' : 'eliminated'
       if (isPastRun) return 'missed'
       const live = byConnector.get(connector)
-      if (!live) return 'pending'
+      if (!live) return pacing.data?.expired ? 'expired' : 'pending'
       return live.steering ? 'steering' : 'on_pace'
     },
-    [connectors, achievedFor, isPastRun, eliminatedInRun, byConnector],
+    [connectors, achievedFor, isPastRun, eliminatedInRun, byConnector, pacing.data?.expired],
   )
   const reasonFor = useCallback((connector: string) => eliminatedReasons.get(connector), [eliminatedReasons])
   const pacingColorFor = useCallback(
@@ -701,6 +701,10 @@ export function VolumeCommitmentAnalytics() {
                           <Badge variant="orange">Steering · {((live?.steerRate ?? 0) * 100).toFixed(0)}%</Badge>
                         ) : status === 'on_pace' ? (
                           <Badge variant="green">On pace</Badge>
+                        ) : status === 'expired' ? (
+                          <span title={EXPIRED_HINT}>
+                            <Badge variant="gray">Expired</Badge>
+                          </span>
                         ) : (
                           <Badge variant="gray">Pending forecast</Badge>
                         )}

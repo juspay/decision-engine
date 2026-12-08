@@ -14,6 +14,10 @@ export const NEUTRAL_INK = '#94a3b8'
 export const SECS_PER_DAY = 86_400
 
 /** True on a `test_minutes` cycle, where a contract day lasts seconds rather than a day. */
+/** Tooltip on an expired commitment: why nothing is paced, and how to start it again. */
+export const EXPIRED_HINT =
+  'Test cycles are forecast for 24 hours after activation. Activate the contract again to resume pacing.'
+
 export function isTestCycle(daySecs?: number | null) {
   return (daySecs ?? SECS_PER_DAY) < SECS_PER_DAY
 }

@@ -16,7 +16,7 @@ import { CommitmentConnectorSeries } from '../../types/api'
 import { NEUTRAL_INK, SECS_PER_DAY, bucketsPerDay, formatAchieved, formatMoney, formatMoneyExact, isTestCycle, pctOfGoal } from './volumeCommitmentChartBits'
 
 /** Where a PSP stands against its promise, as the chart marks it. */
-export type PacingStatus = 'met' | 'steering' | 'on_pace' | 'eliminated' | 'missed' | 'pending'
+export type PacingStatus = 'met' | 'steering' | 'on_pace' | 'eliminated' | 'missed' | 'expired' | 'pending'
 
 const DROP_COLOR = '#dc2626'
 const STEER_COLOR = '#d97706'
