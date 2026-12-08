@@ -856,7 +856,7 @@ pub async fn change_password(
         &claims.email,
         &claims.merchant_id,
         &claims.role,
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
