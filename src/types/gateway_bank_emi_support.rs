@@ -1,6 +1,3 @@
-// use db::euler_mesh_impl::meshConfig;
-// use db::mesh::internal::*;
-// use control::category::compose as compose; // Equivalent to Haskell's >>> operator
 use crate::app::get_tenant_app_state;
 use crate::error::ApiError;
 use crate::generics::Repository;
@@ -9,16 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
-// use types::utils::dbconfig::getEulerDbConf;
-// use juspay::extra::parsing::{Parsed, Step, liftPure, mandated, nonNegative, parseField, project};
-// use eulerhs::extra::combinators::toDomainAll;
-// use eulerhs::language::MonadFlow;
-// use ghc::generics::Generic;
-// use ghc::typelits::KnownSymbol;
-// use named::named_macro as named; // Equivalent to Named (!)
-// use prelude::*;
-// use sequelize::{Clause::{And, Is}, Term::{Eq, In, Null}};
-// use test::quickcheck::Arbitrary;
 
 use crate::storage::backend::schema::gateway_bank_emi_support::dsl;
 use diesel::*;
@@ -108,41 +95,3 @@ pub async fn get_gateway_bank_emi_support(
 }
 
 // #TOD implement db calls
-
-// pub async fn get_gateway_bank_emi_support_db(
-//     emi_bank: String,
-//     gws: Vec<Gateway>,
-//     scp: String,
-// ) -> Result<Vec<DB::GatewayBankEmiSupport>, MeshError> {
-//     let db_conf = getEulerDbConf::<DB::GatewayBankEmiSupportT>().await?;
-//     let t_gws: Vec<String> = gws.iter().map(|gw| gatewayToText(gw)).collect();
-//     findAllRows(
-//         db_conf,
-//         meshConfig,
-//         vec![And(vec![
-//             Is(DB::bank, Eq(emi_bank)),
-//             Is(DB::gateway, In(t_gws)),
-//             if scp == "NULL" {
-//                 Is(DB::scope, Null)
-//             } else {
-//                 Is(DB::scope, Eq(Some(scp)))
-//             },
-//         ])],
-//     )
-//     .await
-// }
-
-// pub async fn getGatewayBankEmiSupport(
-//     emi_bank: String,
-//     gws: Vec<Gateway>,
-//     scp: String,
-// ) -> Result<Vec<GatewayBankEmiSupport>, MeshError> {
-//     let res = getGatewayBankEmiSupportDB(emi_bank, gws, scp).await?;
-//     toDomainAll(
-//         res,
-//         parseGatewayBankEmiSupport,
-//         named! { function_name = "getGatewayBankEmiSupport" },
-//         named! { parser_name = "parseGatewayBankEmiSupport" },
-//     )
-//     .await
-// }

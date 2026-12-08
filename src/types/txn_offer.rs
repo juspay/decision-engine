@@ -12,15 +12,8 @@ use std::vec::Vec;
 use crate::types::money::internal::Money;
 use crate::types::offer::{to_offer_id, OfferId};
 // use juspay::extra::parsing::{Parsed, Step, liftPure, mandated, nonNegative, parseField, project};
-use crate::types::txn_details::types::{to_txn_detail_id, TxnDetailId};
-// use eulerhs::extra::combinators::toDomainAll;
-// use eulerhs::language::MonadFlow;
-// use ghc::stack::HasCallStack;
-// use ghc::typelits::KnownSymbol;
-// use named::*;
-// use sequelize::{Clause, Term};
-// use test::quickcheck::Arbitrary;
 use crate::storage::backend::schema::txn_offer::dsl;
+use crate::types::txn_details::types::{to_txn_detail_id, TxnDetailId};
 use diesel::*;
 
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
@@ -74,24 +67,3 @@ pub async fn getOffers(txn_id: &TxnDetailId) -> Vec<TxnOffer> {
 }
 
 // #TOD Implement DB Calls
-
-// pub async fn getOffersDB(
-//     txn_id: TxnDetailId,
-// ) -> Result<Vec<DB::TxnOffer>, MeshError> {
-//     let db_conf = getEulerDbConf::<DB::TxnOfferT>().await?;
-//     findAllRows(db_conf, meshConfig, vec![Clause::Is(DB::txnDetailId, Term::Eq(txn_id.into()))]).await
-// }
-
-// pub async fn getOffers(
-//     txn_id: TxnDetailId,
-// ) -> Result<Vec<TxnOffer>, MeshError> {
-//     let res = getOffersDB(txn_id).await?;
-//     toDomainAll(
-//         res,
-//         parseTxnOffer,
-//         named_args! {
-//             function_name: "getOffers",
-//             parser_name: "parseTxnOffer",
-//         },
-//     )
-// }

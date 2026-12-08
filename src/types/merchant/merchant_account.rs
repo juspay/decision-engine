@@ -11,14 +11,8 @@ use crate::storage::types::{
 // use types::locker::id::{LockerId, to_locker_id};
 use crate::app::get_tenant_app_state;
 use crate::redis::mem_cache::GLOBAL_CACHE;
-use crate::types::merchant::id::{to_merchant_id, to_merchant_pid, MerchantId, MerchantPId};
-// use juspay::extra::parsing::{Parsed, Step, around, defaulting, lift_pure, mandated, non_negative, parse_field, project};
-// use juspay::extra::secret::SecretContext;
-// use juspay::extra::nonemptytext::non_empty;
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::{MonadFlow, log_error, throw_exception, get_option_local, TenantConfigObj, TenantConfig};
-// use eulerhs::prelude::{bool, from_maybe, when};
 use crate::storage::backend::schema::merchant_account::dsl;
+use crate::types::merchant::id::{to_merchant_id, to_merchant_pid, MerchantId, MerchantPId};
 use diesel::associations::HasTable;
 use diesel::*;
 use masking::Secret;
@@ -54,11 +48,6 @@ pub struct MerchantAccount {
     pub useCodeForGatewayPriority: bool,
     // #[serde(rename = "internalHashKey")]
     pub internalHashKey: Option<Secret<String>>,
-    // #[serde(rename = "lockerId")]
-    // pub lockerId: Option<LockerId>,
-    // #[serde(rename = "tokenLockerId")]
-    // pub tokenLockerId: Option<String>,
-    // #[serde(rename = "userId")]
     pub userId: Option<i64>,
     // #[serde(rename = "secondaryMerchantAccountId")]
     pub secondaryMerchantAccountId: Option<MerchantPId>,
@@ -203,42 +192,7 @@ impl TryFrom<DBMerchantAccount> for MerchantAccount {
     }
 }
 
-// pub fn compare_tenant_ids<T: MonadFlow>(
-//     tenant_acct_id_from_req: String,
-//     m_tenant_account_id_from_db: Option<String>,
-//     m_id: String,
-// ) -> T {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
-// pub fn check_if_tenant_id_in_context_m<T: MonadFlow>(
-//     either_macc_m: Result<Option<DB::MerchantAccount>, MeshError>,
-// ) -> T {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
-// pub fn get_tenant_account_id<T: MonadFlow>() -> T {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
 // #TOD implement db calls
-
-// pub fn get_by_merchant_id_db<T: MonadFlow>(
-//     merchant_id: MerchantId,
-// ) -> Result<Option<DB::MerchantAccount>, MeshError> {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
-// pub fn load_merchant_by_merchant_id<T: MonadFlow>(
-//     merchant_id: MerchantId,
-// ) -> Option<MerchantAccount> {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
 
 /// The account of a merchant the request is authorized for. `None` for one that was never created:
 /// a service caller may name any merchant.

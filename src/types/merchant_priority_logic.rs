@@ -10,11 +10,6 @@ use std::vec::Vec;
 use time::PrimitiveDateTime;
 // use types::utils::dbconfig as DBConf;
 use crate::types::merchant::id::{to_merchant_pid, MerchantPId};
-// use eulerhs::language::MonadFlow;
-// use eulerhs::extra::combinators::to_domain_all;
-// use db::mesh::internal::{find_all_rows, find_one_row};
-// use db::eulermeshimpl::mesh_config;
-// use named::Named;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MerchantPriorityLogic {
@@ -61,34 +56,6 @@ impl From<DBMerchantPriorityLogic> for MerchantPriorityLogic {
 }
 
 // #TOD implement db calls
-
-// pub async fn find_all_priority_logic_by_merchant_pid_db<M: MonadFlow>(
-//     mpid: MerchantPId,
-// ) -> Result<Vec<DB::MerchantPriorityLogic>, MeshError> {
-//     let db_conf = DBConf::get_euler_db_conf::<DB::MerchantPriorityLogicT>().await?;
-//     find_all_rows(db_conf, mesh_config(), vec![DB::Clause::Is(DB::merchant_account_id, DB::Term::Eq(mpid))]).await
-// }
-
-// pub async fn find_all_priority_logic_by_merchant_pid<M: MonadFlow>(
-//     mpid: MerchantPId,
-// ) -> Result<Vec<MerchantPriorityLogic>, Box<dyn Error>> {
-//     let res = find_all_priority_logic_by_merchant_pid_db(mpid).await?;
-//     to_domain_all(res, parse_merchant_priority_logic, "findAllPriorityLogicByMerchantPId", "parseMerchantPriorityLogic")
-// }
-
-// pub async fn find_priority_logic_by_id_db<M: MonadFlow>(
-//     mpl_id: String,
-// ) -> Result<Option<DB::MerchantPriorityLogic>, MeshError> {
-//     let db_conf = DBConf::get_euler_db_conf::<DB::MerchantPriorityLogicT>().await?;
-//     find_one_row(db_conf, mesh_config(), vec![DB::Clause::Is(DB::id, DB::Term::Eq(mpl_id))]).await
-// }
-
-// pub async fn find_priority_logic_by_id<M: MonadFlow>(
-//     mpl_id: String,
-// ) -> Result<Option<MerchantPriorityLogic>, Box<dyn Error>> {
-//     let res = find_priority_logic_by_id_db(mpl_id).await?;
-//     to_domain_all(res, parse_merchant_priority_logic, "findPriorityLogicById", "parseMerchantPriorityLogic")
-// }
 
 pub async fn find_all_priority_logic_by_merchant_pid(mpid: i64) -> Vec<MerchantPriorityLogic> {
     // Call the DB using Diesel's generic find all function

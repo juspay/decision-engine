@@ -12,13 +12,6 @@ use std::string::String;
 use std::vec::Vec;
 // use std::time::{LocalTime, UTCTime};
 use crate::types::merchant::id::{to_optional_merchant_id, MerchantId};
-// use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, liftEither, parseField, project, toUTC};
-// use eulerhs::extra::combinators::toDomainAll;
-// use eulerhs::language::MonadFlow;
-// use named::{self, Named};
-// use prelude::hiding::{id};
-// use sequelize::{Clause, Term};
-// use test::quickcheck::Arbitrary;
 use crate::types::txn_details::types::TxnObjectType;
 // use data::text::encoding::encodeUtf8;
 use crate::types::card::card_type::CardType;
@@ -148,32 +141,3 @@ pub async fn getPotentialGwOutages(time_now: PrimitiveDateTime) -> Vec<GatewayOu
 }
 
 // #TOD Implement DB Calls
-
-// pub fn getPotentialGwOutagesDB<M: MonadFlow>(
-//     time_now: LocalTime,
-// ) -> Result<Vec<DB::GatewayOutage>, MeshError> {
-//     let db_conf = getEulerDbConf::<DB::GatewayOutageT>();
-//     findAllRows(
-//         db_conf,
-//         meshConfig,
-//         vec![
-//             Clause::And(vec![
-//                 Clause::Is(DB::startTime, Term::LessThan(time_now)),
-//                 Clause::Is(DB::endTime, Term::GreaterThan(time_now)),
-//                 Clause::Is(DB::gateway, Term::Not(Term::Eq(None))),
-//             ]),
-//         ],
-//     )
-// }
-
-// pub fn getPotentialGwOutages<M: MonadFlow>(
-//     time_now: LocalTime,
-// ) -> Vec<GatewayOutage> {
-//     let res = getPotentialGwOutagesDB(time_now);
-//     toDomainAll(
-//         res,
-//         GatewayOutage::parseGatewayOutage,
-//         Named::new("getPotentialGwOutages"),
-//         Named::new("parseGatewayOutage"),
-//     )
-// }

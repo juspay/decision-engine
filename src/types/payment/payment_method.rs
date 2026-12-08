@@ -1,17 +1,9 @@
 use crate::app::get_tenant_app_state;
-use crate::generics::Repository;
-use serde::{Deserialize, Serialize};
-// use db::euler_mesh_impl::mesh_config;
-// use db::mesh::internal::*;
-// use db::storage::types::paymentmethod as DB;
-// use types::utils::dbconfig::get_euler_db_conf;
-// use types::juspaybankcode::{JuspayBankCodeId, to_juspay_bank_code_id};
-// use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, lift_either, lift_pure, mandated, non_negative, parse_field, project, to_utc};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
 use crate::error::ApiError;
+use crate::generics::Repository;
 use crate::storage::types::PaymentMethod as DBPaymentMethod;
 use crate::types::bank_code::{to_bank_code_id, BankCodeId};
+use serde::{Deserialize, Serialize};
 
 use crate::storage::backend::schema::payment_method::dsl;
 use diesel::*;
@@ -126,18 +118,6 @@ impl TryFrom<DBPaymentMethod> for PaymentMethod {
 }
 
 // #TOD: Implement DB Calls
-
-// pub async fn get_by_name_db(name: String) -> Result<Option<DB::PaymentMethod>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::PaymentMethodT>().await?;
-//     find_one_row(db_conf, mesh_config, vec![Clause::Is(DB::name, Term::Eq(name))]).await
-// }
-
-// pub async fn get_by_name(name: String) -> Option<PaymentMethod> {
-//     match get_by_name_db(name).await {
-//         Ok(Some(db_payment_method)) => to_domain_all(db_payment_method, parse_payment_method, "getByName", "parsePaymentMethod"),
-//         _ => None,
-//     }
-// }
 
 pub async fn get_by_name(name: String) -> Option<PaymentMethod> {
     let app_state = get_tenant_app_state().await;

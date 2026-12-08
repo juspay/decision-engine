@@ -1,4 +1,5 @@
 use crate::app::get_tenant_app_state;
+use crate::decider::gatewaydecider::constants as C;
 use crate::decider::gatewaydecider::types::{self, DeciderFlow};
 use crate::euclid::types::SrDimensionConfig;
 use crate::feedback::gateway_elimination_scoring::flow::{
@@ -7,6 +8,7 @@ use crate::feedback::gateway_elimination_scoring::flow::{
 use crate::redis::cache::findByNameFromRedis;
 use crate::redis::feature::{is_feature_enabled, RedisCompressionConfigCombined, RedisDataStruct};
 use crate::redis::types::ServiceConfigKey;
+use crate::types::card as ETCa;
 use crate::types::card::card_type::card_type_to_text;
 use crate::types::country::country_iso::CountryISO2;
 use crate::types::currency::Currency;
@@ -37,23 +39,6 @@ use std::string::String;
 use std::vec::Vec;
 use time::format_description::parse;
 use time::{Date, OffsetDateTime};
-// // use eulerhs::prelude::*;
-// // use eulerhs::language::*;
-// // use optics::prelude::*;
-// // use regex::Regex;
-// // use juspay::extra::secret::{Secret, unsafe_extract_secret, make_secret};
-// // use juspay::extra::json::encode_json;
-// // use gateway_decider::types::*;
-// // use types::gateway_payment_method::GpmPId;
-// // use types::card::card_info::{CardInfo, get_all_card_info_by_isins};
-// // use types::card::Isin;
-// // use types::merchant_config::types::{ConfigCategory, ConfigName};
-// // use eulerhs::language as L;
-// // use serde_json::json;
-// // use eulerhs::types::TxResult;
-// // use data_encoding::BASE64;
-use crate::decider::gatewaydecider::constants as C;
-use crate::types::card as ETCa;
 // // use types::currency as Curr;
 use crate::types::feature as ETF;
 // use crate::types::gateway as Gateway;
@@ -63,33 +48,19 @@ use super::types::{
     InternalMetadata, MessageFormat, ScoreKeyType, SplitSettlementDetails, SrRoutingDimensions,
     SrV3InputConfig, SrV3SubLevelInputConfig,
 };
+use crate::types::card::txn_card_info::{self as ETTCa};
 use crate::types::merchant as ETM;
 use crate::types::merchant_gateway_card_info as ETMGCI;
-// // use types::merchant_gateway_card_info as ETMGCI;
-// // use types::merchant_gateway_payment_method as ETMGPM;
-// // use types::money as Money;
-use crate::types::card::txn_card_info::{self as ETTCa};
 use crate::types::order as ETO;
 use crate::types::txn_details::types as ETTD;
 use crate::types::txn_offer as ETTO;
 // use juspay::extra::parsing as P;
-use crate::types::gateway_routing_input::{GatewayScore, GatewaySuccessRateBasedRoutingInput};
-use crate::types::token_bin_info as ETTB;
-// // use utils::config::constants as Config;
-// // use utils::logging as EWL;
-// // use safe::Safe;
-// // use control::category::Category;
-// // use juspay::extra::non_empty_text as NET;
-use crate::redis::cache as RService;
-// // use utils::redis as EWRedis;
-// // use db::common::types::payment_flows as PF;
-// // use utils::redis as Redis;
-// // use eulerhs::tenant_redis_layer as RC;
-// // use eulerhs::types as EHT;
-// // use configs::env_vars as ENV;
 use crate::error::StorageError;
+use crate::redis::cache as RService;
 use crate::types::gateway_card_info::ValidationType;
+use crate::types::gateway_routing_input::{GatewayScore, GatewaySuccessRateBasedRoutingInput};
 use crate::types::order::udfs::{get_udf, UDFs};
+use crate::types::token_bin_info as ETTB;
 
 pub fn either_decode_t<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T, String> {
     from_slice(text.as_bytes()).map_err(|e| e.to_string())
@@ -960,10 +931,6 @@ pub fn last<T>(vec: Vec<T>) -> Option<T> {
     vec.into_iter().last()
 }
 
-// pub fn decode_from_text<T: DeserializeOwned>(text: &str) -> Option<T> {
-//     serde_json::from_str(text).ok()
-// }
-
 pub fn intercalate_without_empty_string(
     intercalate_with: &str,
     input_texts: &Vec<String>,
@@ -1003,42 +970,6 @@ pub async fn get_token_supported_gateways(
         get_token_supported_gateways_key(brand, token_type, token_provider, flow).await
     }
 }
-
-// fn filtered_gateways_merchant_config(m_list_of_gateways: Option<Vec<ETG::Gateway>>, flow: PaymentFlow, m_acc: MerchantAccount, brand: String) -> Option<Vec<Gateway>> {
-//     let (status, merchant_config) = (None, None); // Placeholder for MC.getMerchantConfigStatusAndvalueForPaymentFlow
-//     match status {
-//         Redis::PaymentFlowNotEligible => Ok(m_list_of_gateways),
-//         Redis::Disabled => Ok(None),
-//         Redis::Enabled => match merchant_config {
-//             None => Ok(m_list_of_gateways),
-//             Some(config_value) => {
-//                 let m_enabled_gateways = get_value_from_text("enabledGateways", &config_value);
-//                 let enabled_gateways_list_object = get_enabled_gateway_for_brand(&brand, m_enabled_gateways);
-//                 match A::from_str::<EnabledGatewaysForBrand>(&A::to_string(&enabled_gateways_list_object).unwrap()) {
-//                     Ok(enabled_gateway_list) => match enabled_gateway_list {
-//                         EnabledGatewaysForBrand::ENABLED_ALL_GATEWAYS(_) => Ok(m_list_of_gateways),
-//                         EnabledGatewaysForBrand::LIST_OF_GATEWAYS(list_of_gws) => {
-//                             let list_of_all_gateways_before_filter = text_to_gateway_t(&list_of_gws).unwrap_or_default();
-//                             let list_of_all_gateways_after_filter = list_of_all_gateways_before_filter
-//                                 .into_iter()
-//                                 .filter(|gw| m_list_of_gateways.as_ref().map_or(false, |gws| gws.contains(gw)))
-//                                 .collect::<Vec<_>>();
-//                             if list_of_all_gateways_after_filter.is_empty() {
-//                                 Ok(None)
-//                             } else {
-//                                 Ok(Some(list_of_all_gateways_after_filter))
-//                             }
-//                         }
-//                     },
-//                     Err(err) => {
-//                         L::log_error_t("MERCHANT_CONFIG_DECODE_FAILED", &Text::from(err.to_string()));
-//                         Ok(m_list_of_gateways)
-//                     }
-//                 }
-//             }
-//         }
-//     }
-// }
 
 async fn get_network_token_supported_gateways(
     flow: &String,
@@ -1461,50 +1392,6 @@ pub fn decider_filter_order(filter_name: &str) -> i32 {
 
 // pub const SR_STALE_SCORE_LOG: &str = "SR stale score";
 
-// pub async fn log_sr_stale(
-//     orbd: OptimizationRedisBlockData,
-//     merchant_id: String,
-//     key: String,
-//     gateway_scores: GatewayScoreMap,
-// ) {
-//     if let Some(gateway_score_detail) = orbd.aggregate.last() {
-//         let block_time_period = get_block_time_period(&merchant_id).await;
-//         let current_time_stamp_in_millis = get_current_date_in_millis();
-//         if (current_time_stamp_in_millis - gateway_score_detail.timestamp as u128)
-//             > (4 * block_time_period as u128)
-//         {
-//             // log().await;
-//         }
-//     }
-// }
-
-// async fn log() {
-//     todo!()
-//     // L::log_info_v(SR_STALE_SCORE_LOG, SRStaleScoreLog {
-//     //     score_key: key,
-//     //     merchant_id: merchant_id,
-//     //     gateway_scores: gateway_scores.into_iter().collect(),
-//     // }).await;
-// }
-
-// pub async fn get_block_time_period(merchant_id: &str) -> i64 {
-//     match RService::findByNameFromRedis::<ConfigurableBlock>(
-//         C::OptimizationRoutingConfig(merchant_id.to_string()).get_key(),
-//     )
-//     .await
-//     {
-//         Some(config_block) => config_block.block_timeperiod.round() as i64,
-//         None => match RService::findByNameFromRedis::<ConfigurableBlock>(
-//             C::DefaultOptimizationRoutingConfig.get_key(),
-//         )
-//         .await
-//         {
-//             Some(config_block) => config_block.block_timeperiod.round() as i64,
-//             None => 1800000,
-//         },
-//     }
-// }
-
 pub fn decode_and_log_error(
     error_tag: &str,
     a: &String,
@@ -1594,20 +1481,6 @@ pub async fn create_moving_window_and_score(
                 })
             })
             .await;
-    // let result = RC::multi_exec(redis_name, |k| {
-    //     RC::del_tx(&[queue_key.as_bytes()], k);
-    //     RC::lpush_tx(queue_key.as_bytes(), &score_list.iter().map(|s| s.as_bytes()).collect::<Vec<_>>(), k);
-    //     RC::set_tx(score_key.as_bytes(), score.to_string().as_bytes(), k);
-    //     RC::expire_tx(queue_key.as_bytes(), 10000000, k);
-    //     RC::expire_tx(score_key.as_bytes(), 10000000, k);
-    // }).await;
-
-    // match result {
-    //     Err(reply) => L::log_error_v("createMovingWindow", &format!("Error while creating queue in redis - returning Nothing, {:?}", reply)).await,
-    //     Ok(T::TxSuccess(_)) => (),
-    //     Ok(T::TxAborted) => L::log_error_v("createMovingWindow", "Error while creating queue in redis - returning Nothing, aborted").await,
-    //     Ok(T::TxError(e)) => L::log_error_v("createMovingWindow", &format!("Error while creating queue in redis - returning Nothing, {:?}", e)).await,
-    // }
 }
 
 pub fn get_sr_v3_latency_threshold(
@@ -1955,26 +1828,6 @@ pub async fn check_if_bucket_size_changed(
         }
     }
 }
-
-// pub async fn add_txn_to_hash_map_if_debug_mode(is_debug_mode_enabled: bool, mid: Text, txn_detail: ETTD::TxnDetail) -> DeciderFlow<()> {
-//     if is_debug_mode_enabled {
-//         let either_pending_txn_key_size = RC::hlen(Config::kv_redis(), &TE::encode_utf8(&format!("{}{}", C::pending_txns_key_prefix(), mid))).await;
-//         let pending_txn_key_size = match either_pending_txn_key_size {
-//         Ok(size) => size,
-//         Err(err) => {
-//             L::log_error_v("addTxnToHashMapIfDebugMode", "Error while getting hash map size in redis - returning max size", err).await;
-//             10000
-//             }
-//         };
-//         if pending_txn_key_size < 10000 {
-//              RC::r_hset_b(Config::kv_redis(), &TE::encode_utf8(&format!("{}{}", C::pending_txns_key_prefix(), mid)), &TE::encode_utf8(&txn_detail.txn_uuid), "1").await;
-//             } else {
-//              log_info_t("addTxnToHashMapIfDebugMode", &format!("Size limit reached for storing pending txns in SRV3 debug mode, key: {}{}", C::pending_txns_key_prefix(), mid)).await;
-//             }
-//         } else {
-//              RC::r_del(Config::kv_redis(), &[C::pending_txns_key_prefix(), mid].concat()).await;
-//     }
-// }
 
 pub async fn check_if_bin_is_eligible_for_emi(
     card_isin: Option<String>,
@@ -3161,79 +3014,6 @@ pub async fn get_penality_factor_(
         getPenaltyFactor(ScoreKeyType::EliminationMerchantKey).await
     }
 }
-
-// fn push_to_stream(decided_gateway: OptionETG::Gateway, final_decider_approach: types::GatewayDeciderApproach, m_priority_logic_tag: Option, current_gateway_score_map: GatewayScoreMap) -> DeciderFlow<()> {
-//     if let Some(decided_gateway) = decided_gateway {
-//     let merchant = asks(|ctx| ctx.dp_merchant_account);
-//     let txn_detail = asks(|ctx| ctx.dp_txn_detail);
-//     let txn_card_info = asks(|ctx| ctx.dpTxnCardInfo);
-//     let decider_state = get::()?;
-//     let t_conf_obj = L::get_option_local::()?;
-//     let txn_creation_time = txn_detail.date_created.replace(" ", "T").replace(" UTC", "Z");
-//     let merchant_id = get_m_id(merchant.merchant_id);
-//     let sr_metric_log_data = decider_state.sr_metric_log_data;
-//     let tenant_name_m = t_conf_obj.map(|t| t.tenant_id_v2);
-//     let sr_routing_dimension = decider_state.routing_dimension.map(|d| d.replace(", ", "/"));
-//     let is_gwswitched_txn = is_gw_switched(&decided_gateway, &decider_state.top_gateway_before_sr_downtime_evaluation);
-//     let value = encode_json(&serde_json::json!({
-//     "tenant": tenant_name_m,
-//     "txn_uuid": txn_detail.txn_uuid,
-//     "payment_gateway": decided_gateway,
-//     "created_at": txn_creation_time,
-//     "merchant_id": merchant_id,
-//     "txn_object_type": txn_detail.txn_object_type,
-//     "payment_method_type": txn_card_info.payment_method_type,
-//     "sr_routing_dimension": sr_routing_dimension,
-//     "reference_dimension": decider_state.routing_dimension_level,
-//     "is_elimination_triggered": is_gwswitched_txn,
-//     "routing_approach": final_decider_approach,
-//     "reset_approach": decider_state.reset_approach,
-//     "outage_dimension": decider_state.outage_dimension,
-//     "elimination_dimension": decider_state.elimination_dimension,
-//     "priority_logic_tag": m_priority_logic_tag,
-//     "gateway_before_elimination": decider_state.top_gateway_before_sr_downtime_evaluation,
-//     "sr_gateway_score": decider_state.sr_gateway_scores,
-//     "elimination_score": decider_state.elimination_scores,
-//     "srv3_bucket_size": decider_state.srv3_bucket_size,
-//     "srv3_hedging_percent": decider_state.sr_v3_hedging_percent,
-//     "gateway_reference_id": decider_state.gateway_reference_id,
-//     }));
-//     let metric_data: Vec<(Text, Text)> = vec![
-//     ("log".to_string(), value),
-//     ("partition_key".to_string(), txn_detail.txn_uuid.clone())
-//     ];
-//     log_info_v("ROUTING_ETL_DATA", &value);
-//     if tenant_name_m.is_some() {
-//     let stream_with_shard = MetricsStreamKeyShard(txn_detail.txn_uuid.clone(), ENV::number_of_streams_for_routing_metrics);
-//     let result = Redis::add_to_stream(Config::kv_redis, stream_with_shard, EHT::AutoID, metric_data.iter().map(|(f, s)| (TE::encode_utf8(f), TE::encode_utf8(s))).collect())?;
-//     if let Some(EHT::KVDBStreamEntryID(l, r)) = result {
-//     return Ok(Some(format!("{}-{}", l, r)));
-//     } else {
-//     L::log_error_v("redis_set_error", &format!("Error while adding value to cache stream: {}, args: {:?}", RC::get_key(&stream_with_shard), args));
-//     return Ok(None);
-//     }
-//     } else {
-//     Ok(None)
-//     }
-//     } else {
-//     Ok(())
-//     }
-// }
-
-// fn add_metrics_to_stream(txn_uuid: Text, merchant_id: Text, args: Vec<(Text, Text)>) -> DeciderFlow<Option> {
-//     if M::is_feature_enabled(C::push_data_to_routing_etl_stream, &merchant_id, &Config::kv_redis)? {
-//     let stream_with_shard = MetricsStreamKeyShard(txn_uuid, ENV::number_of_streams_for_routing_metrics);
-//     let result = Redis::add_to_stream(&Config::kv_redis, &stream_with_shard, EHT::AutoID, args.iter().map(|(f, s)| (TE::encode_utf8(f), TE::encode_utf8(s))).collect())?;
-//     if let Some(EHT::KVDBStreamEntryID(l, r)) = result {
-//     Ok(Some(format!("{}-{}", l, r)))
-//     } else {
-//     L::log_error_v("redis_set_error", &format!("Error while adding value to cache stream: {}, args: {:?}", RC::get_key(&stream_with_shard), args));
-//     Ok(None)
-//     }
-//     } else {
-//     Ok(None)
-//     }
-// }
 
 #[cfg(test)]
 mod sr_v3_sub_level_match_tests {

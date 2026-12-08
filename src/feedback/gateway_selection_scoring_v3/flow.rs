@@ -1,34 +1,6 @@
 // Automatically converted from Haskell to Rust
 // Generated on 2025-03-23 12:02:17
 
-// Converted imports
-// use std::string::String as T;
-// use feedback::utils::get_current_ist_date_with_format;
-// use eulerhs::prelude::*;
-// use std::vec::Vec;
-// use std::vec::Vec;
-// use gateway_decider::utils as GU;
-// use gateway_decider::types::{RoutingFlowType, GatewayScoringData, ScoreKeyType};
-// use utils::config::merchant_config as MC;
-// use feedback::types::*;
-// use feedback::utils as U;
-// use feedback::utils::*;
-// use std::string::String as TE;
-// use eulerhs::tenant_redis_layer as RC;
-// use utils::redis::cache as Cutover;
-// use eulerhs::language as LogUtils;
-// use control::monad::extra::maybe_m;
-// use control::monad::except::run_except;
-// use db::storage::types::merchant_account as MerchantAccount;
-// use utils::redis as Redis;
-// use feedback::utils::{log_gateway_score_type, get_producer_key};
-// use gateway_decider::types as UpdateStatus;
-// use feedback::utils::*;
-// use utils::redis::feature::is_feature_enabled;
-// use eulerhs::language as L;
-// use serde_json as A;
-// use std::vec::Vec as BSL;
-// use feedback::types::{TxnCardInfo, PaymentMethodType, MerchantGatewayAccount};
 use crate::decider::gatewaydecider::utils as GU;
 use crate::logger;
 use crate::redis::cache::findByNameFromRedis;
@@ -195,62 +167,12 @@ pub async fn updateScoreAndQueue(
         GatewayScoringType::Reward => ("1".into(), true),
         _ => ("0".into(), false),
     };
-    // let is_debug_mode_enabled = isFeatureEnabled(
-    //     DC::enableDebugModeOnSrV3.get_key(),
-    //     MID::merchant_id_to_text(txn_detail.merchantId),
-    //     C::kvRedis(),
-    // ).await;
-    // if is_debug_mode_enabled {
-    //     let _ = RC::rHDelB(
-    //         C::kvRedis,
-    //         &format!(
-    //             "{}{}",
-    //             C::pendingTxnsKeyPrefix,
-    //             txn_detail.merchantId.clone()
-    //         ),
-    //         &[txn_detail.txnUuid.clone()],
-    //     );
-    // } else {
-    //     match app::get_tenant_app_state()
-    //         .await
-    //         .redis_conn
-    //         .conn
-    //         .delete_key(&[format!(
-    //             "{}{}",
-    //             C::pendingTxnsKeyPrefix,
-    //             txn_detail.merchantId.clone()
-    //         )])
-    //         .await
-    //     {
-    //         Ok(res) => (),
-    //         Err(err) => {
-    //             // Log an error if there's an issue deleting the score key
-    //             // L::log_error_v(
-    //             //     "deleteScoreKeyIfBucketSizeChanges",
-    //             //     "Error while deleting score key in redis",
-    //             //     err
-    //             // ).await;
-    //             ()
-    //         }
-    //     }
-    // }
     let _current_ist_time = getCurrentIstDateWithFormat("YYYY-MM-DD HH:mm:SS.sss".to_string());
     let _date_created = dateInIST(
         txn_detail.clone().dateCreated.to_string(),
         "YYYY-MM-DD HH:mm:SS.sss".to_string(),
     )
     .unwrap_or_default();
-    // let updated_value = if is_debug_mode_enabled {
-    //     TE::decodeUtf8(&BSL::toStrict(&A::encode(&debugBlock(
-    //         txn_detail.clone(),
-    //         current_ist_time.clone(),
-    //         date_created.clone(),
-    //         value.clone(),
-    //     ))))
-    //     .unwrap()
-    // } else {
-    //     value.clone()
-    // };
     // Push the outcome and trim to the current bucket size. The SR score is derived directly
     // from the queue (`get_score_from_redis` = sum/len), so the cached `}score` key is only a
     // cold-start fallback and no longer needs incremental maintenance here.

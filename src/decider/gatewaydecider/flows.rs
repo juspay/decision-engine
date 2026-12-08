@@ -1,6 +1,21 @@
+use super::gw_filter as GF;
+use super::gw_scoring as GS;
 use super::runner::get_gateway_priority;
+use super::runner::handle_fallback_logic;
+use super::types as T;
+use super::types::PriorityLogicFailure;
 use super::types::UnifiedError;
+use super::utils as Utils;
+use super::utils::is_card_transaction;
+use super::utils::is_emandate_transaction;
+use super::utils::is_mandate_transaction;
+use super::utils::is_tpv_mandate_transaction;
+use super::utils::is_tpv_transaction;
+use crate::decider::storage::utils::txn_card_info::is_google_pay_txn;
 use crate::redis::feature::{RedisCompressionConfigCombined, RedisDataStruct};
+use crate::types::card::card_type::card_type_to_text;
+use crate::types::card::card_type::CardType;
+use crate::types::card::txn_card_info::AuthType;
 use axum::response::IntoResponse;
 use masking::PeekInterface;
 use serde_json::json;
@@ -9,25 +24,6 @@ use std::collections::HashMap;
 use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
-// use eulerhs::prelude::*;
-// use eulerhs::language as L;
-// use eulerhs::framework as Framework;
-// use gatewaydecider::flow::*;
-use super::gw_filter as GF;
-use super::gw_scoring as GS;
-use super::runner::handle_fallback_logic;
-use super::types as T;
-use super::types::PriorityLogicFailure;
-use super::utils as Utils;
-use super::utils::is_card_transaction;
-use super::utils::is_emandate_transaction;
-use super::utils::is_mandate_transaction;
-use super::utils::is_tpv_mandate_transaction;
-use super::utils::is_tpv_transaction;
-use crate::decider::storage::utils::txn_card_info::is_google_pay_txn;
-use crate::types::card::card_type::card_type_to_text;
-use crate::types::card::card_type::CardType;
-use crate::types::card::txn_card_info::AuthType;
 // use crate::types::card::txn_card_info::TxnCardInfo;
 use crate::types::card::vault_provider::VaultProvider;
 // use optics_core::{preview, review};
@@ -40,87 +36,6 @@ use crate::types::merchant as ETM;
 use crate::types::merchant::merchant_gateway_account::MerchantGatewayAccount;
 use crate::types::payment_instrument::PaymentMethod;
 use crate::types::txn_details::types as ETTD;
-// use utils::errors::predefined_errors as Errs;
-// use juspay::extra::parsing::{Parsed, parse};
-// use juspay::extra::secret::{SecretContext, makeSecret};
-// use juspay::extra::json as JSON;
-// use juspay::extra::non_empty_text as NE;
-
-// pub fn deciderFullPayloadEndpoint(
-//     headers: Framework::Headers,
-//     session_id: String,
-//     request: T::ApiDeciderFullRequest,
-// ) -> impl L::MonadFlow<Framework::Response> {
-//     L::setLoggerContext("x-request-id", getSessionId(&headers, &session_id));
-//     let response = deciderFullPayloadEndpointParser(request.captures);
-//     match response {
-//         Ok(gw) => Framework::json(gw),
-//         Err(err) => Framework::jsonWithCode(400, err),
-//     }
-// }
-
-// fn getSessionId(headers: &Framework::Headers, session_id: &String) -> String {
-//     match Framework::getHeaderValue("x-request-id", headers) {
-//         Some(id) => id,
-//         None => session_id.clone(),
-//     }
-// }
-
-// pub fn deciderFullPayloadEndpointParser(
-//     request: T::ApiDeciderRequest,
-// ) -> impl L::MonadFlow<Result<T::DecidedGateway, T::ErrorResponse>> {
-//     let parsed_request = V::parseApiDeciderRequest(request);
-//     match parsed_request {
-//         Parsed::Result(req) => {
-//             let merchant_acc = match ETM::loadMerchantByMerchantId(req.orderReference.merchantId) {
-//                 Some(acc) => acc,
-//                 None => {
-// logger::error!(
-//     tag = "getMaccByMerchantId",
-//     "Merchant account for id: {}",
-//     req.orderReference.merchantId
-// );
-//                     L::throwException(Errs::internalError(
-//                         Some("merchant account with the given merchant id not found."),
-//                         Some("merchant account with the given merchant id not found."),
-//                         None,
-//                     ));
-//                 }
-//             };
-//             L::setLoggerContext("merchant_id", Utils::getMId(req.orderReference.merchantId));
-//             if let Some(tenant_id) = merchant_acc.tenantAccountId {
-//                 L::setLoggerContext("tenant_id", tenant_id);
-//             }
-//             L::setLoggerContext("txn_uuid", req.txnDetail.txnUuid);
-//             L::setLoggerContext("order_id", req.orderReference.orderId.unOrderId);
-//             L::setLoggerContext("txn_creation_time", req.txnDetail.dateCreated.to_string());
-//             let resolve_bin = match Utils::fetchExtendedCardBin(req.txnCardInfo) {
-//                 Some(card_bin) => Some(card_bin),
-//                 None => match req.txnCardInfo.cardIsin {
-//                     Some(c_isin) => {
-//                         let res_bin = Utils::getCardBinFromTokenBin(6, c_isin);
-//                         Some(res_bin)
-//                     }
-//                     None => req.txnCardInfo.cardIsin,
-//                 },
-//             };
-// logger::debug!(
-//     tag = "resolveBin of txnCardInfo",
-//     "{:?}",
-//     resolve_bin.clone()
-// );
-//             let request = T::transformRequest(req, merchant_acc, resolve_bin);
-// logger::debug!(
-//     tag = "enforced gateway list",
-//     "{}",
-//     request.enforceGatewayList.to_string()
-// );
-//             let decider_response = deciderFullPayloadHSFunction(request);
-//             decider_response
-//         }
-//         Parsed::Failed(err) => T::handleLeftCase(err.to_string()),
-//     }
-// }
 
 pub trait ResponseDecider {
     type DecidedGateway: IntoResponse;
@@ -253,105 +168,6 @@ fn handle_enforced_gateway(gateway_list: Option<Vec<String>>) -> Option<Vec<Stri
         list => list,
     }
 }
-
-// pub async fn getSupportedGws(
-//     dreq: T::DomainDeciderRequest,
-// ) -> impl L::MonadFlow<Result<(Vec<Gateway>, Vec<(Gateway, String)>), (String, Vec<(Gateway, String)>)>> {
-//     let merchant_prefs = match ETM::getMerchantIPrefsByMId(dreq.txnDetail.merchantId).await {
-//         Some(prefs) => prefs,
-//         None => {
-// logger::error!(
-//     tag = "getMerchantPrefsByMId",
-//     "Merchant iframe preferences not found for id: {}",
-//     dreq.txnDetail.merchantId
-// );
-//             L::throwException(Errs::internalError(
-//                 Some("merchant iframe preferences not found"),
-//                 Some("merchant iframe preferences not found with the given merchant id"),
-//                 None,
-//             ));
-//         }
-//     };
-//     let enforced_gateway_filter = handleEnforcedGateway(dreq.enforceGatewayList);
-//     let resolve_bin = match Utils::fetchExtendedCardBin(dreq.txnCardInfo) {
-//         Some(card_bin) => Some(card_bin),
-//         None => match dreq.txnCardInfo.cardIsin {
-//             Some(c_isin) => {
-//                 let res_bin = Utils::getCardBinFromTokenBin(6, c_isin);
-//                 Some(res_bin)
-//             }
-//             None => dreq.txnCardInfo.cardIsin,
-//         },
-//     };
-// logger::debug!(
-//     tag = "resolveBin of txnCardInfo",
-//     "{:?}",
-//     resolve_bin.clone()
-// );
-//     let m_vault_provider = Utils::getVaultProvider(dreq.cardToken);
-//     let update_txn_card_info = dreq.txnCardInfo.clone().with_card_isin(resolve_bin);
-//     let decider_params = T::DeciderParams {
-//         merchantAccount: dreq.merchantAccount,
-//         orderReference: dreq.orderReference,
-//         txnDetail: dreq.txnDetail,
-//         txnOfferDetails: None,
-//         txnCardInfo: update_txn_card_info,
-//         cardToken: None,
-//         vaultProvider: m_vault_provider,
-//         txnType: dreq.txnType,
-//         merchantPrefs: merchant_prefs,
-//         orderMetadata: dreq.orderMetadata,
-//         enforceGatewayList: enforced_gateway_filter,
-//         priorityLogicOutput: dreq.priorityLogicOutput,
-//         priorityLogicScript: dreq.priorityLogicScript,
-//         isEdccApplied: dreq.isEdccApplied,
-//     };
-//     runGwListFlow(decider_params).await
-// }
-
-// pub async fn runGwListFlow(
-//     deciderParams: T::DeciderParams,
-// ) -> impl L::MonadFlow<Result<(Vec<Gateway>, Vec<(Gateway, String)>), (String, Vec<(Gateway, String)>)>> {
-
-//     let txnCreationTime = deciderParams
-//         .dpTxnDetail
-//         .dateCreated
-//         .clone()
-//         .to_string()
-//         .replace(" ", "T")
-//         .replace(" UTC", "Z");
-//     let mut logger = HashMap::new();
-//     let mut deciderState = T::initial_decider_state(txnCreationTime.clone());
-//     let (functional_gateways, decider_state) = GF::gwFiltersForEligibility(deciderParams.clone(), &mut deciderState).await;
-//     let mut decider_flow =
-//         T::initial_decider_flow(deciderParams.clone(), &mut logger, &mut deciderState).await;
-//     if functional_gateways.is_empty() {
-//         let failure_reason = getDeciderFailureReason(
-//             &mut decider_flow,
-//             &decider_state.debug_filter_list,
-//             None
-//         )
-//         .await;
-
-//         let gw_wise_failure_reason = getDeciderFailureReasonGwWise(
-//             &mut decider_flow,
-//             &decider_state.debug_filter_list,
-//             None
-//         )
-//         .await;
-
-//         Err((failure_reason, gw_wise_failure_reason))
-//     } else {
-//         let gw_wise_failure_reason = getDeciderFailureReasonGwWise(
-//             &mut decider_flow,
-//             &decider_state.debug_filter_list,
-//             None
-//         )
-//         .await;
-
-//         Ok((functional_gateways, gw_wise_failure_reason))
-//     }
-// }
 
 pub async fn run_decider_flow(
     deciderParams: T::DeciderParams,
@@ -555,10 +371,6 @@ pub async fn run_decider_flow(
                 uniqueFunctionalGateways
             );
 
-            // let currentGatewayScoreMap = GS::get_score_with_priority(
-            //     uniqueFunctionalGateways.clone(),
-            //     updatedPriorityLogicOutput.gws.clone(),
-            // );
             let currentGatewayScoreMap = GS::scoring_flow(
                 &mut decider_flow,
                 uniqueFunctionalGateways.clone(),
@@ -715,15 +527,6 @@ pub async fn run_decider_flow(
                         &deciderParams.dpTxnDetail.txnId,
                         decidedGateway
                     );
-
-                    // addMetricsToStream(
-                    //     Some(decidedGateway.as_ref()),
-                    //     finalDeciderApproach.clone(),
-                    //     updatedPriorityLogicOutput.priorityLogicTag.clone(),
-                    //     &st,
-                    //     &deciderParams,
-                    //     &currentGatewayScoreMap
-                    // ).await?;
 
                     if let Some(ref priority_map) = gatewayPriorityMap {
                         logger::debug!(
@@ -958,32 +761,6 @@ async fn filter_functional_gateways_with_enforcement(
     }
 }
 
-// fn makeFirstLetterSmall(s: &str) -> String {
-//     let mut chars = s.chars();
-//     match chars.next() {
-//         None => String::new(),
-//         Some(f) => f.to_lowercase().collect::<String>() + chars.as_str(),
-//     }
-// }
-
-// async fn addMetricsToStream(
-//     decidedGateway: Option<&Gateway>,
-//     finalDeciderApproach: T::RoutingApproach,
-//     mPriorityLogicTag: Option<String>,
-//     st: &T::DeciderState,
-//     deciderParams: &T::DeciderParams,
-//     currentGatewayScoreMap: &HashMap<Gateway, f64>
-// ) -> Result<(), Box<dyn std::error::Error>> {
-//     Utils::pushToStream(
-//         decidedGateway,
-//         finalDeciderApproach,
-//         mPriorityLogicTag,
-//         currentGatewayScoreMap,
-//         deciderParams,
-//         st
-//     ).await
-// }
-
 fn getValidationType(
     txnDetail: &ETTD::TxnDetail,
     txnCardInfo: &TxnCardInfo,
@@ -1004,38 +781,6 @@ fn getValidationType(
         None
     }
 }
-
-// pub async fn getDeciderFailureReasonGwWise(
-//     decider_flow: &mut T::DeciderFlow<'_>,
-//     debug_filter_list: Vec<T::DebugFilterEntry>,
-//     priority_logic_output: Option<T::GatewayPriorityLogicOutput>,
-// ) -> Vec<(Gateway, String)> {
-//     let filter_list_sorted = sortedFilterList(&debug_filter_list);
-
-//     let configured_gateways_m = filter_list_sorted
-//         .iter()
-//         .find(|(filter_name, _)| filter_name == "filterFunctionalGatewaysForCurrency");
-//     let configured_gateways = configured_gateways_m
-//         .map(|(_, gateways)| gateways.clone())
-//         .unwrap_or_default();
-//     let mut results = Vec::new();
-//     for gateway in configured_gateways {
-//         let gw_eliminated_filter = filter_list_sorted
-//             .iter()
-//             .find(|(_, filter_gateways)| !filter_gateways.contains(&gateway));
-
-//         let failure_reason = getFailureReasonWithFilter(
-//             decider_flow,
-//             debug_filter_list.clone(),
-//             priority_logic_output.clone(),
-//             gw_eliminated_filter.cloned(),
-//         )
-//         .await;
-
-//         if !decider_flow.writer.functionalGateways.contains(&gateway) {
-//             results.push((gateway, failure_reason));
-//         }
-//     }
 
 //     results
 // }
