@@ -1,3 +1,7 @@
+use crate::analytics::{
+    serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
+    FlowType,
+};
 use crate::generics::Repository;
 use crate::storage::backend::schema::routing_algorithm::dsl;
 use crate::{
@@ -468,7 +472,7 @@ fn serialize_routing_create_analytics_details(
     response: &RoutingDictionaryRecord,
     algorithm_name: &str,
 ) -> Option<String> {
-    crate::analytics::serialize_details(&RoutingCreateAnalyticsDetails {
+    serialize_details(&RoutingCreateAnalyticsDetails {
         request,
         response,
         algorithm_name,
@@ -480,7 +484,7 @@ fn serialize_routing_evaluate_analytics_details(
     response: &RoutingEvaluateResponse,
     rule_name: Option<&str>,
 ) -> Option<String> {
-    crate::analytics::serialize_details(&RoutingEvaluateAnalyticsDetails {
+    serialize_details(&RoutingEvaluateAnalyticsDetails {
         request,
         response,
         rule_name,
@@ -494,7 +498,7 @@ fn serialize_routing_evaluate_error_analytics_details(
     error_message: &str,
     api_error: &Option<Value>,
 ) -> Option<String> {
-    crate::analytics::serialize_details(&RoutingEvaluateErrorAnalyticsDetails {
+    serialize_details(&RoutingEvaluateErrorAnalyticsDetails {
         request,
         response: RoutingEvaluateErrorResponseDetails {
             status,
@@ -734,7 +738,7 @@ pub async fn routing_create(
         timestamp,
     );
     logger::debug!("Response: {response:?}");
-    crate::analytics::DomainAnalyticsEvent {
+    DomainAnalyticsEvent {
         merchant_id: Some(analytics_created_by),
         request_id,
         global_request_id,
@@ -746,12 +750,9 @@ pub async fn routing_create(
             &analytics_config_name,
         ),
         event_stage: Some("routing_created".to_string()),
-        ..crate::analytics::DomainAnalyticsEvent::new(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                create_flow_type,
-            ),
-            crate::analytics::AnalyticsRoute::RoutingCreate,
+        ..DomainAnalyticsEvent::new(
+            AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, create_flow_type),
+            AnalyticsRoute::RoutingCreate,
         )
     }
     .emit();
@@ -875,7 +876,7 @@ async fn no_active_algorithm_response(
 ) -> RoutingEvaluateResponse {
     let response = build_no_active_algorithm_response(state, payload).await;
     if flows.emit_events {
-        crate::analytics::DomainAnalyticsEvent {
+        DomainAnalyticsEvent {
             merchant_id: Some(payload.created_by.clone()),
             payment_id: payload.payment_id.clone(),
             gateway: preview_gateway(&response),
@@ -884,12 +885,10 @@ async fn no_active_algorithm_response(
             request_id,
             global_request_id,
             trace_id,
-            ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::RuleBasedRouting,
-                    crate::analytics::FlowType::RoutingEvaluatePreview,
-                ),
-            )
+            ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
+                ApiFlow::RuleBasedRouting,
+                FlowType::RoutingEvaluatePreview,
+            ))
         }
         .emit();
     }
@@ -971,7 +970,7 @@ fn validate_evaluation_parameters(
 struct EvaluationOutcome {
     response: RoutingEvaluateResponse,
     rule_name: Option<String>,
-    flow_type: crate::analytics::FlowType,
+    flow_type: FlowType,
     /// Set when the active algorithm is an A/B experiment that attributes this payment to an arm.
     ab_evaluation: Option<AbEvaluation>,
 }
@@ -1280,18 +1279,18 @@ pub(crate) async fn routing_evaluate_with_analytics(
         "Received routing evaluation request"
     );
     if flows.emit_events {
-        crate::analytics::DomainAnalyticsEvent {
+        DomainAnalyticsEvent {
             merchant_id: Some(payload.created_by.clone()),
             payment_id: payload.payment_id.clone(),
             request_id: request_id.clone(),
             global_request_id: global_request_id.clone(),
             trace_id: trace_id.clone(),
-            ..crate::analytics::DomainAnalyticsEvent::request_hit(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::RuleBasedRouting,
-                    crate::analytics::FlowType::RoutingEvaluateRequestHit,
+            ..DomainAnalyticsEvent::request_hit(
+                AnalyticsFlowContext::new(
+                    ApiFlow::RuleBasedRouting,
+                    FlowType::RoutingEvaluateRequestHit,
                 ),
-                crate::analytics::AnalyticsRoute::RoutingEvaluate,
+                AnalyticsRoute::RoutingEvaluate,
             )
         }
         .emit();
@@ -1423,7 +1422,7 @@ pub(crate) async fn routing_evaluate_with_analytics(
                 rule_name.as_deref(),
             ),
         };
-        crate::analytics::DomainAnalyticsEvent {
+        DomainAnalyticsEvent {
             merchant_id: Some(payload.created_by.clone()),
             payment_id: payload.payment_id.clone(),
             gateway: preview_gateway(&response),
@@ -1433,12 +1432,10 @@ pub(crate) async fn routing_evaluate_with_analytics(
             request_id,
             global_request_id,
             trace_id,
-            ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::RuleBasedRouting,
-                    preview_flow_type,
-                ),
-            )
+            ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
+                ApiFlow::RuleBasedRouting,
+                preview_flow_type,
+            ))
         }
         .emit();
     }
@@ -1476,18 +1473,18 @@ pub async fn routing_evaluate_batch(
         entry_count = payload.requests.len(),
         "Received batch routing evaluation request"
     );
-    crate::analytics::DomainAnalyticsEvent {
+    DomainAnalyticsEvent {
         merchant_id: Some(payload.created_by.clone()),
         payment_id: batch_payment_id.clone(),
         request_id: request_id.clone(),
         global_request_id: global_request_id.clone(),
         trace_id: trace_id.clone(),
-        ..crate::analytics::DomainAnalyticsEvent::request_hit(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                crate::analytics::FlowType::RoutingEvaluateRequestHit,
+        ..DomainAnalyticsEvent::request_hit(
+            AnalyticsFlowContext::new(
+                ApiFlow::RuleBasedRouting,
+                FlowType::RoutingEvaluateRequestHit,
             ),
-            crate::analytics::AnalyticsRoute::RoutingEvaluate,
+            AnalyticsRoute::RoutingEvaluate,
         )
     }
     .emit();
@@ -1595,7 +1592,7 @@ pub async fn routing_evaluate_batch(
             let response = RoutingBatchResponse { results };
             // One preview event for the whole call: the batch is one evaluation moment,
             // and its per-entry answers live in the event's details.
-            crate::analytics::DomainAnalyticsEvent {
+            DomainAnalyticsEvent {
                 merchant_id: Some(payload.created_by.clone()),
                 payment_id: call_payment_id,
                 gateway: response.results.first().and_then(preview_gateway),
@@ -1604,12 +1601,10 @@ pub async fn routing_evaluate_batch(
                 request_id: request_id.clone(),
                 global_request_id: global_request_id.clone(),
                 trace_id: trace_id.clone(),
-                ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
-                    crate::analytics::AnalyticsFlowContext::new(
-                        crate::analytics::ApiFlow::RuleBasedRouting,
-                        crate::analytics::FlowType::RoutingEvaluatePreview,
-                    ),
-                )
+                ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
+                    ApiFlow::RuleBasedRouting,
+                    FlowType::RoutingEvaluatePreview,
+                ))
             }
             .emit();
             return Ok(Json(response));
@@ -1632,12 +1627,7 @@ pub async fn routing_evaluate_batch(
 
     let call_payment_id = batch_payment_id.clone();
     let mut entry_outcomes: Vec<Value> = Vec::with_capacity(payload.requests.len());
-    let mut first_success: Option<(
-        crate::analytics::FlowType,
-        Option<String>,
-        Option<String>,
-        String,
-    )> = None;
+    let mut first_success: Option<(FlowType, Option<String>, Option<String>, String)> = None;
     let mut first_entry_error: Option<(ContainerError<EuclidErrors>, &'static str)> = None;
     let mut failed_entries: usize = 0;
     let mut results = Vec::with_capacity(payload.requests.len());
@@ -1736,7 +1726,7 @@ pub async fn routing_evaluate_batch(
         ok_status
     };
     let response = RoutingBatchResponse { results };
-    crate::analytics::DomainAnalyticsEvent {
+    DomainAnalyticsEvent {
         merchant_id: Some(payload.created_by.clone()),
         payment_id: call_payment_id,
         gateway: call_gateway,
@@ -1751,12 +1741,10 @@ pub async fn routing_evaluate_batch(
         request_id: request_id.clone(),
         global_request_id: global_request_id.clone(),
         trace_id: trace_id.clone(),
-        ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                call_flow_type,
-            ),
-        )
+        ..DomainAnalyticsEvent::rule_evaluation_preview(AnalyticsFlowContext::new(
+            ApiFlow::RuleBasedRouting,
+            call_flow_type,
+        ))
     }
     .emit();
     // Failed entries also surface once in error analytics, carrying the first
@@ -1792,7 +1780,7 @@ fn serialize_batch_analytics_details(
     entries: &[Value],
     failed_count: usize,
 ) -> Option<String> {
-    crate::analytics::serialize_details(&RoutingBatchAnalyticsDetails {
+    serialize_details(&RoutingBatchAnalyticsDetails {
         request,
         response,
         created_by: &request.created_by,
@@ -1839,7 +1827,7 @@ fn record_routing_evaluate_preview_error(
         .map(str::to_string)
         .unwrap_or_else(|| error.get_inner().to_string());
 
-    crate::analytics::DomainAnalyticsEvent {
+    DomainAnalyticsEvent {
         merchant_id: Some(payload.created_by.clone()),
         payment_id: payload.payment_id.clone(),
         request_id,
@@ -1853,12 +1841,9 @@ fn record_routing_evaluate_preview_error(
             &response_payload,
         ),
         event_stage: Some(event_stage.to_string()),
-        ..crate::analytics::DomainAnalyticsEvent::error(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                crate::analytics::FlowType::RoutingEvaluateError,
-            ),
-            crate::analytics::AnalyticsRoute::RoutingEvaluate,
+        ..DomainAnalyticsEvent::error(
+            AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, FlowType::RoutingEvaluateError),
+            AnalyticsRoute::RoutingEvaluate,
             error_code,
             error_message.clone(),
         )

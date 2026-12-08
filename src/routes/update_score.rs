@@ -1,4 +1,8 @@
 use crate::analytics::payload::{masked_payload, omitted_payload};
+use crate::analytics::{
+    serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
+    FlowType,
+};
 use crate::custom_extractors::{RequestIds, ScopedJson, ScopedJsonRejection};
 use crate::decider::gatewaydecider::types::{ErrorResponse, UnifiedError};
 use crate::feedback::gateway_scoring_service::{
@@ -67,20 +71,20 @@ pub async fn update_score(
             let analytics_stage = e.analytics_stage().to_string();
             let error_response = e.into_error_response();
 
-            crate::analytics::DomainAnalyticsEvent {
+            DomainAnalyticsEvent {
                 global_request_id: global_request_id.clone(),
                 trace_id: trace_id.clone(),
-                details: crate::analytics::serialize_details(&UpdateScoreReadFailureDetail {
+                details: serialize_details(&UpdateScoreReadFailureDetail {
                     request_id: x_request_id,
                     query_params: log.query_params(),
                 }),
                 event_stage: Some(analytics_stage),
-                ..crate::analytics::DomainAnalyticsEvent::error(
-                    crate::analytics::AnalyticsFlowContext::new(
-                        crate::analytics::ApiFlow::DynamicRouting,
-                        crate::analytics::FlowType::UpdateScoreLegacyError,
+                ..DomainAnalyticsEvent::error(
+                    AnalyticsFlowContext::new(
+                        ApiFlow::DynamicRouting,
+                        FlowType::UpdateScoreLegacyError,
                     ),
-                    crate::analytics::AnalyticsRoute::UpdateScore,
+                    AnalyticsRoute::UpdateScore,
                     error_response.error_code.clone(),
                     error_response.error_message.clone(),
                 )
@@ -115,23 +119,21 @@ pub async fn update_score(
                     ),
                 );
 
-                crate::analytics::DomainAnalyticsEvent {
+                DomainAnalyticsEvent {
                     merchant_id: Some(merchant_id_txt.clone()),
                     global_request_id: global_request_id.clone(),
                     trace_id: trace_id.clone(),
-                    details: crate::analytics::serialize_details(
-                        &UpdateScoreValidationFailureDetail {
-                            request_id: x_request_id,
-                            reason: "gateway_missing",
-                        },
-                    ),
+                    details: serialize_details(&UpdateScoreValidationFailureDetail {
+                        request_id: x_request_id,
+                        reason: "gateway_missing",
+                    }),
                     event_stage: Some("validation_failed".to_string()),
-                    ..crate::analytics::DomainAnalyticsEvent::error(
-                        crate::analytics::AnalyticsFlowContext::new(
-                            crate::analytics::ApiFlow::DynamicRouting,
-                            crate::analytics::FlowType::UpdateScoreLegacyError,
+                    ..DomainAnalyticsEvent::error(
+                        AnalyticsFlowContext::new(
+                            ApiFlow::DynamicRouting,
+                            FlowType::UpdateScoreLegacyError,
                         ),
-                        crate::analytics::AnalyticsRoute::UpdateScore,
+                        AnalyticsRoute::UpdateScore,
                         error_response.error_code.clone(),
                         error_response.error_message.clone(),
                     )
@@ -193,10 +195,10 @@ pub async fn update_score(
                 enforce_failure,
                 gateway_reference_id,
                 txn_latency,
-                crate::analytics::AnalyticsRoute::UpdateScore,
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::DynamicRouting,
-                    crate::analytics::FlowType::UpdateScoreLegacyScoreSnapshot,
+                AnalyticsRoute::UpdateScore,
+                AnalyticsFlowContext::new(
+                    ApiFlow::DynamicRouting,
+                    FlowType::UpdateScoreLegacyScoreSnapshot,
                 ),
                 redis_comp_config_final,
                 None,
