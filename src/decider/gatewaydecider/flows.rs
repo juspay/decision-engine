@@ -1,10 +1,13 @@
+use super::flow_new::{
+    add_preferred_gateways_to_priority_list, filter_functional_gateways_with_enforcement,
+    get_gateway_to_mga_id_map_f, handle_enforced_gateway,
+};
 use super::runner::get_gateway_priority;
 use super::types::UnifiedError;
 use crate::redis::feature::{RedisCompressionConfigCombined, RedisDataStruct};
 use axum::response::IntoResponse;
 use masking::PeekInterface;
 use serde_json::json;
-use serde_json::Value as AValue;
 use std::collections::HashMap;
 use std::option::Option;
 use std::string::String;
@@ -15,9 +18,7 @@ use std::vec::Vec;
 // use gatewaydecider::flow::*;
 use super::gw_filter as GF;
 use super::gw_scoring as GS;
-use super::runner::handle_fallback_logic;
 use super::types as T;
-use super::types::PriorityLogicFailure;
 use super::utils as Utils;
 use super::utils::is_card_transaction;
 use super::utils::is_emandate_transaction;
@@ -37,7 +38,6 @@ use crate::logger;
 use crate::types::card::txn_card_info::TxnCardInfo;
 use crate::types::gateway_card_info::ValidationType;
 use crate::types::merchant as ETM;
-use crate::types::merchant::merchant_gateway_account::MerchantGatewayAccount;
 use crate::types::payment_instrument::PaymentMethod;
 use crate::types::txn_details::types as ETTD;
 // use utils::errors::predefined_errors as Errs;
@@ -244,14 +244,6 @@ pub async fn decider_full_payload_hs_function(
         dpRedisCompressionConfig: redis_compression_config,
     };
     run_decider_flow(decider_params, true).await
-}
-
-fn handle_enforced_gateway(gateway_list: Option<Vec<String>>) -> Option<Vec<String>> {
-    match gateway_list {
-        None => None,
-        Some(list) if list.is_empty() => None,
-        list => list,
-    }
 }
 
 // pub async fn getSupportedGws(
@@ -862,99 +854,6 @@ pub async fn run_decider_flow(
                 is_dynamic_mga_enabled: isDynamicMGAEnabled,
             })
         }
-    }
-}
-
-fn get_gateway_to_mga_id_map_f(
-    allMgas: &Vec<MerchantGatewayAccount>,
-    gateways: &Vec<String>,
-) -> AValue {
-    json!(gateways
-        .iter()
-        .map(|x| {
-            (
-                x.to_string(),
-                allMgas
-                    .iter()
-                    .find(|mga| mga.gateway == *x)
-                    .map(|mga| mga.id.merchantGwAccId),
-            )
-        })
-        .collect::<HashMap<_, _>>())
-}
-
-fn add_preferred_gateways_to_priority_list(
-    gwPriority: Vec<String>,
-    preferredGatewayM: Option<String>,
-) -> Vec<String> {
-    match preferredGatewayM {
-        None => gwPriority,
-        Some(pgw) => {
-            let mut list = gwPriority;
-            list.retain(|gw| *gw != pgw);
-            list.insert(0, pgw);
-            list
-        }
-    }
-}
-
-async fn filter_functional_gateways_with_enforcement(
-    decider_flow: &mut T::DeciderFlow<'_>,
-    fGws: &[String],
-    priorityGws: &[String],
-    plOp: &T::GatewayPriorityLogicOutput,
-    preferredGw: Option<String>,
-) -> (Vec<String>, T::GatewayPriorityLogicOutput) {
-    let enforcedGateways = fGws
-        .iter()
-        .filter(|&gw| priorityGws.contains(gw))
-        .cloned()
-        .collect::<Vec<_>>();
-    if enforcedGateways.is_empty() && decider_flow.get().dpPriorityLogicOutput.is_none() {
-        let mCardInfo =
-            Utils::get_card_info_by_bin(decider_flow.get().dpTxnCardInfo.card_isin.clone()).await;
-        let updatedPlOp = handle_fallback_logic(
-            decider_flow.get().dpMerchantAccount.clone(),
-            decider_flow.get().dpOrder.clone(),
-            decider_flow.get().dpTxnDetail.clone(),
-            decider_flow.get().dpTxnCardInfo.clone(),
-            mCardInfo.clone(),
-            decider_flow.writer.internalMetaData.clone(),
-            decider_flow.get().dpOrderMetadata.metadata.clone(),
-            plOp.clone(),
-            PriorityLogicFailure::NullAfterEnforce,
-        )
-        .await;
-        let fallBackGwPriority =
-            add_preferred_gateways_to_priority_list(updatedPlOp.gws.clone(), preferredGw);
-        if updatedPlOp.is_enforcement {
-            let updatedEnforcedGateways = fGws
-                .iter()
-                .filter(|&gw| fallBackGwPriority.contains(gw))
-                .cloned()
-                .collect::<Vec<_>>();
-            if updatedEnforcedGateways.is_empty() {
-                let updatedPlOp = handle_fallback_logic(
-                    decider_flow.get().dpMerchantAccount.clone(),
-                    decider_flow.get().dpOrder.clone(),
-                    decider_flow.get().dpTxnDetail.clone(),
-                    decider_flow.get().dpTxnCardInfo.clone(),
-                    mCardInfo.clone(),
-                    decider_flow.writer.internalMetaData.clone(),
-                    decider_flow.get().dpOrderMetadata.metadata.clone(),
-                    updatedPlOp,
-                    PriorityLogicFailure::NullAfterEnforce,
-                )
-                .await;
-                (updatedEnforcedGateways, updatedPlOp)
-            } else {
-                (updatedEnforcedGateways, updatedPlOp)
-            }
-        } else {
-            (fGws.to_vec(), updatedPlOp)
-        }
-    } else {
-        (enforcedGateways, plOp.clone())
     }
 }
 

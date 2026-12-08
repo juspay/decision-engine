@@ -345,7 +345,7 @@ async fn perform_hybrid_routing(
     }
 }
 
-fn handle_enforced_gateway(gateway_list: Option<Vec<String>>) -> Option<Vec<String>> {
+pub(super) fn handle_enforced_gateway(gateway_list: Option<Vec<String>>) -> Option<Vec<String>> {
     match gateway_list {
         None => None,
         Some(list) if list.is_empty() => None,
@@ -1055,8 +1055,11 @@ pub async fn run_decider_flow(
     }
 }
 
-#[allow(dead_code)]
-fn get_gateway_to_mga_id_map_f(allMgas: &[MerchantGatewayAccount], gateways: &[String]) -> AValue {
+/// Shared with the legacy decider in `flows.rs`.
+pub(super) fn get_gateway_to_mga_id_map_f(
+    allMgas: &[MerchantGatewayAccount],
+    gateways: &[String],
+) -> AValue {
     json!(gateways
         .iter()
         .map(|x| {
@@ -1089,7 +1092,7 @@ fn fallback_gateways_from_score_map(
         .collect()
 }
 
-fn add_preferred_gateways_to_priority_list(
+pub(super) fn add_preferred_gateways_to_priority_list(
     gwPriority: Vec<String>,
     preferredGateway: Option<String>,
 ) -> Vec<String> {
@@ -1104,7 +1107,7 @@ fn add_preferred_gateways_to_priority_list(
     }
 }
 
-async fn filter_functional_gateways_with_enforcement(
+pub(super) async fn filter_functional_gateways_with_enforcement(
     decider_flow: &mut T::DeciderFlow<'_>,
     fGws: &[String],
     priorityGws: &[String],
