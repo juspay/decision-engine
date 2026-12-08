@@ -39,6 +39,12 @@ impl CommitmentInputs {
             .map(|c| c.day_secs)
             .unwrap_or(super::math::SECS_PER_DAY)
     }
+
+    /// A `test_minutes` cycle: its contract day is shorter than a calendar day, which a calendar
+    /// cycle's never is (`test_day_secs` is held under an hour). The dashboard reads it the same way.
+    pub fn is_test_cycle(&self) -> bool {
+        self.day_secs() < super::math::SECS_PER_DAY
+    }
 }
 
 /// One promise the merchant made to one PSP.

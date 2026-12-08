@@ -37,7 +37,7 @@ pub async fn load(
     let mut events = Vec::new();
     let merchant_id = query.merchant_id.as_str();
 
-    // Forecast runs, which carry the eliminations — one event per controller run.
+    // Forecast runs, which carry the eliminations — one event per change in what the plan decided.
     let mut builder = BoundQueryBuilder::new(DOMAIN_TABLE);
     builder.extend_selects(["created_at_ms".to_string(), "details".to_string()]);
     base_filters(
