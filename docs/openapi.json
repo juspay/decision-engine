@@ -4313,7 +4313,7 @@
           "Analytics"
         ],
         "summary": "Explain an incident",
-        "description": "Why approval dropped in the incident window start_ms..end_ms: the smallest slice of payments that holds the drop. The window is compared with the period just before it (four times its length, between 1 and 24 hours). For any slice, extra failures are failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, the search narrows to an attribute value (connector, payment method, payment method type, card network, card BIN, currency, country, auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows further. Accepts the timeline's filters, so the drop is explained within what the page shows.",
+        "description": "Why approval dropped in the incident window start_ms..end_ms: the smallest slice of payments that holds the drop. The window is compared with the period just before it (four times its length, between 1 and 24 hours). For any slice, extra failures are failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, the search narrows to an attribute value (connector, payment method, payment method type, card network, currency, country, auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows further. Accepts the timeline's filters, so the drop is explained within what the page shows.",
         "security": [
           {
             "BearerAuth": []

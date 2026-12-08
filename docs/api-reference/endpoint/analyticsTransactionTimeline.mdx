@@ -30,7 +30,7 @@ export TENANT_HEADER="x-tenant-id: public"
 - Method and path: `GET /analytics/transaction-timeline`
 - Parameters:
   - `x-tenant-id` (header, required, string) — see [Environment setup](https://github.com/juspay/decision-engine/blob/main/docs/api-refs/api-ref.mdx#environment-setup).
-  - `dimension` (query, required, string) — one of `connector`, `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `card_is_in`, `currency`, `country`, `auth_type`.
+  - `dimension` (query, optional, string) — one of `connector` (default), `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `currency`, `country`, `auth_type`.
   - `sr_dimension` (query, optional, string) — only payments decided in this SR dimension, as `GET /analytics/transaction-timeline/dimensions` lists it (e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`).
   - `range` (query, optional, string)
   - `start_ms` (query, optional, integer)
@@ -83,7 +83,7 @@ An unknown `dimension` is rejected:
 ```json
 {
   "code": "TE_03",
-  "message": "Failed while validation: dimension must be one of connector, payment_method_type, payment_method, card_network, card_is_in, currency, country, auth_type",
+  "message": "Failed while validation: dimension must be one of connector, sr_dimension, payment_method_type, payment_method, card_network, currency, country, auth_type",
   "data": null
 }
 ```

@@ -31,7 +31,7 @@ export const SEVERITY_LABEL: Record<Severity, string> = {
   critical: 'Critical',
 }
 
-export type SignalKind = 'auth' | 'connector' | 'segment' | 'api_errors' | 'fallback' | 'volume' | 'pending'
+export type SignalKind = 'auth' | 'connector' | 'segment' | 'api_errors' | 'volume' | 'pending'
 
 export type Signal = {
   /** Stable across buckets, so consecutive buckets with the same problem merge into one incident. */
@@ -161,7 +161,6 @@ const CONNECTOR_DROP = { critical: 40, warning: 20, notice: 10 }
 const SEGMENT_MIN_OUTCOMES = 5
 /** A segment is only called out when its drop is this much worse than the whole bucket's. */
 const SEGMENT_EXCESS_PP = 10
-const FALLBACK_APPROACH = 'DEFAULT'
 /** Outcomes are expected within this long; older buckets with many missing ones are flagged. */
 const OUTCOME_SETTLE_MS = 60 * 60 * 1000
 
@@ -371,14 +370,6 @@ export function buildSliceStory(
     bump(entry(reasonsByBucketValue, `${reason.bucket_ms}|${reason.value}`, newCounts))
   }
 
-  const fallbackByBucket = new Map<number, { fallback: number; total: number }>()
-  for (const approach of data.approaches) {
-    if (!matches(approach, filterValue)) continue
-    const fallback = entry(fallbackByBucket, approach.bucket_ms, () => ({ fallback: 0, total: 0 }))
-    fallback.total += approach.count
-    if (approach.routing_approach === FALLBACK_APPROACH) fallback.fallback += approach.count
-  }
-
   // Per bucket: every rejected call, and the error behind the most of them (first one on a tie).
   const errorsByBucket = new Map<number, { count: number; top: TimelineApiError }>()
   for (const error of data.api_errors) {
@@ -537,23 +528,7 @@ export function buildSliceStory(
       })
     }
 
-    // 5. Routing fell back to the default order instead of steering by success rate.
-    const fallback = fallbackByBucket.get(bucketMs)
-    if (fallback && fallback.total >= 10) {
-      const share = fallback.fallback / fallback.total
-      if (share >= 0.2) {
-        signals.push({
-          key: 'fallback',
-          kind: 'fallback',
-          severity: share >= 0.5 ? 'warning' : 'notice',
-          payments: fallback.fallback,
-          title: `${pct(share * 100)} on fallback routing`,
-          detail: 'Success-rate scores unavailable',
-        })
-      }
-    }
-
-    // 6. Traffic far off its recent level.
+    // 5. Traffic far off its recent level.
     const recent = median(history.slice(-4))
     if (!partial && recent !== null && recent >= 20) {
       if (acc.total < recent * 0.35 && quietBuckets?.has(bucketMs)) {
@@ -581,7 +556,7 @@ export function buildSliceStory(
     }
     if (!partial && acc.total > 0) history.push(acc.total)
 
-    // 7. Outcomes that never came back.
+    // 6. Outcomes that never came back.
     if (endMs <= nowMs - OUTCOME_SETTLE_MS && acc.total >= 10 && acc.pending / acc.total >= 0.3) {
       signals.push({
         key: 'pending',
@@ -608,7 +583,7 @@ export function buildSliceStory(
     })
   }
 
-  // 8. Approval across a whole merchant-wide incident, for values too thin to judge per interval.
+  // 7. Approval across a whole merchant-wide incident, for values too thin to judge per interval.
   for (const window of incidentWindows) {
     const inside = buckets.filter((bucket) => bucket.bucketMs >= window.startMs && bucket.bucketMs < window.endMs)
     if (inside.some((bucket) => bucket.signals.some((signal) => signal.kind === 'auth' || signal.kind === 'connector'))) continue
@@ -667,6 +642,7 @@ export function buildIncidents(buckets: BucketStory[]): Incident[] {
           current.peakRank = SEVERITY_RANK[signal.severity]
           current.title = signal.title
           current.detail = signal.detail
+          current.errorCode = signal.errorCode
         }
         continue
       }
@@ -722,10 +698,9 @@ const CAUSE_PRIORITY: Record<SignalKind, number> = {
   connector: 0,
   segment: 1,
   api_errors: 2,
-  fallback: 3,
-  volume: 4,
-  auth: 5,
-  pending: 6,
+  volume: 3,
+  auth: 4,
+  pending: 5,
 }
 
 export function groupEpisodes(incidents: Incident[]): Episode[] {

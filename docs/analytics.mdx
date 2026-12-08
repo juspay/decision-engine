@@ -27,7 +27,7 @@ How payments, attempts and retries are counted:
 
 A value is also told against every payment. When all traffic stops, that quiet spell is listed once (on all payments) and doesn't colour or flag each value's row. And a value too thin to flag interval by interval (one or two payments each, typically because routing moved traffic away from it) is also judged across each merchant-wide incident as a whole: 4 of 5 failing where 6% usually fail colours its row and names it, where each interval alone could pass as chance.
 
-A bar is only coloured when its approval rate fell further than chance explains (an exact binomial test against the usual rate), so thin traffic doesn't raise false alarms. It also flags rejected API calls, fallback routing, traffic drops and spikes, and payments whose outcome was never reported. Data comes from [`GET /analytics/transaction-timeline`](api-reference/endpoint/analyticsTransactionTimeline).
+A bar is only coloured when its approval rate fell further than chance explains (an exact binomial test against the usual rate), so thin traffic doesn't raise false alarms. It also flags rejected API calls, traffic drops and spikes, and payments whose outcome was never reported. Data comes from [`GET /analytics/transaction-timeline`](api-reference/endpoint/analyticsTransactionTimeline).
 
 The other views are split into these sections:
 

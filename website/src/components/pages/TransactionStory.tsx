@@ -462,8 +462,9 @@ function auditLink(
     label = `View ${incident.payments.toLocaleString()} failed payment${incident.payments === 1 ? '' : 's'}`
   }
   if (incident.kind === 'api_errors') {
+    // The count spans every error code; the link opens the one the incident is titled with.
     if (incident.errorCode) params.set('error_code', incident.errorCode)
-    label = `View ${incident.payments.toLocaleString()} rejected request${incident.payments === 1 ? '' : 's'}`
+    label = incident.errorCode ? `View rejected requests with ${incident.errorCode}` : 'View rejected requests'
   }
   if (incident.kind === 'pending') {
     params.set('outcome', 'pending')
@@ -472,8 +473,10 @@ function auditLink(
   if (incident.connector) params.set('gateway', incident.connector)
   const param = AUDIT_PARAM[dimension]
   const value = incident.value ?? focus
-  if (param && value !== null && value !== undefined && value !== '' && !(param === 'gateway' && incident.connector)) {
-    params.set(param, value)
+  if (value !== null && value !== undefined && dimension !== 'sr_dimension') {
+    // The audit page can't filter on this value (a country, or "Not provided"): it would show every value's payments.
+    if (!param || value === '') return null
+    if (!(param === 'gateway' && incident.connector)) params.set(param, value)
   }
   // The audit page has no SR dimension filter, so pin the attributes the dimension fixes instead.
   for (const key of AUDIT_SCOPE_KEYS) {

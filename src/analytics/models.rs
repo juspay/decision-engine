@@ -322,10 +322,9 @@ pub struct AnalyticsRoutingStatsResponse {
 
 /// The payment attribute the transaction timeline splits traffic by. Each maps to one column on
 /// the decision event, so the dimension can never name an arbitrary column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimelineDimension {
-    #[default]
     Connector,
     PaymentMethodType,
     PaymentMethod,
@@ -363,11 +362,6 @@ impl TimelineDimension {
             "sr_dimension" => Some(Self::SrDimension),
             _ => None,
         }
-    }
-
-    /// Whether routing chooses this attribute (the connector) rather than the payment carrying it.
-    pub const fn is_routed(self) -> bool {
-        matches!(self, Self::Connector)
     }
 
     /// The decision-event column holding this attribute.

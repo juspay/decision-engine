@@ -598,8 +598,9 @@ pub fn analyse(cells: &[Cell]) -> Analysis {
     let confounded = if slice.is_empty() {
         Vec::new()
     } else {
+        // Only the connector is chosen by routing; other attributes come with the payment.
         (0..ATTRIBUTE_COUNT)
-            .filter(|index| !in_slice(*index) && ATTRIBUTES[*index].is_routed())
+            .filter(|index| !in_slice(*index) && ATTRIBUTES[*index] == TimelineDimension::Connector)
             .filter_map(|index| {
                 let inside = values_of(cells, &slice, index);
                 let everywhere = values_of(cells, &[], index);
