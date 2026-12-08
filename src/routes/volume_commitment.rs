@@ -184,6 +184,10 @@ pub struct VolumeCommitmentView {
     /// however the contract is configured, so the dashboard can say so instead of showing
     /// nothing.
     pub feature_enabled: bool,
+    /// `true` for a test-cycle contract the scheduler no longer forecasts — past its lifetime, or
+    /// test cycles are off here (see `controller::is_scheduled`). The contract stays configured,
+    /// but nothing is paced or steered until it is activated again.
+    pub expired: bool,
     /// Epoch seconds of the last controller tick.
     pub computed_at_epoch_secs: Option<i64>,
     /// How far a nudge may stray from the best-approving PSP.
@@ -307,6 +311,15 @@ async fn pacing_view(merchant_id: String) -> VolumeCommitmentView {
             day_secs: Some(inputs.day_secs()),
             rule_id: Some(inputs.contract_rule_id.clone()),
             ..inactive(merchant_id)
+        };
+    }
+
+    // The scheduler has stopped forecasting this test cycle. Whatever plan is left is stale or
+    // about to be, so the commitments read as expired rather than as waiting for a forecast.
+    if !controller::is_scheduled(&inputs, &deps.config, chrono::Utc::now().timestamp_millis()) {
+        return VolumeCommitmentView {
+            expired: true,
+            ..pending(merchant_id, &inputs)
         };
     }
 
@@ -457,6 +470,7 @@ fn inactive(merchant_id: String) -> VolumeCommitmentView {
         active: false,
         contract_configured: false,
         feature_enabled: false,
+        expired: false,
         computed_at_epoch_secs: None,
         tolerance: None,
         expected_daily_traffic: None,
