@@ -4,8 +4,7 @@
 use crate::app::get_tenant_app_state;
 use crate::error::StorageError;
 use crate::feedback::types::{
-    CachedGatewayScore, InternalMetadata, InternalTrackingInfo, MandateTxnInfo, MandateTxnType,
-    UpdateScorePayload,
+    InternalMetadata, InternalTrackingInfo, MandateTxnInfo, MandateTxnType, UpdateScorePayload,
 };
 use crate::types::money::internal::Money;
 use crate::types::order as ETO;
@@ -465,55 +464,28 @@ pub fn log_gateway_score_type(
     );
 }
 
-// Original Haskell function: writeToCacheWithTTL
-pub async fn writeToCacheWithTTL(
+/// Writes a gateway score to Redis as JSON, expiring after `ttl` seconds. Returns `Ok(0)` once written.
+pub async fn writeToCacheWithTTL<T: serde::Serialize>(
     key: String,
-    cached_gateway_score: CachedGatewayScore,
+    cached_gateway_score: T,
     ttl: i64,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
 ) -> Result<i32, StorageError> {
-    //from CachedGatewayScore convert encoded_score to a encoded json that can be used as a value for redis sextx
     let encoded_score =
         serde_json::to_string(&cached_gateway_score).unwrap_or_else(|_| "".to_string());
-
-    let primary_write = addToCacheWithExpiry(
-        "kv_redis".to_string(),
-        key.clone(),
-        encoded_score,
-        ttl,
-        redis_compression_config,
-    )
-    .await;
-
-    match primary_write {
-        Ok(_) => Ok(0),
-        Err(err) => Err(err),
-    }
-}
-
-// Original Haskell function: addToCacheWithExpiry
-pub async fn addToCacheWithExpiry(
-    _redis_name: String,
-    key: String,
-    value: String,
-    ttl: i64,
-    redis_compression_config: Option<RedisCompressionConfigCombined>,
-) -> Result<(), StorageError> {
     let app_state = get_tenant_app_state().await;
-    let cached_resp = app_state
+    app_state
         .redis_conn
         .setx(
             &key,
-            &value,
+            &encoded_score,
             ttl,
             redis_compression_config,
             RedisDataStruct::STRING,
         )
-        .await;
-    match cached_resp {
-        Ok(_) => Ok(()),
-        Err(_error) => Err(StorageError::InsertError),
-    }
+        .await
+        .map(|_| 0)
+        .map_err(|_| StorageError::InsertError)
 }
 
 // Original Haskell function: deleteFromCache

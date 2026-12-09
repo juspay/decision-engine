@@ -3149,7 +3149,7 @@ pub async fn reset_gateway_score(
             } else {
                 remaining_ttl as i64
             };
-            let result = Utils::writeToCacheWithTTL(
+            let result = crate::feedback::utils::writeToCacheWithTTL(
                 key.clone(),
                 reset_cached_gateway_score.clone(),
                 safe_remaining_ttl,
