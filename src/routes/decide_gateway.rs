@@ -97,13 +97,13 @@ impl IntoResponse for DecidedGateway {
 
 /// Runs the decider and records the request hit, the decision and any failure. Callers that
 /// already hold a parsed request use this directly; `decide_gateway` wraps it with the raw-body
-/// read and parse-failure reporting that only an HTTP entry point can do.
+/// read and parse-failure reporting that only an HTTP entry point can do. `scope` carries the
+/// request's merchant and payment IDs.
 pub(crate) async fn run_decider_with_analytics(
     payload: DomainDeciderRequestForApiCallV2,
     scope: &EventScope,
     cpu_start: Instant,
 ) -> Result<DecidedGateway, ErrorResponse> {
-    let scope = scope.for_payment(&payload.merchant_id, payload.payment_id());
     let auth_type = payload.auth_type();
     DomainAnalyticsEvent {
         auth_type: auth_type.clone(),
@@ -233,6 +233,11 @@ pub async fn decide_gateway(
                 .emit();
             return Err(error_response);
         }
+    };
+    // A parsed body names its merchant and payment, so even its refusal joins that payment's trail.
+    let scope = match &parsed {
+        Ok(payload) => scope.for_payment(&payload.merchant_id, payload.payment_id()),
+        Err(_) => scope,
     };
     let api_decider_request = match parsed {
         Ok(payload) => match payload.check_payment_method() {
