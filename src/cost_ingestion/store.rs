@@ -168,17 +168,17 @@ const REDOWNLOADABLE_SOURCES: [&str; 2] = ["webhook", "poll"];
 /// A re-downloadable job goes back to `pending`, up to `MAX_REQUEUES` times. Any other is failed
 /// with an error that says what to do. Every update is conditional on the row still being stale,
 /// so instances releasing at the same time release each job once.
-async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), IngestError> {
+async fn release_stale(storage: &crate::storage::Storage) -> Result<(), IngestError> {
     let now = crate::utils::date_time::now();
     let stale = || {
         dsl::status
             .eq("processing".to_string())
             .and(dsl::updated_at.lt(now - STALE_AFTER))
     };
-    let storage = |e| IngestError::Storage(format!("{e:?}"));
+    let storage_error = |e| IngestError::Storage(format!("{e:?}"));
 
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        conn,
+    CostIngestion::update_where(
+        storage,
         stale()
             .and(dsl::source.eq_any(REDOWNLOADABLE_SOURCES))
             .and(dsl::attempts.lt(MAX_REQUEUES)),
@@ -189,10 +189,10 @@ async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), I
         ),
     )
     .await
-    .map_err(storage)?;
+    .map_err(storage_error)?;
 
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        conn,
+    CostIngestion::update_where(
+        storage,
         stale().and(dsl::source.eq_any(REDOWNLOADABLE_SOURCES)),
         CostIngestionStatusUpdate {
             status: "failed".to_string(),
@@ -203,10 +203,10 @@ async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), I
         },
     )
     .await
-    .map_err(storage)?;
+    .map_err(storage_error)?;
 
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        conn,
+    CostIngestion::update_where(
+        storage,
         stale(),
         CostIngestionStatusUpdate {
             status: "failed".to_string(),
@@ -215,7 +215,7 @@ async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), I
         },
     )
     .await
-    .map_err(storage)?;
+    .map_err(storage_error)?;
     Ok(())
 }
 
@@ -231,7 +231,7 @@ pub async fn claim_pending(limit: usize) -> Result<Vec<CostIngestion>, IngestErr
         .await
         .map_err(|_| IngestError::Storage("db connection".to_string()))?;
 
-    release_stale(&conn).await?;
+    release_stale(&app_state.db).await?;
 
     // Oldest-first, capped in SQL — a large backlog stays cheap and jobs are claimed in order.
     let pending: Vec<CostIngestion> = dsl::cost_ingestion
