@@ -240,11 +240,19 @@ pub enum TxnObjectType {
 
 pub use gsm::{GsmErrorInfo, GsmInfo};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Serialize, Deserialize, Clone, crate::auth::MerchantScoped)]
+#[serde(rename_all = "camelCase", try_from = "UpdateScoreRequest")]
 pub struct UpdateScorePayload {
+    #[merchant]
     pub merchant_id: String,
+    /// The connector the outcome is for, as the decider scores it: `name:merchant_connector_id`,
+    /// or the bare name for a connector without an account. Sent as `gateway`, or derived from
+    /// `attemptedConnector`.
     pub gateway: String,
+    /// The connector account the payment was attempted on, as `/decide` returned it. When sent,
+    /// the update is checked against the connectors `/decide` offered for the payment, and a
+    /// `gateway` sent with it must name the same connector.
+    pub attempted_connector: Option<crate::types::decide::DecideConnector>,
     pub gateway_reference_id: Option<String>,
     pub status: TxnStatus,
     pub payment_id: String,
@@ -261,6 +269,61 @@ pub struct UpdateScorePayload {
     pub is_smart_retry: Option<bool>,
 }
 
+/// The `/update-gateway-score` body as sent: `gateway` may be left out when `attemptedConnector`
+/// names the connector.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateScoreRequest {
+    merchant_id: String,
+    gateway: Option<String>,
+    attempted_connector: Option<crate::types::decide::DecideConnector>,
+    gateway_reference_id: Option<String>,
+    status: TxnStatus,
+    payment_id: String,
+    enforce_dynamic_routing_failure: Option<bool>,
+    txn_latency: Option<TransactionLatency>,
+    error_info: Option<crate::gsm::GsmErrorInfo>,
+    is_smart_retry: Option<bool>,
+}
+
+impl TryFrom<UpdateScoreRequest> for UpdateScorePayload {
+    type Error = String;
+
+    fn try_from(request: UpdateScoreRequest) -> Result<Self, Self::Error> {
+        let UpdateScoreRequest {
+            merchant_id,
+            gateway,
+            attempted_connector,
+            gateway_reference_id,
+            status,
+            payment_id,
+            enforce_dynamic_routing_failure,
+            txn_latency,
+            error_info,
+            is_smart_retry,
+        } = request;
+        // Whether a `gateway` sent with `attemptedConnector` agrees is checked with the update, so
+        // the answer can say why it was refused.
+        let gateway = match (gateway, attempted_connector.as_ref()) {
+            (Some(gateway), _) => gateway,
+            (None, Some(attempted)) => attempted.identifier(),
+            (None, None) => return Err("missing field `gateway`".to_string()),
+        };
+        Ok(Self {
+            merchant_id,
+            gateway,
+            attempted_connector,
+            gateway_reference_id,
+            status,
+            payment_id,
+            enforce_dynamic_routing_failure,
+            txn_latency,
+            error_info,
+            is_smart_retry,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UpdateScoreResponse {
     pub message: String,
@@ -270,7 +333,19 @@ pub struct UpdateScoreResponse {
     /// GSM lookup result. Present only when `errorInfo` was supplied in the request
     /// and a matching rule was found in the GSM store.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gsm_info: Option<GsmInfo>,
+    pub gsm_info: Option<UpdateScoreGsmInfo>,
+}
+
+/// `gsm_info` on `/update-gateway-score`: the matched GSM rule plus the connectors to retry on.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScoreGsmInfo {
+    #[serde(flatten)]
+    pub rule: GsmInfo,
+    /// `null` for `do_default`; for `retry`, the connectors to retry on, best first (`[]` when all
+    /// were tried), in the shape `attemptedConnector` takes.
+    #[serde(default)]
+    pub retry_connectors: Option<Vec<crate::types::decide::DecideConnector>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -601,3 +676,126 @@ pub struct Date {
 //         x => PaymentMethodType::UNKNOWN(x.to_string()),
 //     }
 // }
+
+impl crate::analytics::payload::ApiEventPayload for UpdateScorePayload {
+    fn payment_id(&self) -> Option<&str> {
+        Some(&self.payment_id)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::{GsmInfo, UpdateScoreGsmInfo, UpdateScorePayload};
+    use crate::types::decide::DecideConnector;
+
+    // `errorInfo` no longer carries the connector; one older callers still send is ignored.
+    #[test]
+    fn an_error_info_connector_is_ignored() {
+        let payload: UpdateScorePayload = serde_json::from_value(serde_json::json!({
+            "merchantId": "m", "gateway": "adyen:mca_ad", "gatewayReferenceId": null,
+            "status": "AUTHORIZATION_FAILED", "paymentId": "p",
+            "enforceDynamicRoutingFailure": null, "txnLatency": null,
+            "errorInfo": {"connector": "stripe", "flow": "Payment", "subFlow": "Authorize",
+                "errorCode": "14", "errorMessage": "Acquirer Fraud",
+                "issuerErrorCode": null, "cardNetwork": null}
+        }))
+        .expect("an update with an old-style errorInfo");
+        let error_info = payload.error_info.expect("errorInfo");
+        assert_eq!(error_info.error_code.as_deref(), Some("14"));
+        assert!(!serde_json::to_value(&error_info)
+            .expect("serialisable")
+            .as_object()
+            .is_some_and(|fields| fields.contains_key("connector")));
+    }
+
+    fn update(fields: serde_json::Value) -> Result<UpdateScorePayload, serde_json::Error> {
+        let mut body =
+            serde_json::json!({"merchantId": "m", "status": "CHARGED", "paymentId": "p"});
+        if let (Some(body), Some(fields)) = (body.as_object_mut(), fields.as_object()) {
+            body.extend(fields.clone());
+        }
+        serde_json::from_value(body)
+    }
+
+    #[test]
+    fn gateway_alone_is_used_as_sent() {
+        for gateway in ["stripe:mca_s", "stripe", ""] {
+            let payload =
+                update(serde_json::json!({"gateway": gateway})).expect("a gateway update");
+            assert_eq!(payload.gateway, gateway);
+            assert!(payload.attempted_connector.is_none());
+        }
+    }
+
+    #[test]
+    fn an_attempted_connector_names_the_gateway() {
+        let payload = update(serde_json::json!({
+            "attemptedConnector": {"connector": "stripe", "merchant_connector_id": "mca_s"}
+        }))
+        .expect("an attemptedConnector update");
+        assert_eq!(payload.gateway, "stripe:mca_s");
+        assert!(payload.attempted_connector.is_some());
+
+        let without_account = update(serde_json::json!({
+            "attemptedConnector": {"connector": "stripe", "merchant_connector_id": null}
+        }))
+        .expect("an attemptedConnector without an account");
+        assert_eq!(without_account.gateway, "stripe");
+    }
+
+    #[test]
+    fn a_gateway_sent_with_an_attempted_connector_is_kept_for_the_check() {
+        let payload = update(serde_json::json!({
+            "gateway": "stripe",
+            "attemptedConnector": {"connector": "stripe", "merchant_connector_id": "mca_s"}
+        }))
+        .expect("both fields");
+        assert_eq!(payload.gateway, "stripe");
+        assert!(payload.attempted_connector.is_some());
+    }
+
+    #[test]
+    fn a_connector_is_required() {
+        let error = update(serde_json::json!({})).expect_err("no connector");
+        assert!(error.to_string().contains("missing field `gateway`"));
+        let error = update(serde_json::json!({
+            "attemptedConnector": {"connector": "stripe", "account": "mca_s"}
+        }))
+        .expect_err("an unknown attemptedConnector field");
+        assert!(error.to_string().contains("unknown field"));
+    }
+
+    // `gsm_info` keeps the rule's fields at its top level, with retry connectors as `/decide` connectors.
+    #[test]
+    fn gsm_info_lists_retry_connectors_as_decide_connectors() {
+        let info = UpdateScoreGsmInfo {
+            rule: GsmInfo {
+                decision: "retry".to_string(),
+                step_up_possible: false,
+                clear_pan_possible: false,
+                alternate_network_possible: false,
+                unified_code: Some("UE_3000".to_string()),
+                unified_message: None,
+                error_category: None,
+                standardised_code: None,
+                description: None,
+                user_guidance_message: None,
+            },
+            retry_connectors: Some(vec![
+                DecideConnector::from_identifier("worldpay:mca_wp"),
+                DecideConnector::from_identifier("adyen"),
+            ]),
+        };
+        let json = serde_json::to_value(&info).expect("gsm_info serializes");
+        assert_eq!(json["decision"], "retry");
+        assert_eq!(json["unifiedCode"], "UE_3000");
+        assert_eq!(
+            json["retryConnectors"],
+            serde_json::json!([
+                { "connector": "worldpay", "merchant_connector_id": "mca_wp" },
+                { "connector": "adyen", "merchant_connector_id": null },
+            ])
+        );
+    }
+}

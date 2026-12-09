@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::time::Duration;
+
 use clickhouse::{query::Query, Row};
 use serde::Deserialize;
 
@@ -28,6 +31,14 @@ pub const ROUTE_HIT_FLOW_TYPES: &[FlowType] = &[
     FlowType::UpdateGatewayScoreRequestHit,
     FlowType::RoutingEvaluateRequestHit,
     FlowType::RoutingHybridRequestHit,
+];
+/// The overview's request-hit cards, in the order they are rendered.
+pub const ROUTE_HIT_ROUTES: &[AnalyticsRoute] = &[
+    AnalyticsRoute::Decide,
+    AnalyticsRoute::DecideGateway,
+    AnalyticsRoute::UpdateGatewayScore,
+    AnalyticsRoute::RoutingEvaluate,
+    AnalyticsRoute::RoutingHybrid,
 ];
 pub const ROUTE_HIT_ENTRY_POINT_FLOW_TYPES: &[FlowType] = &[
     FlowType::DecideGatewayRequestHit,
@@ -93,6 +104,19 @@ where
         })
 }
 
+/// `fetch_all` with one retry on a 502/503 upstream error, for the volume-commitment forecast read.
+pub async fn fetch_all_with_upstream_retry<T>(query: Query) -> Result<Vec<T>, ApiError>
+where
+    T: Row + for<'de> Deserialize<'de>,
+{
+    super::guard::run(retry_on_upstream_error(|| query.clone().fetch_all::<T>()))
+        .await?
+        .map_err(|error| {
+            crate::logger::error!(?error, "clickhouse fetch_all failed");
+            ApiError::DatabaseError
+        })
+}
+
 pub async fn fetch_one<T>(query: Query) -> Result<T, ApiError>
 where
     T: Row + for<'de> Deserialize<'de>,
@@ -103,6 +127,39 @@ where
             crate::logger::error!(?error, "clickhouse fetch_one failed");
             ApiError::DatabaseError
         })
+}
+
+/// Pause before the retry so it does not hit the same stale connection.
+const UPSTREAM_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+/// Run a read, and once more only if it failed with a 502/503 upstream error.
+async fn retry_on_upstream_error<T, F, Fut>(mut attempt: F) -> clickhouse::error::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = clickhouse::error::Result<T>>,
+{
+    match attempt().await {
+        Err(error) if is_upstream_error(&error) => {
+            crate::logger::warn!(
+                ?error,
+                "clickhouse read got a 502/503 upstream error; retrying the read once"
+            );
+            tokio::time::sleep(UPSTREAM_RETRY_DELAY).await;
+            attempt().await
+        }
+        outcome => outcome,
+    }
+}
+
+/// A 502/503 upstream error page; ClickHouse's own errors start with `Code:` and are not retried.
+fn is_upstream_error(error: &clickhouse::error::Error) -> bool {
+    match error {
+        clickhouse::error::Error::BadResponse(body) => {
+            !body.starts_with("Code:")
+                && (body.contains("502 Bad Gateway") || body.contains("503 Service Unavailable"))
+        }
+        _ => false,
+    }
 }
 
 pub fn static_flow_type_in_sql(flow_types: &[FlowType]) -> String {
@@ -136,36 +193,51 @@ fn flow_type_list_sql<'a>(flow_types: impl IntoIterator<Item = &'a FlowType>) ->
 }
 
 /// Roll request-hit rows up into the fixed card set the overview renders.
-///
-/// Keyed by `flow_type`, never by `route`: hybrid request hits were recorded under the
-/// `decide_gateway` route before they got their own, so grouping by route would fold historical
-/// hybrid traffic into the decide-gateway card and split the hybrid card at the cutover date.
 pub fn ordered_route_hits_from_counts(
-    flow_type_counts: impl IntoIterator<Item = (String, i64)>,
+    route_counts: impl IntoIterator<Item = (AnalyticsRoute, i64)>,
 ) -> Vec<AnalyticsRouteHit> {
-    let mut counts = std::collections::HashMap::new();
-    for (flow_type, count) in flow_type_counts {
-        counts.insert(flow_type, count);
+    let mut counts: std::collections::HashMap<AnalyticsRoute, i64> =
+        std::collections::HashMap::new();
+    for (route, count) in route_counts {
+        *counts.entry(route).or_default() += count;
     }
 
-    ROUTE_HIT_FLOW_TYPES
+    ROUTE_HIT_ROUTES
         .iter()
-        .map(|flow_type| {
-            let route = route_for_request_hit(*flow_type);
-            AnalyticsRouteHit {
-                route: route.overview_label().unwrap_or(route.as_str()).to_string(),
-                count: counts.get(flow_type.as_str()).copied().unwrap_or(0),
-            }
+        .map(|route| AnalyticsRouteHit {
+            route: route.overview_label().unwrap_or(route.as_str()).to_string(),
+            count: counts.get(route).copied().unwrap_or(0),
         })
         .collect()
 }
 
-const fn route_for_request_hit(flow_type: FlowType) -> AnalyticsRoute {
-    match flow_type {
+/// The request-hit flow type a stored value names, when the overview counts that flow type.
+pub(crate) fn request_hit_flow_type(value: &str) -> Option<FlowType> {
+    ROUTE_HIT_FLOW_TYPES
+        .iter()
+        .copied()
+        .find(|flow_type| flow_type.as_str() == value)
+}
+
+/// The card a request-hit row belongs to.
+///
+/// Only the hybrid flow type has two entry points, so only it reads the stored route.
+pub(crate) fn route_for_request_hit(
+    flow_type: FlowType,
+    stored_route: Option<&str>,
+) -> AnalyticsRoute {
+    let default_route = match flow_type {
         FlowType::UpdateGatewayScoreRequestHit => AnalyticsRoute::UpdateGatewayScore,
         FlowType::RoutingEvaluateRequestHit => AnalyticsRoute::RoutingEvaluate,
         FlowType::RoutingHybridRequestHit => AnalyticsRoute::RoutingHybrid,
         _ => AnalyticsRoute::DecideGateway,
+    };
+    if !matches!(flow_type, FlowType::RoutingHybridRequestHit) {
+        return default_route;
+    }
+    match stored_route.and_then(AnalyticsRoute::from_stored_value) {
+        Some(route @ (AnalyticsRoute::Decide | AnalyticsRoute::RoutingHybrid)) => route,
+        _ => default_route,
     }
 }
 
@@ -247,8 +319,8 @@ impl DecisionShape {
 
 pub fn payment_audit_stage_label(stage: String) -> String {
     match stage.as_str() {
-        "gateway_decided" => "Decide Gateway".to_string(),
-        "hybrid_routed" => "Hybrid Routing".to_string(),
+        "gateway_decided" => "Auth Rate".to_string(),
+        "hybrid_routed" | "decide_routed" => "Multi Objective".to_string(),
         "score_updated" | "score_skipped" => "Update Gateway".to_string(),
         "rule_applied" => "Rule Evaluate".to_string(),
         "preview_evaluated" => "Preview Result".to_string(),
@@ -260,4 +332,127 @@ pub fn payment_audit_route_label(route: String) -> String {
     AnalyticsRoute::from_stored_value(&route)
         .map(|route| route.payment_audit_label().to_string())
         .unwrap_or(route)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decisions_are_staged_by_routing_kind_and_routed_by_endpoint_path() {
+        assert_eq!(
+            payment_audit_stage_label("decide_routed".into()),
+            "Multi Objective"
+        );
+        assert_eq!(
+            payment_audit_stage_label("gateway_decided".into()),
+            "Auth Rate"
+        );
+        assert_eq!(
+            payment_audit_stage_label("hybrid_routed".into()),
+            "Multi Objective"
+        );
+        assert_eq!(payment_audit_route_label("decide".into()), "/decide");
+        assert_eq!(
+            payment_audit_route_label("decide_gateway".into()),
+            "/decide-gateway"
+        );
+        assert_eq!(
+            payment_audit_route_label("routing_hybrid".into()),
+            "/routing/hybrid"
+        );
+    }
+
+    /// A 502 on every attempt gets exactly one retry, then its error is returned.
+    #[tokio::test(start_paused = true)]
+    async fn an_upstream_502_is_retried_only_once() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result: clickhouse::error::Result<u32> = retry_on_upstream_error(|| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                Err(clickhouse::error::Error::BadResponse(
+                    "<html><head><title>502 Bad Gateway</title></head></html>".to_string(),
+                ))
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.into_inner(), 2);
+    }
+
+    #[test]
+    fn the_stored_route_tells_the_two_hybrid_entry_points_apart() {
+        let hybrid = FlowType::RoutingHybridRequestHit;
+        assert_eq!(
+            route_for_request_hit(hybrid, Some("decide")),
+            AnalyticsRoute::Decide
+        );
+        assert_eq!(
+            route_for_request_hit(hybrid, Some("routing_hybrid")),
+            AnalyticsRoute::RoutingHybrid
+        );
+    }
+
+    #[test]
+    fn hybrid_hits_stored_under_the_old_decide_gateway_route_stay_on_the_hybrid_card() {
+        let hybrid = FlowType::RoutingHybridRequestHit;
+        assert_eq!(
+            route_for_request_hit(hybrid, Some("decide_gateway")),
+            AnalyticsRoute::RoutingHybrid
+        );
+        assert_eq!(
+            route_for_request_hit(hybrid, None),
+            AnalyticsRoute::RoutingHybrid
+        );
+    }
+
+    #[test]
+    fn every_other_flow_type_keeps_its_own_card_whatever_the_row_says() {
+        assert_eq!(
+            route_for_request_hit(FlowType::DecideGatewayRequestHit, Some("decide")),
+            AnalyticsRoute::DecideGateway
+        );
+        assert_eq!(
+            route_for_request_hit(FlowType::RoutingEvaluateRequestHit, Some("decide")),
+            AnalyticsRoute::RoutingEvaluate
+        );
+        assert_eq!(
+            route_for_request_hit(FlowType::UpdateGatewayScoreRequestHit, Some("decide")),
+            AnalyticsRoute::UpdateGatewayScore
+        );
+    }
+
+    #[test]
+    fn the_two_hybrid_entry_points_are_counted_on_separate_cards() {
+        let hits = ordered_route_hits_from_counts([
+            (AnalyticsRoute::Decide, 348),
+            (AnalyticsRoute::RoutingHybrid, 1),
+            (AnalyticsRoute::UpdateGatewayScore, 348),
+        ]);
+        let count_for = |label: &str| {
+            hits.iter()
+                .find(|hit| hit.route == label)
+                .map(|hit| hit.count)
+        };
+
+        assert_eq!(count_for("/decide"), Some(348));
+        assert_eq!(count_for("/routing_hybrid"), Some(1));
+        assert_eq!(count_for("/update_gateway"), Some(348));
+        assert_eq!(count_for("/decide_gateway"), Some(0));
+    }
+
+    #[test]
+    fn rows_landing_on_the_same_card_are_summed_rather_than_overwritten() {
+        let hits = ordered_route_hits_from_counts([
+            (AnalyticsRoute::RoutingHybrid, 19563),
+            (AnalyticsRoute::RoutingHybrid, 206),
+        ]);
+
+        assert_eq!(
+            hits.iter()
+                .find(|hit| hit.route == "/routing_hybrid")
+                .map(|hit| hit.count),
+            Some(19769)
+        );
+    }
 }

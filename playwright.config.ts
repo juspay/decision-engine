@@ -21,7 +21,20 @@ import { SUPER_ADMIN_EMAIL } from './tests/fixtures/super-admin'
  */
 
 const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:8080'
+// A second instance on the same datastores, for the specs that check behaviour across instances.
+const API_BASE_URL_B = process.env.API_BASE_URL_B || 'http://localhost:8099'
+// A third instance with two-factor authentication required, for tests/api/auth/two-factor.spec.ts.
+const API_BASE_URL_2FA = process.env.API_BASE_URL_2FA || 'http://localhost:8097'
+// A fourth instance on a Redis of its own (compose's `redis-outage`), which
+// tests/api/platform/redis-outage.spec.ts pauses and stops. Started in CI; locally only with
+// PW_REDIS_OUTAGE=1, after `docker compose up -d redis-outage`.
+const API_BASE_URL_REDIS_OUTAGE = process.env.API_BASE_URL_REDIS_OUTAGE || 'http://localhost:8096'
+const REDIS_OUTAGE_PORT = process.env.REDIS_OUTAGE_PORT || '6380'
+const START_REDIS_OUTAGE_INSTANCE = !!(process.env.CI || process.env.PW_REDIS_OUTAGE)
 const UI_BASE_URL = process.env.UI_BASE_URL || 'http://localhost:5173'
+// tests/helpers/cards-stub.js, standing in for Hyperswitch's cards API for every API instance.
+const CARDS_STUB_URL = process.env.CARDS_STUB_URL || 'http://localhost:4455'
+const CARDS_STUB_ENV = { DECISION_ENGINE__HYPERSWITCH_SERVICE__BASE_URL: CARDS_STUB_URL }
 
 /**
  * Start the app processes ourselves unless something else already owns them — `run-e2e.js` boots the
@@ -30,6 +43,11 @@ const UI_BASE_URL = process.env.UI_BASE_URL || 'http://localhost:5173'
 const webServer = process.env.PW_NO_WEBSERVER
   ? undefined
   : [
+      {
+        command: `node tests/helpers/cards-stub.js ${new URL(CARDS_STUB_URL).port}`,
+        url: `${CARDS_STUB_URL}/health`,
+        reuseExistingServer: !process.env.CI,
+      },
       {
         // Built by CI's `cargo build --no-default-features --features postgres` step.
         command: './target/debug/open_router',
@@ -45,9 +63,69 @@ const webServer = process.env.PW_NO_WEBSERVER
         // Merged over process.env, so CI's other DECISION_ENGINE__ overrides still apply.
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__USER_AUTH__SUPER_ADMIN_EMAILS: SUPER_ADMIN_EMAIL,
         },
       },
+      {
+        // The second instance, for tests/api/routing/multi-pod.spec.ts. Like a production pod that
+        // doesn't own them, it runs no singleton background workers.
+        command: './target/debug/open_router',
+        url: `${API_BASE_URL_B}/health`,
+        reuseExistingServer: !process.env.CI,
+        timeout: 180_000,
+        stdout: 'pipe' as const,
+        stderr: 'pipe' as const,
+        env: {
+          ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
+          DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_B).port,
+          DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
+          DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
+          DECISION_ENGINE__USER_AUTH__SUPER_ADMIN_EMAILS: SUPER_ADMIN_EMAIL,
+        },
+      },
+      {
+        // The two-factor instance, for tests/api/auth/two-factor.spec.ts. Same datastores, with
+        // two-factor authentication required and email sent to the Mailpit that CI starts beside the
+        // datastores (config/development.toml's [email.smtp] already points at it). A separate process
+        // because the mode is per deployment: on the suite's own server, every login would be held.
+        command: './target/debug/open_router',
+        url: `${API_BASE_URL_2FA}/health`,
+        reuseExistingServer: !process.env.CI,
+        timeout: 180_000,
+        stdout: 'pipe' as const,
+        stderr: 'pipe' as const,
+        env: {
+          ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
+          DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_2FA).port,
+          DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
+          DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
+          DECISION_ENGINE__EMAIL__ACTIVE_EMAIL_CLIENT: 'smtp',
+          DECISION_ENGINE__USER_AUTH__TWO_FACTOR_AUTH__MODE: 'required',
+          // A test key: it seals only the secrets of the throwaway users this spec creates.
+          DECISION_ENGINE__USER_AUTH__TWO_FACTOR_AUTH__SECRET_KEY:
+            '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+        },
+      },
+      ...(START_REDIS_OUTAGE_INSTANCE ? [{
+        // The Redis-outage instance. Same database, its own Redis, no background workers.
+        command: './target/debug/open_router',
+        url: `${API_BASE_URL_REDIS_OUTAGE}/health`,
+        reuseExistingServer: !process.env.CI,
+        timeout: 180_000,
+        stdout: 'pipe' as const,
+        stderr: 'pipe' as const,
+        env: {
+          ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
+          DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_REDIS_OUTAGE).port,
+          DECISION_ENGINE__REDIS__PORT: REDIS_OUTAGE_PORT,
+          DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
+          DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
+        },
+      }] : []),
       {
         command: 'npm --prefix website run dev',
         url: UI_BASE_URL,

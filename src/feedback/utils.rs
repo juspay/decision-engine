@@ -184,7 +184,12 @@ pub fn get_txn_detail_from_api_payload(
             ETTD::TxnObjectType::from_text(gateway_scoring_data.orderType.clone())
                 .unwrap_or(ETTD::TxnObjectType::OrderPayment),
         ),
-        sourceObject: Some(gateway_scoring_data.paymentMethod.clone()),
+        sourceObject: Some(
+            gateway_scoring_data
+                .instrument
+                .method_type_code()
+                .into_owned(),
+        ),
         sourceObjectId: None,
         currency: gateway_scoring_data
             .currency
@@ -226,8 +231,7 @@ pub fn get_txn_card_info_from_api_payload(
         channel: None,
         nameOnCard: None,
         dateCreated: gateway_scoring_data.dateCreated,
-        paymentMethodType: gateway_scoring_data.paymentMethodType.clone(),
-        paymentMethod: gateway_scoring_data.paymentMethod.clone(),
+        instrument: gateway_scoring_data.instrument.clone(),
         paymentSource: gateway_scoring_data.paymentSource.clone(),
         authType: gateway_scoring_data
             .authType
@@ -782,7 +786,11 @@ pub async fn deleteFromCache(redis_name: String, key: String) -> Result<i32, Sto
 // Original Haskell function: delCache
 pub async fn delCache(_dbName: String, key: String) -> Result<i32, StorageError> {
     let app_state = get_tenant_app_state().await;
-    let data = app_state.redis_conn.conn.delete_key(&key).await;
+    let data = app_state
+        .redis_conn
+        .commands()
+        .delete_key(&key.into())
+        .await;
     // convert data to Result<StorageError, i32>
     match data {
         Ok(res) => Ok(res as i32),

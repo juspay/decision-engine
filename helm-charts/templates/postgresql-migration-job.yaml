@@ -32,12 +32,16 @@ spec:
         - name: wait-for-postgresql
           image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
           command: ['sh', '-c', 'until nc -z {{ include "decision-engine.postgresqlHost" . }} {{ .Values.postgresql.port }}; do echo waiting for postgresql; sleep 2; done;']
       {{- end }}
       containers:
         - name: migration
           image: "{{ .Values.dbMigration.postgresql.image.registry }}/{{ .Values.dbMigration.postgresql.image.repository }}"
           imagePullPolicy: {{ .Values.dbMigration.postgresql.image.pullPolicy }}
+          securityContext:
+            {{- include "decision-engine.containerSecurityContext" (dict "global" .Values.securityContext "component" .Values.dbMigration.postgresql.securityContext) | nindent 12 }}
           command: ['/bin/bash', '-c']
           #language=bash
           args:

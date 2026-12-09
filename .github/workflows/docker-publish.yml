@@ -28,15 +28,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ github.event.inputs.ref }}
+          fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -44,29 +46,31 @@ jobs:
 
       - name: Extract short SHA
         id: vars
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
-          if [[ -n "${{ github.event.inputs.ref }}" ]]; then
-            echo "SHORT_SHA=${{ github.event.inputs.ref }}" >> $GITHUB_ENV
+          if [[ -n "${INPUT_REF}" ]]; then
+            echo "short_sha=${INPUT_REF}" >> "$GITHUB_OUTPUT"
           else
-            echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+            echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}/postgres
           tags: |
             type=ref,event=branch,separator=_
-            type=raw,value=${{ env.SHORT_SHA }}
+            type=raw,value=${{ steps.vars.outputs.short_sha }}
 
       - name: Build Docker image (Dockerfile.postgres)
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v5.4.0
         with:
           context: .
           file: Dockerfile.postgres
           platforms: ${{ matrix.platform }}
-          tags: ghcr.io/${{ github.repository }}/postgres:${{ env.SHORT_SHA }}-${{ matrix.tag }}
+          tags: ghcr.io/${{ github.repository }}/postgres:${{ steps.vars.outputs.short_sha }}-${{ matrix.tag }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=publish-postgres-${{ matrix.tag }}
           cache-to: type=gha,scope=publish-postgres-${{ matrix.tag }},mode=max
@@ -92,15 +96,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ github.event.inputs.ref }}
+          fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -108,29 +114,31 @@ jobs:
 
       - name: Extract short SHA
         id: vars
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
-          if [[ -n "${{ github.event.inputs.ref }}" ]]; then
-            echo "SHORT_SHA=${{ github.event.inputs.ref }}" >> $GITHUB_ENV
+          if [[ -n "${INPUT_REF}" ]]; then
+            echo "short_sha=${INPUT_REF}" >> "$GITHUB_OUTPUT"
           else
-            echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+            echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch,separator=_
-            type=raw,value=${{ env.SHORT_SHA }}
+            type=raw,value=${{ steps.vars.outputs.short_sha }}
 
       - name: Build Docker image (Dockerfile)
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v5.4.0
         with:
           context: .
           file: Dockerfile
           platforms: ${{ matrix.platform }}
-          tags: ghcr.io/${{ github.repository }}:${{ env.SHORT_SHA }}-${{ matrix.tag }}
+          tags: ghcr.io/${{ github.repository }}:${{ steps.vars.outputs.short_sha }}-${{ matrix.tag }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=publish-mysql-${{ matrix.tag }}
           cache-to: type=gha,scope=publish-mysql-${{ matrix.tag }},mode=max
@@ -148,29 +156,35 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ github.event.inputs.ref }}
       - name: Extract short SHA
         id: vars
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
-          if [[ -n "${{ github.event.inputs.ref }}" ]]; then
-            echo "SHORT_SHA=${{ github.event.inputs.ref }}" >> $GITHUB_ENV
+          if [[ -n "${INPUT_REF}" ]]; then
+            echo "short_sha=${INPUT_REF}" >> "$GITHUB_OUTPUT"
           else
-            echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+            echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create manifest
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SHORT_SHA: ${{ steps.vars.outputs.short_sha }}
         run: |
-          docker buildx imagetools create --tag ghcr.io/${{ github.repository }}/postgres:${{ env.SHORT_SHA }} \
-            ghcr.io/${{ github.repository }}/postgres:${{ env.SHORT_SHA }}-linux-amd64 \
-            ghcr.io/${{ github.repository }}/postgres:${{ env.SHORT_SHA }}-linux-arm64
+          docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}/postgres:${SHORT_SHA}" \
+            "ghcr.io/${REPOSITORY}/postgres:${SHORT_SHA}-linux-amd64" \
+            "ghcr.io/${REPOSITORY}/postgres:${SHORT_SHA}-linux-arm64"
 
   create-manifest:
     needs: [build-and-push-dockerfile]
@@ -180,12 +194,13 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ github.event.inputs.ref }}
       
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -193,18 +208,23 @@ jobs:
       
       - name: Extract short SHA
         id: vars
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
-          if [[ -n "${{ github.event.inputs.ref }}" ]]; then
-            echo "SHORT_SHA=${{ github.event.inputs.ref }}" >> $GITHUB_ENV
+          if [[ -n "${INPUT_REF}" ]]; then
+            echo "short_sha=${INPUT_REF}" >> "$GITHUB_OUTPUT"
           else
-            echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+            echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create manifest
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SHORT_SHA: ${{ steps.vars.outputs.short_sha }}
         run: |
-          docker buildx imagetools create --tag ghcr.io/${{ github.repository }}:${{ env.SHORT_SHA }} \
-            ghcr.io/${{ github.repository }}:${{ env.SHORT_SHA }}-linux-amd64 \
-            ghcr.io/${{ github.repository }}:${{ env.SHORT_SHA }}-linux-arm64
+          docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}:${SHORT_SHA}" \
+            "ghcr.io/${REPOSITORY}:${SHORT_SHA}-linux-amd64" \
+            "ghcr.io/${REPOSITORY}:${SHORT_SHA}-linux-arm64"
 
   build-and-push-groovy-dockerfile:
     runs-on: ubuntu-latest
@@ -213,18 +233,19 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ github.event.inputs.ref }}
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v3.7.0
         
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -232,24 +253,26 @@ jobs:
 
       - name: Extract short SHA
         id: vars
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
-          if [[ -n "${{ github.event.inputs.ref }}" ]]; then
-            echo "SHORT_SHA=${{ github.event.inputs.ref }}" >> $GITHUB_ENV
+          if [[ -n "${INPUT_REF}" ]]; then
+            echo "short_sha=${INPUT_REF}" >> "$GITHUB_OUTPUT"
           else
-            echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+            echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}/groovy-runner
           tags: |
             type=ref,event=branch,separator=_
-            type=raw,value=${{ env.SHORT_SHA }}
+            type=raw,value=${{ steps.vars.outputs.short_sha }}
 
       - name: Build and push Docker image (groovy.Dockerfile)
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v5.4.0
         with:
           context: .
           file: groovy.Dockerfile

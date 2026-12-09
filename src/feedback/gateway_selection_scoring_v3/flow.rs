@@ -32,7 +32,7 @@
 use crate::decider::gatewaydecider::utils as GU;
 use crate::logger;
 use crate::redis::cache::findByNameFromRedis;
-use crate::types::payment::payment_method_type_const::*;
+use crate::types::payment_instrument::PaymentMethod;
 use crate::{
     decider::gatewaydecider::types::{GatewayScoringData, SrRoutingDimensions},
     decider::{
@@ -52,7 +52,6 @@ use crate::{
         merchant::merchant_account::MerchantAccount, txn_details::types::TxnDetail,
     },
 };
-use masking::PeekInterface;
 
 // Converted functions
 // Original Haskell function: updateSrV3Score
@@ -82,9 +81,13 @@ pub async fn update_sr_v3_score(
                 gateway_reference_id.clone(),
             )
             .await;
+            // No scoring context means no SR key: skip rather than write to a bare `_}queue`.
+            if unified_sr_v3_key.is_none() {
+                return;
+            }
             let key_for_gateway_selection =
                 unified_sr_v3_key.clone().unwrap_or_else(|| "".to_string());
-            let payment_method_type = txn_card_info.paymentMethodType.clone();
+            let payment_method = txn_card_info.instrument.method();
             let key_for_gateway_selection_queue =
                 format!("{}_{}queue", key_for_gateway_selection, "}");
             let key_for_gateway_selection_score =
@@ -97,7 +100,7 @@ pub async fn update_sr_v3_score(
                 txn_card_info.clone(),
             )
             .await;
-            if [CARD, UPI].contains(&payment_method_type.as_str()) {
+            if matches!(payment_method, PaymentMethod::Card | PaymentMethod::Upi) {
                 let key3d_for_gateway_selection =
                     unified_sr_v3_key.clone().unwrap_or_else(|| "".to_string());
                 if key3d_for_gateway_selection != key_for_gateway_selection {
@@ -267,19 +270,16 @@ pub async fn getSrV3MerchantBucketSize(txn_detail: TxnDetail, txn_card_info: Txn
         C::SrV3InputConfig(MID::merchant_id_to_text(txn_detail.merchantId)).get_key(),
     )
     .await;
-    let pmt = txn_card_info.paymentMethodType;
+    let pmt = txn_card_info.instrument.method_code();
     let pm = GU::get_payment_method(
         pmt.to_string(),
-        txn_card_info.paymentMethod,
+        txn_card_info.instrument.method_type_code().into_owned(),
         txn_detail.sourceObject.unwrap_or_default(),
     );
     // Extract the new parameters from txn_card_info
 
     let sr_routing_dimensions = SrRoutingDimensions {
-        card_network: txn_card_info
-            .cardSwitchProvider
-            .as_ref()
-            .map(|s| s.peek().to_string()),
+        card_network: txn_card_info.cardSwitchProvider.clone(),
         card_isin: txn_card_info.card_isin,
         currency: Some(txn_detail.currency.to_string()),
         country: txn_detail.country.as_ref().map(|c| c.to_string()),

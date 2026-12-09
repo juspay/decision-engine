@@ -1,9 +1,6 @@
 use super::ast::ConnectorInfo;
 use crate::euclid::ast::{Output, Program, ValueType};
-#[cfg(feature = "mysql")]
-use crate::storage::schema;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg;
+use crate::storage::backend::schema;
 use diesel::prelude::AsChangeset;
 use diesel::Identifiable;
 use diesel::Insertable;
@@ -29,7 +26,7 @@ pub enum DataType {
     GlobalRef,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, crate::auth::MerchantScoped)]
 pub struct RoutingRule {
     pub rule_id: Option<String>,
     pub name: String,
@@ -37,6 +34,7 @@ pub struct RoutingRule {
     /// string, which is what the column requires.
     #[serde(default)]
     pub description: Option<String>,
+    #[merchant]
     pub created_by: String,
     pub algorithm: StaticRoutingAlgorithm,
     #[serde(default)]
@@ -52,7 +50,7 @@ pub enum StaticRoutingAlgorithm {
     Priority(Vec<ConnectorInfo>),
     VolumeSplit(Vec<super::ast::VolumeSplit<ConnectorInfo>>),
     Advanced(Program),
-    AbTest(ABTestData),
+    AbTest(Box<ABTestData>),
     /// Volume-commitment contract configuration — a stored document, not an evaluable
     /// algorithm. Must ride the `algorithm_for = "volume_commitment"` slot (validated), so the
     /// payment/payout/3DS evaluate paths never see it.
@@ -141,12 +139,55 @@ impl ExperimentArm {
 /// algorithm.
 pub const SR_ROUTING_ARM_ID: &str = "sr_routing";
 
+/// Arm id the single-variant format records its variant under.
+pub const LEGACY_VARIANT_ARM_ID: &str = "variant";
+/// Arm id the control arm is recorded under. No variant may use it.
+pub const CONTROL_ARM_ID: &str = "control";
+/// Most variants one experiment may run beside its control.
+pub const MAX_EXPERIMENT_VARIANTS: usize = 5;
+/// Most traffic all variants together may take, so control always keeps the majority.
+pub const MAX_TOTAL_VARIANT_SPLIT_PCT: u32 = 50;
+
+/// One variant of a multi-variant experiment: an arm, its id and its share of traffic.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExperimentVariant {
+    /// Stable id the variant's decisions are recorded under (`variant_arm` in analytics). Unique
+    /// within the experiment and never `control`.
+    pub id: String,
+    /// Display name. Absent shows the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Percentage of traffic routed to this variant.
+    pub split_pct: u8,
+    #[serde(flatten)]
+    pub arm: ExperimentArm,
+    /// Set when the auth-rate guardrail stopped this variant while the experiment kept running.
+    /// Its payments are then routed by the live setup, untracked, like payments the experiment
+    /// doesn't cover. A deliberate activation clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
+fn is_zero_pct(pct: &u8) -> bool {
+    *pct == 0
+}
+
+/// The largest `min_sample_size` an experiment can have, which bounds the payments it routes (at
+/// most twice the target, per comparison, while outcomes catch up).
+pub const MAX_SAMPLE_SIZE: u32 = 500_000;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ABTestData {
-    /// Layered arms. When present they define the experiment and the single-strategy fields
-    /// below are ignored.
+    /// Layered control arm. When present it defines control and the single-strategy control
+    /// fields below are ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<ExperimentArm>,
+    /// Variants compared against control, each with its own traffic share. When present they
+    /// define the experiment's variants and every single-variant field (`variant`,
+    /// `variant_algorithm_id`, `variant_sr_config`, `variant_split_pct`) is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variants: Option<Vec<ExperimentVariant>>,
+    /// Single-variant format: the one layered variant arm, recorded as `variant`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<ExperimentArm>,
     /// Endpoints the experiment splits traffic on. Absent means every endpoint.
@@ -158,11 +199,18 @@ pub struct ABTestData {
     pub control_algorithm_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant_algorithm_id: Option<String>,
-    /// Percentage of traffic routed to the variant arm (1–49).
+    /// Single-variant format: percentage of traffic routed to the variant arm (1–50). Zero, and
+    /// left out of the stored definition, for multi-variant experiments.
+    #[serde(default, skip_serializing_if = "is_zero_pct")]
     pub variant_split_pct: u8,
-    /// Minimum transactions to collect before reporting a significance verdict.
+    /// The experiment's size: resolved payments (with an outcome) each comparison, control plus a
+    /// variant, collects. Its results report a significance verdict at this many, and the
+    /// experiment then completes and the active rule routes every payment again. It also completes
+    /// once a comparison has routed twice this many, should outcomes stop arriving. At most
+    /// [`MAX_SAMPLE_SIZE`].
     pub min_sample_size: u32,
-    /// Auto-pause threshold: if variant auth rate drops more than this many pp below control, flag for pause.
+    /// Stop a variant for new payments when its auth rate is more than this many pp below control
+    /// and the drop is statistically clear (see `ab_test::guardrail::is_breached`).
     pub guardrail_threshold_pp: f64,
     /// SR overrides for a single-strategy `sr_routing` variant arm.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,9 +243,10 @@ pub enum AlgorithmType {
     VolumeCommitment,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, crate::auth::MerchantScoped)]
 pub struct RoutingRequest {
     pub payment_id: Option<String>,
+    #[merchant]
     pub created_by: String,
     pub fallback_output: Option<Vec<ConnectorInfo>>,
     pub parameters: HashMap<String, Option<ValueType>>,
@@ -217,8 +266,9 @@ pub struct RoutingBatchEntry {
 
 /// Evaluates the caller's active algorithm against several parameter sets in one round
 /// trip. The algorithm is resolved and parsed once; results are positional.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, crate::auth::MerchantScoped)]
 pub struct RoutingBatchRequest {
+    #[merchant]
     pub created_by: String,
     pub fallback_output: Option<Vec<ConnectorInfo>>,
     /// Transaction type whose active rule should be evaluated; absent keeps the
@@ -269,11 +319,15 @@ impl RoutingDictionaryRecord {
     }
 }
 
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Default, Clone, serde::Serialize, serde::Deserialize, crate::auth::MerchantScoped,
+)]
 pub struct SrDimensionConfig {
+    #[merchant]
     pub merchant_id: String,
     pub paymentInfo: SrDimensionInfo,
 }
+
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SrDimensionInfo {
     pub udfs: Vec<i32>,
@@ -293,6 +347,34 @@ pub struct RoutingEvaluateResponse {
     pub output: serde_json::Value,
     pub evaluated_output: Vec<ConnectorInfo>,
     pub eligible_connectors: Vec<ConnectorInfo>,
+    /// Why `evaluated_output` holds what it does. `status` reports several of these as
+    /// `default_selection`; `/decide` reports each one by name.
+    #[serde(skip)]
+    pub selection: RuleSelection,
+    /// The name of the advanced-algorithm rule whose conditions matched, even when its
+    /// connectors were then narrowed to the eligible ones. `None` for other algorithm types and
+    /// when no rule matched.
+    #[serde(skip)]
+    pub matched_rule: Option<String>,
+}
+
+/// How the rule layer arrived at its connectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuleSelection {
+    /// A rule, or a single, priority or volume-split algorithm, chose the connectors.
+    Matched,
+    /// No rule matched and no candidates were supplied, so the algorithm's default selection
+    /// answered.
+    #[default]
+    DefaultSelection,
+    /// No rule matched, so the supplied candidates answered in their own order.
+    NoRuleMatched,
+    /// None of the connectors the rule chose were candidates, so the candidates answered.
+    OutputNotEligible,
+    /// Some connectors the rule chose were not candidates and were dropped.
+    OutputPartiallyEligible,
+    /// The merchant has no active algorithm, so the candidates answered.
+    NoActiveAlgorithm,
 }
 
 // #[derive(AsChangeset, Debug, Clone, Identifiable, Insertable, Queryable, Selectable)]
@@ -306,8 +388,7 @@ pub struct RoutingEvaluateResponse {
     Queryable,
     Selectable,
 )]
-#[cfg_attr(feature = "mysql", diesel(table_name = schema::routing_algorithm))]
-#[cfg_attr(feature = "postgres", diesel(table_name = schema_pg::routing_algorithm))]
+#[diesel(table_name = schema::routing_algorithm)]
 pub struct RoutingAlgorithm {
     pub id: String,
     pub created_by: String,
@@ -342,7 +423,6 @@ impl From<RoutingAlgorithm> for JsonifiedRoutingAlgorithm {
     fn from(ra: RoutingAlgorithm) -> Self {
         let algorithm_data: serde_json::Value =
             serde_json::from_str(&ra.algorithm_data).unwrap_or_else(|_| serde_json::Value::Null);
-
         Self {
             id: ra.id,
             created_by: ra.created_by,
@@ -359,8 +439,7 @@ impl From<RoutingAlgorithm> for JsonifiedRoutingAlgorithm {
 #[derive(
     AsChangeset, Insertable, Debug, serde::Serialize, serde::Deserialize, Identifiable, Queryable,
 )]
-#[cfg_attr(feature = "mysql", diesel(table_name = schema::routing_algorithm_mapper))]
-#[cfg_attr(feature = "postgres", diesel(table_name = schema_pg::routing_algorithm_mapper))]
+#[diesel(table_name = schema::routing_algorithm_mapper)]
 #[diesel(primary_key(id))]
 pub struct RoutingAlgorithmMapper {
     pub id: i32,
@@ -370,8 +449,7 @@ pub struct RoutingAlgorithmMapper {
 }
 
 #[derive(Insertable, Debug, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "mysql", diesel(table_name = schema::routing_algorithm_mapper))]
-#[cfg_attr(feature = "postgres", diesel(table_name = schema_pg::routing_algorithm_mapper))]
+#[diesel(table_name = schema::routing_algorithm_mapper)]
 pub struct RoutingAlgorithmMapperNew {
     pub created_by: String,
     pub routing_algorithm_id: String,
@@ -388,30 +466,34 @@ impl RoutingAlgorithmMapperNew {
     }
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, crate::auth::MerchantScoped)]
 pub struct ActivateRoutingConfigRequest {
+    #[merchant]
     pub created_by: String,
     pub routing_algorithm_id: String,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, crate::auth::MerchantScoped)]
 pub struct DeactivateRoutingConfigRequest {
+    #[merchant]
     pub created_by: String,
     pub routing_algorithm_id: String,
 }
 
 /// Delete an existing routing algorithm (e.g. an A/B experiment). Only permitted while the
 /// algorithm is inactive.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, crate::auth::MerchantScoped)]
 pub struct DeleteRoutingConfigRequest {
+    #[merchant]
     pub created_by: String,
     pub routing_algorithm_id: String,
 }
 
 /// Edit an existing (inactive) routing algorithm in place — updates its name/description and
 /// algorithm definition without minting a new id.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, crate::auth::MerchantScoped)]
 pub struct UpdateRoutingConfigRequest {
+    #[merchant]
     pub created_by: String,
     pub routing_algorithm_id: String,
     pub name: String,
@@ -421,8 +503,7 @@ pub struct UpdateRoutingConfigRequest {
 }
 
 #[derive(AsChangeset, Debug, serde::Serialize, serde::Deserialize, Queryable, Selectable)]
-#[cfg_attr(feature = "mysql", diesel(table_name = schema::routing_algorithm_mapper))]
-#[cfg_attr(feature = "postgres", diesel(table_name = schema_pg::routing_algorithm_mapper))]
+#[diesel(table_name = schema::routing_algorithm_mapper)]
 pub struct RoutingAlgorithmMapperUpdate {
     pub routing_algorithm_id: String,
     pub algorithm_for: String,
@@ -565,8 +646,49 @@ pub struct KeysConfig {
     pub keys: BTreeMap<String, KeyConfig>,
 }
 
+impl KeysConfig {
+    /// Sets the keys that name payment methods from the code's vocabulary, replacing any the
+    /// config file declares, so the rule engine, the dashboard and request checks agree. See
+    /// [`crate::types::payment_instrument::payment_method_routing_keys`].
+    pub fn with_payment_method_keys(mut self) -> Self {
+        for (key, values) in crate::types::payment_instrument::payment_method_routing_keys() {
+            self.keys.insert(
+                key,
+                KeyConfig {
+                    data_type: KeyDataType::Enum,
+                    values: Some(values.join(", ")),
+                    min_value: None,
+                    max_value: None,
+                    min_length: None,
+                    max_length: None,
+                    exact_length: None,
+                    regex: None,
+                },
+            );
+        }
+        self
+    }
+}
+
 /// The complete TOML configuration structure
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct TomlConfig {
     pub keys: KeysConfig,
+}
+
+// These requests name no payment.
+crate::impl_api_event_payload!(
+    ActivateRoutingConfigRequest,
+    DeactivateRoutingConfigRequest,
+    RoutingBatchRequest,
+    RoutingRule,
+    SrDimensionConfig,
+    DeleteRoutingConfigRequest,
+    UpdateRoutingConfigRequest
+);
+
+impl crate::analytics::payload::ApiEventPayload for RoutingRequest {
+    fn payment_id(&self) -> Option<&str> {
+        self.payment_id.as_deref()
+    }
 }

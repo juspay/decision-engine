@@ -15,6 +15,8 @@ use crate::types::merchant::merchant_gateway_account::MerchantGatewayAccount;
 use crate::types::money::internal::Money;
 use crate::types::payment::payment_method_type_const::*;
 use crate::types::payment_flow::{payment_flows_to_text, PaymentFlow};
+use crate::types::payment_instrument::{PaymentInstrument, PaymentMethod};
+use crate::types::service_configuration::MerchantConfig;
 use crate::types::user_eligibility_info::{
     get_eligibility_info, identifier_name_to_text, IdentifierName,
 };
@@ -66,7 +68,7 @@ use crate::types::merchant_gateway_card_info as ETMGCI;
 // // use types::merchant_gateway_card_info as ETMGCI;
 // // use types::merchant_gateway_payment_method as ETMGPM;
 // // use types::money as Money;
-use crate::types::card::txn_card_info::{self as ETTCa, auth_type_to_text};
+use crate::types::card::txn_card_info::{self as ETTCa};
 use crate::types::order as ETO;
 use crate::types::txn_details::types as ETTD;
 use crate::types::txn_offer as ETTO;
@@ -197,8 +199,15 @@ pub fn is_emandate_supported_payment_method(
     txn_card_info: &ETCa::txn_card_info::TxnCardInfo,
 ) -> bool {
     matches!(
-        txn_card_info.paymentMethodType.as_str(),
-        CARD | NB | WALLET | UPI | AADHAAR | PAPERNACH | PAN | RTP
+        txn_card_info.instrument.method(),
+        PaymentMethod::Card
+            | PaymentMethod::NetBanking
+            | PaymentMethod::Wallet
+            | PaymentMethod::Upi
+            | PaymentMethod::Aadhaar
+            | PaymentMethod::PaperNach
+            | PaymentMethod::Pan
+            | PaymentMethod::Rtp
     )
 }
 
@@ -596,8 +605,11 @@ pub fn is_emandate_amount_filter_needed(
 ) -> bool {
     is_emandate_register_transaction(txn_detail)
         && matches!(
-            txn_card_info.paymentMethodType.as_str(),
-            CARD | NB | AADHAAR | PAN
+            txn_card_info.instrument.method(),
+            PaymentMethod::Card
+                | PaymentMethod::NetBanking
+                | PaymentMethod::Aadhaar
+                | PaymentMethod::Pan
         )
 }
 
@@ -767,8 +779,8 @@ pub fn get_metric_log_format(decider_flow: &mut DeciderFlow<'_>, stage: &str) ->
             .map(|t| t.to_string())
             .unwrap_or_default(),
         log_type: "APP_EVENT".to_string(),
-        payment_method: txn_card_info.paymentMethod.clone(),
-        payment_method_type: txn_card_info.paymentMethodType.clone(),
+        payment_method: txn_card_info.instrument.method_code().to_string(),
+        payment_method_type: txn_card_info.instrument.method_type_code().into_owned(),
         payment_source: payment_source_m.map(Secret::new),
         source_object: txn_detail.sourceObject.clone(),
         txn_detail_id: txn_detail.id.clone(),
@@ -838,8 +850,8 @@ pub async fn log_gateway_decider_approach(
                 .map(|t| t.to_string())
                 .unwrap_or_default(),
             log_type: "APP_EVENT".to_string(),
-            payment_method: txn_card_info.clone().paymentMethod,
-            payment_method_type: txn_card_info.clone().paymentMethodType.to_string(),
+            payment_method: txn_card_info.instrument.method_code().to_string(),
+            payment_method_type: txn_card_info.instrument.method_type_code().into_owned(),
             payment_source: payment_source_m.map(Secret::new),
             source_object: txn_detail.sourceObject,
             txn_detail_id: txn_detail.id,
@@ -879,37 +891,69 @@ pub fn get_true_string(val: Option<String>) -> Option<String> {
     }
 }
 
+/// A token BIN's card BIN (`Some`), or `None` when the BIN is not a token BIN, as resolved within
+/// the last 5 minutes. Most BINs are card BINs, found in neither Redis nor the database, so the
+/// "not a token BIN" answer is kept too.
+static TOKEN_BIN_RESOLUTION_CACHE: once_cell::sync::Lazy<
+    crate::redis::mem_cache::TypedCache<Option<String>>,
+> = once_cell::sync::Lazy::new(|| crate::redis::mem_cache::TypedCache::new(5 * 60 * 1000, 50_000));
+
 pub async fn get_card_bin_from_token_bin(
     length: usize,
     token_bin: &str,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
 ) -> String {
+    let resolved = TOKEN_BIN_RESOLUTION_CACHE
+        .get_or_load(token_bin, || {
+            resolve_token_bin(token_bin, redis_compression_config)
+        })
+        .await;
+    match resolved {
+        Ok(Some(card_bin)) => card_bin.chars().take(length).collect(),
+        Ok(None) | Err(_) => token_bin.to_string(),
+    }
+}
+
+/// `Some(card_bin)` for a token BIN, `None` for a BIN that is not one, `Err` when the database
+/// could not answer.
+async fn resolve_token_bin(
+    token_bin: &str,
+    redis_compression_config: Option<RedisCompressionConfigCombined>,
+) -> Result<Option<String>, crate::generics::MeshError> {
     let key = format!("token_bin_{}", token_bin);
     let app_state = get_tenant_app_state().await;
     // let redis = &decider_flow.state().redis_conn;
-    match app_state.redis_conn.get_key_string(&key).await.ok() {
-        Some(bin) => bin.chars().take(length).collect(),
-        None => match get_extended_token_bin_info(token_bin).await {
-            Some(token_bin_info) => {
-                let _ = app_state
-                    .redis_conn
-                    .set_key(
-                        &key,
-                        &token_bin_info.cardBin,
-                        redis_compression_config.clone(),
-                        RedisDataStruct::STRING,
-                    )
-                    .await;
-                token_bin_info.cardBin.chars().take(length).collect()
-            }
-            None => {
-                crate::logger::info!(
-                    "getCardBinFromTokenBin: tokenBin <> cardbin mapping not present {}",
-                    token_bin
-                );
-                token_bin.to_string()
-            }
-        },
+    if let Ok(bin) = app_state.redis_conn.get_key_string(&key).await {
+        return Ok(Some(bin));
+    }
+    match find_extended_token_bin_info(token_bin).await {
+        Ok(Some(token_bin_info)) => {
+            let _ = app_state
+                .redis_conn
+                .set_key(
+                    &key,
+                    &token_bin_info.cardBin,
+                    redis_compression_config,
+                    RedisDataStruct::STRING,
+                )
+                .await;
+            Ok(Some(token_bin_info.cardBin))
+        }
+        Ok(None) => {
+            crate::logger::info!(
+                "getCardBinFromTokenBin: tokenBin <> cardbin mapping not present {}",
+                token_bin
+            );
+            Ok(None)
+        }
+        Err(error) => {
+            crate::logger::warn!(
+                ?error,
+                "getCardBinFromTokenBin: token BIN lookup failed for {}",
+                token_bin
+            );
+            Err(error)
+        }
     }
 }
 
@@ -917,11 +961,15 @@ pub fn string_to_int_default_zero(str: &str) -> i32 {
     str.parse().unwrap_or(0)
 }
 
-pub async fn get_extended_token_bin_info(token_bin_etbi: &str) -> Option<ETTB::TokenBinInfo> {
+/// The longest token-BIN row matching a 6- to 9-digit prefix of `token_bin_etbi`; `Err` when the
+/// database did not answer.
+async fn find_extended_token_bin_info(
+    token_bin_etbi: &str,
+) -> Result<Option<ETTB::TokenBinInfo>, crate::generics::MeshError> {
     let token_bin_list: Vec<String> = (6..=9)
         .map(|len| token_bin_etbi.chars().take(len).collect())
         .collect();
-    let token_bin_infos = ETTB::getAllTokenBinInfoByTokenBins(token_bin_list).await;
+    let token_bin_infos = ETTB::find_all_by_token_bins(token_bin_list).await?;
     let token_bin_infos_in_db: Vec<i32> = token_bin_infos
         .iter()
         .map(|tbi| string_to_int_default_zero(&tbi.tokenBin))
@@ -931,9 +979,9 @@ pub async fn get_extended_token_bin_info(token_bin_etbi: &str) -> Option<ETTB::T
         .max()
         .map(|&max| max.to_string())
         .unwrap_or_default();
-    token_bin_infos
+    Ok(token_bin_infos
         .into_iter()
-        .find(|bin_info| bin_info.tokenBin == token_bin)
+        .find(|bin_info| bin_info.tokenBin == token_bin))
 }
 
 pub fn split(pattern: &str, text: &str) -> Vec<String> {
@@ -983,7 +1031,7 @@ pub async fn get_token_supported_gateways(
     let brand = txn_card_info
         .cardSwitchProvider
         .as_ref()
-        .map_or("DEFAULT".to_string(), |secret| secret.peek().to_string());
+        .map_or("DEFAULT".to_string(), |network| network.to_string());
     let token_provider = get_token_provider(m_internal_meta, &txn_card_info, &brand);
     if token_type == "NETWORK_TOKEN" {
         get_network_token_supported_gateways(&flow, brand).await
@@ -1332,6 +1380,18 @@ pub fn modify_gateway_decider_approach(
             types::DownTime::Downtime => types::GatewayDeciderApproach::SrV2DowntimeHedging,
             types::DownTime::NoDowntime => types::GatewayDeciderApproach::SrV2Hedging,
         },
+        types::GatewayDeciderApproach::PreferredConnectorRouting => match down_time {
+            types::DownTime::AllDowntime => {
+                types::GatewayDeciderApproach::PreferredConnectorAllDowntimeRouting
+            }
+            types::DownTime::GlobalDowntime => {
+                types::GatewayDeciderApproach::PreferredConnectorGlobalDowntimeRouting
+            }
+            types::DownTime::Downtime => {
+                types::GatewayDeciderApproach::PreferredConnectorDowntimeRouting
+            }
+            types::DownTime::NoDowntime => types::GatewayDeciderApproach::PreferredConnectorRouting,
+        },
         _ => match down_time {
             types::DownTime::AllDowntime => types::GatewayDeciderApproach::PlAllDowntimeRouting,
             types::DownTime::GlobalDowntime => {
@@ -1588,15 +1648,15 @@ pub async fn create_moving_window_and_score(
 
 pub fn get_sr_v3_latency_threshold(
     sr_v3_input_config: Option<SrV3InputConfig>,
-    pmt: &str,
-    pm: &str,
+    payment_method: &str,
+    payment_method_type: &str,
     sr_routing_dimensions: &SrRoutingDimensions,
 ) -> Option<f64> {
     sr_v3_input_config.and_then(|config| {
         get_sr_v3_sub_level_input_config(
             &config.subLevelInputConfig,
-            pmt,
-            pm,
+            payment_method,
+            payment_method_type,
             sr_routing_dimensions,
             |x| x.latencyThreshold.is_some(),
         )
@@ -1607,8 +1667,8 @@ pub fn get_sr_v3_latency_threshold(
 
 pub fn get_sr_v3_bucket_size(
     sr_v3_input_config: Option<SrV3InputConfig>,
-    pmt: &str,
-    pm: &str,
+    payment_method: &str,
+    payment_method_type: &str,
     sr_routing_dimensions: &SrRoutingDimensions,
     // When false, autopilot-calibrated sub-level entries are skipped so the lookup falls back to
     // the merchant's manual/default bucket size (used by an A/B "manual" arm). Pass true elsewhere
@@ -1618,8 +1678,8 @@ pub fn get_sr_v3_bucket_size(
     sr_v3_input_config.and_then(|config| {
         get_sr_v3_sub_level_input_config(
             &config.subLevelInputConfig,
-            pmt,
-            pm,
+            payment_method,
+            payment_method_type,
             sr_routing_dimensions,
             |x| x.bucketSize.is_some() && (use_autopilot || !is_autopilot_sourced(x)),
         )
@@ -1631,8 +1691,8 @@ pub fn get_sr_v3_bucket_size(
 
 pub fn get_sr_v3_hedging_percent(
     sr_v3_input_config: Option<SrV3InputConfig>,
-    pmt: &str,
-    pm: &str,
+    payment_method: &str,
+    payment_method_type: &str,
     sr_routing_dimensions: &SrRoutingDimensions,
     // See `get_sr_v3_bucket_size`: false skips autopilot-sourced entries (manual arm).
     use_autopilot: bool,
@@ -1640,8 +1700,8 @@ pub fn get_sr_v3_hedging_percent(
     sr_v3_input_config.and_then(|config| {
         get_sr_v3_sub_level_input_config(
             &config.subLevelInputConfig,
-            pmt,
-            pm,
+            payment_method,
+            payment_method_type,
             sr_routing_dimensions,
             |x| x.hedgingPercent.is_some() && (use_autopilot || !is_autopilot_sourced(x)),
         )
@@ -1658,15 +1718,15 @@ fn is_autopilot_sourced(cfg: &SrV3SubLevelInputConfig) -> bool {
 
 pub fn get_sr_v3_lower_reset_factor(
     sr_v3_input_config: Option<SrV3InputConfig>,
-    pmt: &str,
-    pm: &str,
+    payment_method: &str,
+    payment_method_type: &str,
     sr_routing_dimensions: &SrRoutingDimensions,
 ) -> Option<f64> {
     sr_v3_input_config.and_then(|config| {
         get_sr_v3_sub_level_input_config(
             &config.subLevelInputConfig,
-            pmt,
-            pm,
+            payment_method,
+            payment_method_type,
             sr_routing_dimensions,
             |x| x.lowerResetFactor.is_some(),
         )
@@ -1678,15 +1738,15 @@ pub fn get_sr_v3_lower_reset_factor(
 
 pub fn get_sr_v3_upper_reset_factor(
     sr_v3_input_config: Option<SrV3InputConfig>,
-    pmt: &str,
-    pm: &str,
+    payment_method: &str,
+    payment_method_type: &str,
     sr_routing_dimensions: &SrRoutingDimensions,
 ) -> Option<f64> {
     sr_v3_input_config.and_then(|config| {
         get_sr_v3_sub_level_input_config(
             &config.subLevelInputConfig,
-            pmt,
-            pm,
+            payment_method,
+            payment_method_type,
             sr_routing_dimensions,
             |x| x.upperResetFactor.is_some(),
         )
@@ -1698,16 +1758,16 @@ pub fn get_sr_v3_upper_reset_factor(
 
 pub fn get_sr_v3_gateway_sigma_factor(
     sr_v3_input_config: Option<SrV3InputConfig>,
-    pmt: &str,
-    pm: &str,
+    payment_method: &str,
+    payment_method_type: &str,
     gw: &String,
     sr_routing_dimensions: &SrRoutingDimensions,
 ) -> Option<f64> {
     sr_v3_input_config.and_then(|config| {
         get_sr_v3_sub_level_input_config(
             &config.subLevelInputConfig,
-            pmt,
-            pm,
+            payment_method,
+            payment_method_type,
             sr_routing_dimensions,
             |x| {
                 x.gatewayExtraScore
@@ -1734,8 +1794,8 @@ fn find_gateway_sigma_factor(
 
 fn get_sr_v3_sub_level_input_config(
     sub_level_input_config: &Option<Vec<SrV3SubLevelInputConfig>>,
-    pmt: &str,
-    pm: &str,
+    payment_method: &str,
+    payment_method_type: &str,
     sr_routing_dimensions: &SrRoutingDimensions,
     is_input_non_null: impl Fn(&SrV3SubLevelInputConfig) -> bool,
 ) -> Option<SrV3SubLevelInputConfig> {
@@ -1745,15 +1805,15 @@ fn get_sr_v3_sub_level_input_config(
             .filter(|config| {
                 is_sr_v3_config_match(
                     config,
-                    Some(pmt.to_string()),
-                    Some(pm.to_string()),
+                    Some(payment_method.to_string()),
+                    Some(payment_method_type.to_string()),
                     sr_routing_dimensions,
                 ) && is_input_non_null(config)
             })
             // Most-specific match wins: rank matching rows by the number of constrained
             // (non-`None`) dimensions so a fully-qualified row (e.g. VISA/USD/THREE_DS) is
             // preferred over a broad all-`Any` row that also matches. This also subsumes the
-            // old pmt-only fallback — a row that constrains `paymentMethod` outranks one that
+            // method-only fallback — a row that constrains `paymentMethodType` outranks one that
             // leaves it `Any`. Fold with a strict `>` (via `>=` keeping the incumbent) so the
             // earliest config wins on equal specificity, preserving deterministic config order.
             .fold(
@@ -1768,11 +1828,11 @@ fn get_sr_v3_sub_level_input_config(
 }
 
 /// Number of dimensions a sub-level config constrains (non-`None`). Higher = more specific.
-/// `paymentMethodType` is excluded because every candidate has already matched on it, so it
-/// does not discriminate between rows.
+/// `paymentMethod` is excluded because every candidate has already matched on it, so it does not
+/// discriminate between rows.
 fn config_specificity(config: &SrV3SubLevelInputConfig) -> usize {
     [
-        config.paymentMethod.is_some(),
+        config.paymentMethodType.is_some(),
         config.cardNetwork.is_some(),
         config.cardIsIn.is_some(),
         config.currency.is_some(),
@@ -1784,14 +1844,18 @@ fn config_specificity(config: &SrV3SubLevelInputConfig) -> usize {
     .count()
 }
 
+/// Whether a sub-level row applies to a payment. The row's `paymentMethod` (the category) must
+/// equal the payment's; every other dimension it sets, starting with `paymentMethodType` (the
+/// specific method), must match too. Rows are stored as the engine's codes (`CARD`, `CREDIT`).
 fn is_sr_v3_config_match(
     config: &SrV3SubLevelInputConfig,
-    pmt: Option<String>,
-    pm: Option<String>,
+    payment_method: Option<String>,
+    payment_method_type: Option<String>,
     sr_routing_dimensions: &SrRoutingDimensions,
 ) -> bool {
-    let pmt_matches = config.paymentMethodType == pmt;
-    let pm_matches = config.paymentMethod.is_none() || config.paymentMethod == pm;
+    let method_matches = config.paymentMethod == payment_method;
+    let type_matches =
+        config.paymentMethodType.is_none() || config.paymentMethodType == payment_method_type;
     let card_network_matches =
         config.cardNetwork.is_none() || config.cardNetwork == sr_routing_dimensions.card_network;
     let card_isin_matches =
@@ -1803,8 +1867,8 @@ fn is_sr_v3_config_match(
     let auth_type_matches =
         config.authType.is_none() || config.authType == sr_routing_dimensions.auth_type;
 
-    pmt_matches
-        && pm_matches
+    method_matches
+        && type_matches
         && card_network_matches
         && card_isin_matches
         && currency_matches
@@ -1812,16 +1876,28 @@ fn is_sr_v3_config_match(
         && country_matches
 }
 
+/// The row for a whole payment method: its `paymentMethod` and nothing narrower.
 pub fn filter_upto_pmt(
     sub_level_input_config: Vec<SrV3SubLevelInputConfig>,
-    pmt: String,
+    payment_method: String,
     is_input_non_null: impl Fn(&SrV3SubLevelInputConfig) -> bool,
 ) -> Option<SrV3SubLevelInputConfig> {
     sub_level_input_config.into_iter().find(|x| {
-        (x.paymentMethodType.as_ref() == Some(&pmt))
-            && x.paymentMethod.is_none()
+        (x.paymentMethod.as_ref() == Some(&payment_method))
+            && x.paymentMethodType.is_none()
             && is_input_non_null(x)
     })
+}
+
+/// A card's auth type as the auth-level SR dimension groups it: `THREE_DS`, `OTP` or `UNKNOWN`.
+/// The scoring data keeps the auth type as sent, which SR config matching and the payment's score
+/// update read back.
+fn card_auth_level(auth_type: Option<&str>) -> &'static str {
+    auth_type
+        .and_then(|auth_type| {
+            ETCa::txn_card_info::text_to_auth_type(&auth_type.to_uppercase()).ok()
+        })
+        .map_or("UNKNOWN", |auth_type| auth_type.sr_auth_level())
 }
 
 pub fn get_payment_method(
@@ -1856,8 +1932,8 @@ pub async fn delete_score_key_if_bucket_size_changes(
                 match get_tenant_app_state()
                     .await
                     .redis_conn
-                    .conn
-                    .delete_key(&[sr_redis_key, "}score".to_string()].concat())
+                    .commands()
+                    .delete_key(&[sr_redis_key, "}score".to_string()].concat().into())
                     .await
                 {
                     Ok(_res) => (),
@@ -1899,8 +1975,8 @@ pub async fn check_if_bucket_size_changed(
     match get_tenant_app_state()
         .await
         .redis_conn
-        .conn
-        .get_list_length(queue_key.as_str())
+        .commands()
+        .get_list_length(&queue_key.into())
         .await
     {
         Ok(redis_bucket_size) => redis_bucket_size != merchant_bucket_size as usize,
@@ -1987,13 +2063,12 @@ pub fn check_for_reverse_penny_drop_in_mga(mga: &MerchantGatewayAccount) -> bool
 pub fn get_default_gateway_scoring_data(
     merchant_id: String,
     order_type: String,
-    payment_method_type: String,
-    payment_method: String,
+    instrument: PaymentInstrument,
     is_gri_enabled_for_elimination: bool,
     is_gri_enabled_for_sr_routing: bool,
     date_created: OffsetDateTime,
     card_isin: Option<String>,
-    card_switch_provider: Option<Secret<String>>,
+    card_switch_provider: Option<String>,
     currency: Option<Currency>,
     country: Option<CountryISO2>,
     auth_type: Option<String>,
@@ -2004,8 +2079,7 @@ pub fn get_default_gateway_scoring_data(
 ) -> GatewayScoringData {
     GatewayScoringData {
         merchantId: merchant_id,
-        paymentMethodType: payment_method_type,
-        paymentMethod: payment_method,
+        instrument,
         orderType: order_type,
         cardType: None,
         bankCode: None,
@@ -2035,6 +2109,7 @@ pub fn get_default_gateway_scoring_data(
         udfs,
         udfs_consumed_for_routing: None,
         gatewayReferenceId: gatewayRefId,
+        eligibleConnectors: None,
     }
 }
 
@@ -2056,11 +2131,17 @@ pub async fn get_gateway_scoring_data(
         .txnObjectType
         .map(|t| t.to_string())
         .unwrap_or_default();
-    let payment_method_type = txn_card_info.paymentMethodType.to_uppercase();
-    let m_source_object = if txn_card_info.paymentMethod == UPI {
-        txn_detail.sourceObject.clone().unwrap_or_default()
-    } else {
-        txn_card_info.paymentMethod.clone()
+    // Legacy requests name a UPI payment just `UPI` and carry the specific flow on the
+    // source object.
+    let instrument = match (
+        txn_card_info.instrument.method(),
+        txn_card_info.instrument.method_type_code().as_ref(),
+        txn_detail.sourceObject.as_deref(),
+    ) {
+        (PaymentMethod::Upi, "UPI", Some(source_object)) => {
+            PaymentInstrument::from_legacy_txn(UPI, source_object)
+        }
+        _ => txn_card_info.instrument.clone(),
     };
     let is_performing_experiment = is_feature_enabled(
         C::MerchantEnabledForRoutingExperiment.get_key(),
@@ -2089,8 +2170,7 @@ pub async fn get_gateway_scoring_data(
     let mut default_gateway_scoring_data = get_default_gateway_scoring_data(
         merchant_id.clone(),
         order_type,
-        payment_method_type,
-        m_source_object,
+        instrument,
         is_gri_enabled_for_elimination,
         is_gri_enabled_for_sr_routing,
         decider_flow.get().dpTxnDetail.dateCreated,
@@ -2109,8 +2189,8 @@ pub async fn get_gateway_scoring_data(
         Some(decider_flow.get().dpOrder.udfs.clone()),
         is_legacy_decider_flow,
     );
-    let updated_gateway_scoring_data = match txn_card_info.paymentMethodType.as_str() {
-        UPI => {
+    let updated_gateway_scoring_data = match txn_card_info.instrument.method() {
+        PaymentMethod::Upi => {
             let handle_and_package_based_routing = is_feature_enabled(
                 C::HandlePackageBasedRoutingCutover.get_key(),
                 merchant_id.clone(),
@@ -2131,7 +2211,7 @@ pub async fn get_gateway_scoring_data(
                 handle_and_package_based_routing;
             default_gateway_scoring_data
         }
-        CARD => {
+        PaymentMethod::Card => {
             let sr_evaluation_at_auth_level = is_feature_enabled(
                 C::EnableSelectionBasedAuthTypeEvaluation.get_key(),
                 merchant_id.clone(),
@@ -2155,25 +2235,14 @@ pub async fn get_gateway_scoring_data(
                     set_is_experiment_tag(decider_flow, experiment_tag);
                 }
             }
+            // No known card type stays None, not "": every reader treats the two alike.
             let card_type = txn_card_info
                 .card_type
                 .clone()
-                .map(|card| card_type_to_text(&card).to_uppercase())
-                .unwrap_or_default();
-            let auth_type = txn_card_info
-                .authType
-                .clone()
-                .map(|auth| auth_type_to_text(&auth).to_uppercase())
-                .unwrap_or_default();
-            let card_auth_type = match auth_type.as_str() {
-                "THREE_DS" | "THREE_DS_2" => "THREE_DS",
-                "OTP" => "OTP",
-                _ => "UNKNOWN",
-            };
-            let bank_code = fetch_juspay_bank_code(&txn_card_info).unwrap_or("UNKNOWN".to_string());
-            default_gateway_scoring_data.authType = Some(card_auth_type.to_owned());
-            default_gateway_scoring_data.cardType = Some(card_type.to_owned());
-            default_gateway_scoring_data.bankCode = Some(bank_code.to_owned());
+                .map(|card| card_type_to_text(&card).to_uppercase());
+            let bank_code = fetch_juspay_bank_code(&txn_card_info);
+            default_gateway_scoring_data.cardType = card_type;
+            default_gateway_scoring_data.bankCode = bank_code.to_owned();
             default_gateway_scoring_data.isBankLevelEnabledForSrRouting =
                 sr_evaluation_at_bank_level;
             default_gateway_scoring_data.isAuthLevelEnabledForSrRouting =
@@ -2209,32 +2278,36 @@ pub async fn get_unified_key(
 ) -> GatewayRedisKeyMap {
     let merchant_id = gateway_scoring_data.merchantId.clone();
     let order_type = gateway_scoring_data.orderType.clone();
-    let payment_method_type = gateway_scoring_data.paymentMethodType.clone();
-    let payment_method = gateway_scoring_data.paymentMethod.clone();
+    let payment_method_type = gateway_scoring_data
+        .instrument
+        .method_type_code()
+        .into_owned();
+    let payment_method = gateway_scoring_data.instrument.method_code().to_string();
 
     let gateway_redis_key_map = match score_key_type {
         ScoreKeyType::EliminationGlobalKey => {
             let key_prefix = C::ELIMINATION_BASED_ROUTING_GLOBAL_KEY_PREFIX;
-            let (prefix_key, suffix_key) = if payment_method_type == CARD {
-                (
-                    vec![key_prefix, &order_type.as_str()],
-                    vec![
-                        payment_method_type.to_string(),
-                        payment_method.to_string(),
-                        gateway_scoring_data
-                            .cardType
-                            .clone()
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_string(),
-                    ],
-                )
-            } else {
-                (
-                    vec![key_prefix, &order_type.as_str()],
-                    vec![payment_method_type, payment_method],
-                )
-            };
+            let (prefix_key, suffix_key) =
+                if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
+                    (
+                        vec![key_prefix, &order_type.as_str()],
+                        vec![
+                            payment_method_type.to_string(),
+                            payment_method.to_string(),
+                            gateway_scoring_data
+                                .cardType
+                                .clone()
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_string(),
+                        ],
+                    )
+                } else {
+                    (
+                        vec![key_prefix, &order_type.as_str()],
+                        vec![payment_method_type, payment_method],
+                    )
+                };
 
             let result_keys =
                 gateway_ref_id_map
@@ -2263,26 +2336,27 @@ pub async fn get_unified_key(
         ScoreKeyType::EliminationMerchantKey => {
             let isgri_enabled = gateway_scoring_data.isGriEnabledForElimination;
             let key_prefix = C::ELIMINATION_BASED_ROUTING_KEY_PREFIX;
-            let (prefix_key, suffix_key) = if payment_method_type == CARD {
-                (
-                    vec![key_prefix, &merchant_id, &order_type.as_str()],
-                    vec![
-                        payment_method_type,
-                        payment_method,
-                        gateway_scoring_data
-                            .cardType
-                            .clone()
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_string(),
-                    ],
-                )
-            } else {
-                (
-                    vec![key_prefix, &merchant_id, &order_type.as_str()],
-                    vec![payment_method_type, payment_method],
-                )
-            };
+            let (prefix_key, suffix_key) =
+                if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
+                    (
+                        vec![key_prefix, &merchant_id, &order_type.as_str()],
+                        vec![
+                            payment_method_type,
+                            payment_method,
+                            gateway_scoring_data
+                                .cardType
+                                .clone()
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_string(),
+                        ],
+                    )
+                } else {
+                    (
+                        vec![key_prefix, &merchant_id, &order_type.as_str()],
+                        vec![payment_method_type, payment_method],
+                    )
+                };
 
             let result_keys = gateway_ref_id_map.iter().fold(
                 GatewayRedisKeyMap::new(),
@@ -2387,7 +2461,7 @@ pub async fn get_unified_key(
         }
         ScoreKeyType::OutageGlobalKey => {
             let key_prefix = C::GLOBAL_LEVEL_OUTAGE_KEY_PREFIX;
-            let base_key = if payment_method_type == CARD {
+            let base_key = if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
                 vec![
                     key_prefix.to_string(),
                     payment_method_type.to_string(),
@@ -2403,7 +2477,7 @@ pub async fn get_unified_key(
                         .unwrap_or("")
                         .to_string(),
                 ]
-            } else if payment_method_type == UPI {
+            } else if gateway_scoring_data.instrument.is(PaymentMethod::Upi) {
                 let peek = gateway_scoring_data.get_payment_source();
 
                 vec![
@@ -2435,7 +2509,7 @@ pub async fn get_unified_key(
         }
         ScoreKeyType::OutageMerchantKey => {
             let key_prefix = C::MERCHANT_LEVEL_OUTAGE_KEY_PREFIX;
-            let base_key: Vec<String> = if payment_method_type == CARD {
+            let base_key: Vec<String> = if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
                 vec![
                     key_prefix.to_string(),
                     merchant_id.clone(),
@@ -2452,7 +2526,7 @@ pub async fn get_unified_key(
                         .unwrap_or("")
                         .to_string(),
                 ]
-            } else if payment_method_type == UPI {
+            } else if gateway_scoring_data.instrument.is(PaymentMethod::Upi) {
                 let peek = gateway_scoring_data.get_payment_source();
 
                 vec![
@@ -2496,6 +2570,71 @@ pub async fn get_unified_key(
     gateway_redis_key_map
 }
 
+/// How many leading components of an SR key say where scores are stored rather than which
+/// cluster they are for. The prefix and the merchant.
+const SCOPE_COMPONENTS: usize = 2;
+
+/// A payment's SR score key, without the gateway suffix:
+/// `{prefix}_{merchant}_{order type}_{payment method type}_{payment method}`, then the merchant's
+/// configured dimensions (`card_network`, `card_is_in`, `currency`, `country`, `auth_type`) and
+/// UDF values, skipping any the payment lacks. The type and method are the instrument's codes
+/// (`CREDIT`, `CARD`). Scores live under this key, so its format is pinned by tests: changing it
+/// strands every merchant's learned scores.
+pub(crate) fn sr_key(components: &Vec<String>) -> String {
+    intercalate_without_empty_string("_", components)
+}
+
+/// The dimensions the payment keyed on, without the prefix, merchant or gateway.
+fn sr_cluster(components: &[String]) -> String {
+    intercalate_without_empty_string(", ", &components[SCOPE_COMPONENTS..].to_vec())
+}
+
+/// The key's components in order. The first [`SCOPE_COMPONENTS`] of them are the scope.
+pub(crate) fn sr_key_components(
+    gateway_scoring_data: &GatewayScoringData,
+    is_sr_v3_metric_enabled: bool,
+    fields: &[String],
+    udf_values: Option<Vec<String>>,
+) -> Vec<String> {
+    let key_prefix = if is_sr_v3_metric_enabled {
+        C::GATEWAY_SELECTION_V3_ORDER_TYPE_KEY_PREFIX
+    } else {
+        C::GATEWAY_SELECTION_ORDER_TYPE_KEY_PREFIX
+    };
+    // The scope, which `sr_cluster` drops
+    let mut key_components = vec![
+        key_prefix.to_string(),
+        gateway_scoring_data.merchantId.clone(),
+    ];
+    key_components.extend([
+        gateway_scoring_data.orderType.clone(),
+        gateway_scoring_data
+            .instrument
+            .method_type_code()
+            .into_owned(),
+        gateway_scoring_data.instrument.method_code().to_string(),
+    ]);
+    for field in fields {
+        let value = match field.as_str() {
+            "card_network" => gateway_scoring_data.cardSwitchProvider.clone(),
+            "card_is_in" => gateway_scoring_data.cardIsIn.clone(),
+            "currency" => gateway_scoring_data
+                .currency
+                .as_ref()
+                .map(ToString::to_string),
+            "country" => gateway_scoring_data
+                .country
+                .as_ref()
+                .map(ToString::to_string),
+            "auth_type" => gateway_scoring_data.authType.clone(),
+            _ => None,
+        };
+        key_components.extend(value);
+    }
+    key_components.extend(udf_values.into_iter().flatten());
+    key_components
+}
+
 pub async fn get_unified_sr_key(
     gateway_scoring_data: &GatewayScoringData,
     is_sr_v3_metric_enabled: bool,
@@ -2504,7 +2643,7 @@ pub async fn get_unified_sr_key(
 ) -> String {
     let merchant_id = gateway_scoring_data.merchantId.clone();
 
-    let name = format!("SR_DIMENSION_CONFIG_{}", merchant_id);
+    let name = crate::types::service_configuration::SrDimensions::name(&merchant_id);
 
     let service_config: Option<SrDimensionConfig> = findByNameFromRedis(name.clone()).await;
 
@@ -2533,18 +2672,11 @@ pub async fn get_unified_sr_key(
                 Some(values)
             });
 
-    if let Some(df) = decider_flow {
-        if let Some(udf_values) = udf_values.as_ref() {
-            if udf_values.len() == 1 {
-                df.writer.gateway_scoring_data.udfs_consumed_for_routing =
-                    Some(udf_values[0].clone());
-            }
-        }
-    }
-
     let is_legacy_decider_flow = gateway_scoring_data.is_legacy_decider_flow;
 
-    if is_legacy_decider_flow {
+    // The legacy key predates the configured dimensions and never reads them, so it reports no
+    // cluster. Only `/decision_gateway` takes that path.
+    let (key, cluster) = if is_legacy_decider_flow {
         let sr_keys =
             get_legacy_unified_sr_key(gateway_scoring_data, is_sr_v3_metric_enabled, enforce1d)
                 .await;
@@ -2556,78 +2688,37 @@ pub async fn get_unified_sr_key(
         } else {
             sr_keys
         };
-        return sr_key_with_udfs;
-    }
-
-    let order_type = gateway_scoring_data.orderType.clone();
-    let payment_method_type = gateway_scoring_data.paymentMethodType.clone();
-    let payment_method = gateway_scoring_data.paymentMethod.clone();
-    let card_network = gateway_scoring_data.cardSwitchProvider.clone();
-    let card_isin = gateway_scoring_data.cardIsIn.clone();
-    let currency = gateway_scoring_data
-        .currency
-        .as_ref()
-        .map(|c| c.to_string());
-    let country = gateway_scoring_data.country.as_ref().map(|c| c.to_string());
-    let auth_type = gateway_scoring_data.authType.clone();
-    let key_prefix = if is_sr_v3_metric_enabled {
-        C::GATEWAY_SELECTION_V3_ORDER_TYPE_KEY_PREFIX.to_string()
+        (sr_key_with_udfs, None)
     } else {
-        C::GATEWAY_SELECTION_ORDER_TYPE_KEY_PREFIX.to_string()
+        let fields: Vec<String> = service_config
+            .as_ref()
+            .map(|config| config.paymentInfo.fields.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect();
+        let components = sr_key_components(
+            gateway_scoring_data,
+            is_sr_v3_metric_enabled,
+            &fields,
+            udf_values.clone(),
+        );
+        (sr_key(&components), Some(sr_cluster(&components)))
     };
 
-    // Base key components that are always present
-    let mut key_components = vec![
-        key_prefix,
-        merchant_id.clone(),
-        order_type,
-        payment_method_type,
-        payment_method,
-    ];
-
-    let fields = service_config
-        .as_ref()
-        .map(|config| config.paymentInfo.fields.clone())
-        .unwrap_or_default();
-
-    for field in fields.into_iter().flatten() {
-        match field.as_str() {
-            "card_network" => {
-                if let Some(cn) = card_network.clone() {
-                    key_components.push(cn.peek().to_string());
-                }
+    if let Some(df) = decider_flow {
+        if let Some(udf_values) = udf_values.as_ref() {
+            if udf_values.len() == 1 {
+                df.writer.gateway_scoring_data.udfs_consumed_for_routing =
+                    Some(udf_values[0].clone());
             }
-            "card_is_in" => {
-                if let Some(ci) = card_isin.clone() {
-                    key_components.push(ci);
-                }
-            }
-            "currency" => {
-                if let Some(cu) = currency.clone() {
-                    key_components.push(cu);
-                }
-            }
-            "country" => {
-                if let Some(co) = country.clone() {
-                    key_components.push(co);
-                }
-            }
-            "auth_type" => {
-                if let Some(at) = auth_type.clone() {
-                    key_components.push(at);
-                }
-            }
-            _ => {
-                // Unknown field
-            }
+        }
+        if let Some(cluster) = cluster {
+            set_routing_dimension(df, cluster);
         }
     }
 
-    if let Some(udf_values) = udf_values {
-        key_components.extend(udf_values);
-    }
-
-    intercalate_without_empty_string("_", &key_components)
+    key
 }
 
 async fn get_legacy_unified_sr_key(
@@ -2637,22 +2728,27 @@ async fn get_legacy_unified_sr_key(
 ) -> String {
     let merchant_id = gateway_scoring_data.merchantId.clone();
     let order_type = gateway_scoring_data.orderType.clone();
-    let payment_method_type = gateway_scoring_data.paymentMethodType.clone();
-    let payment_method = gateway_scoring_data.paymentMethod.clone();
+    let payment_method_type = gateway_scoring_data
+        .instrument
+        .method_type_code()
+        .into_owned();
+    let payment_method = gateway_scoring_data.instrument.method_code().to_string();
     let key_prefix = if is_sr_v3_metric_enabled {
         C::GATEWAY_SELECTION_V3_ORDER_TYPE_KEY_PREFIX.to_string()
     } else {
         C::GATEWAY_SELECTION_ORDER_TYPE_KEY_PREFIX.to_string()
     };
+    // The legacy key order: the category, then the specific method (`CARD_VISA`), so legacy scores
+    // keep their keys.
     let base_key = vec![
         key_prefix.clone(),
         merchant_id.clone(),
         order_type.clone(),
-        payment_method_type.clone(),
         payment_method.clone(),
+        payment_method_type.clone(),
     ];
 
-    if enforce1d && payment_method_type == CARD {
+    if enforce1d && gateway_scoring_data.instrument.is(PaymentMethod::Card) {
         let res = &[
             base_key.clone(),
             vec![gateway_scoring_data.cardType.clone().unwrap_or_default()],
@@ -2661,9 +2757,9 @@ async fn get_legacy_unified_sr_key(
         intercalate_without_empty_string("_", res)
     } else if enforce1d {
         intercalate_without_empty_string("_", &base_key)
-    } else if payment_method_type == UPI {
+    } else if gateway_scoring_data.instrument.is(PaymentMethod::Upi) {
         if gateway_scoring_data.isPaymentSourceEnabledForSrRouting {
-            match payment_method.as_str() {
+            match payment_method_type.as_str() {
                 "UPI_COLLECT" | "COLLECT" => {
                     let handle_list = get_upi_handle_list().await;
                     let upi_handle = gateway_scoring_data.get_payment_source();
@@ -2695,12 +2791,12 @@ async fn get_legacy_unified_sr_key(
         } else {
             intercalate_without_empty_string("_", &base_key)
         }
-    } else if payment_method_type == CARD {
+    } else if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
         let v = &[
             base_key.clone(),
             vec![
                 gateway_scoring_data.cardType.clone().unwrap_or_default(),
-                gateway_scoring_data.authType.clone().unwrap_or_default(),
+                card_auth_level(gateway_scoring_data.authType.as_deref()).to_string(),
             ],
         ]
         .concat();
@@ -2802,13 +2898,16 @@ async fn set_routing_dimension_and_reference(
 ) {
     let base_dimension = vec![
         gateway_scoring_data.orderType,
-        gateway_scoring_data.paymentMethodType.clone(),
-        gateway_scoring_data.paymentMethod.clone(),
+        gateway_scoring_data
+            .instrument
+            .method_type_code()
+            .into_owned(),
+        gateway_scoring_data.instrument.method_code().to_string(),
     ];
     let (final_dimension, routing_dimension_level) =
-        if gateway_scoring_data.paymentMethodType == UPI {
+        if gateway_scoring_data.instrument.is(PaymentMethod::Upi) {
             if gateway_scoring_data.isPaymentSourceEnabledForSrRouting {
-                match gateway_scoring_data.paymentMethod.as_str() {
+                match gateway_scoring_data.instrument.method_type_code().as_ref() {
                     "UPI_COLLECT" | "COLLECT" => {
                         let handle_list = get_upi_handle_list().await;
                         let upi_handle = gateway_scoring_data.paymentSource.unwrap_or_default();
@@ -2853,7 +2952,7 @@ async fn set_routing_dimension_and_reference(
                     "PM_LEVEL".to_string(),
                 )
             }
-        } else if gateway_scoring_data.paymentMethodType == CARD {
+        } else if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
             if gateway_scoring_data.isAuthLevelEnabledForSrRouting {
                 (
                     intercalate_without_empty_string(
@@ -2862,7 +2961,8 @@ async fn set_routing_dimension_and_reference(
                             base_dimension,
                             vec![
                                 gateway_scoring_data.cardType.unwrap_or_default(),
-                                gateway_scoring_data.authType.unwrap_or_default(),
+                                card_auth_level(gateway_scoring_data.authType.as_deref())
+                                    .to_string(),
                             ],
                         ]
                         .concat(),
@@ -2925,10 +3025,13 @@ fn set_elimination_dimension(
 ) {
     let base_dimension = vec![
         gateway_scoring_data.orderType,
-        gateway_scoring_data.paymentMethodType.clone(),
-        gateway_scoring_data.paymentMethod,
+        gateway_scoring_data
+            .instrument
+            .method_type_code()
+            .into_owned(),
+        gateway_scoring_data.instrument.method_code().to_string(),
     ];
-    let dimension = if gateway_scoring_data.paymentMethodType == CARD {
+    let dimension = if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
         intercalate_without_empty_string(
             "/",
             &[
@@ -2948,10 +3051,13 @@ pub fn set_outage_dimension(
     gateway_scoring_data: GatewayScoringData,
 ) {
     let base_dimension = vec![
-        gateway_scoring_data.paymentMethodType.clone(),
-        gateway_scoring_data.paymentMethod,
+        gateway_scoring_data
+            .instrument
+            .method_type_code()
+            .into_owned(),
+        gateway_scoring_data.instrument.method_code().to_string(),
     ];
-    let dimension = if gateway_scoring_data.paymentMethodType == CARD {
+    let dimension = if gateway_scoring_data.instrument.is(PaymentMethod::Card) {
         intercalate_without_empty_string(
             "/",
             &[
@@ -2963,7 +3069,7 @@ pub fn set_outage_dimension(
             ]
             .concat(),
         )
-    } else if gateway_scoring_data.paymentMethodType == UPI {
+    } else if gateway_scoring_data.instrument.is(PaymentMethod::Upi) {
         intercalate_without_empty_string(
             "/",
             &[
@@ -2996,11 +3102,10 @@ pub fn is_reset_eligible(
     threshold: f64,
     cached_gateway_score: GatewayScore,
 ) -> bool {
+    // Saturating, so a soft TTL longer than the clock reads as "not yet" rather than underflowing.
+    let reset_before = current_time_in_millis.saturating_sub(soft_ttl.unwrap_or(0.0) as u128);
     cached_gateway_score.score < threshold
-        && cached_gateway_score.lastResetTimestamp
-            < (current_time_in_millis - soft_ttl.unwrap_or(0.0) as u128)
-                .try_into()
-                .unwrap()
+        && cached_gateway_score.lastResetTimestamp < i64::try_from(reset_before).unwrap_or(i64::MAX)
 }
 pub fn get_reset_score(min_threshold: f64, penalty_factor: f64, max_allowed_failures: i32) -> f64 {
     let reduction_factor = 1.0 - (penalty_factor / 100.0);
@@ -3172,15 +3277,15 @@ mod sr_v3_sub_level_match_tests {
     use crate::decider::gatewaydecider::types::{SrRoutingDimensions, SrV3SubLevelInputConfig};
 
     fn sub_config(
-        pm: Option<&str>,
+        method_type: Option<&str>,
         network: Option<&str>,
         currency: Option<&str>,
         auth: Option<&str>,
         hedging: f64,
     ) -> SrV3SubLevelInputConfig {
         SrV3SubLevelInputConfig {
-            paymentMethodType: Some("CARD".to_string()),
-            paymentMethod: pm.map(String::from),
+            paymentMethodType: method_type.map(String::from),
+            paymentMethod: Some("CARD".to_string()),
             cardNetwork: network.map(String::from),
             cardIsIn: None,
             currency: currency.map(String::from),
@@ -3259,5 +3364,194 @@ mod sr_v3_sub_level_match_tests {
             |x| x.hedgingPercent.is_some(),
         );
         assert_eq!(picked.and_then(|c| c.hedgingPercent), Some(11.0));
+    }
+}
+
+#[cfg(test)]
+mod card_auth_level_tests {
+    use super::card_auth_level;
+
+    #[test]
+    fn groups_auth_types_as_the_auth_level_dimension_does() {
+        assert_eq!(card_auth_level(Some("THREE_DS")), "THREE_DS");
+        assert_eq!(card_auth_level(Some("three_ds_2")), "THREE_DS");
+        assert_eq!(card_auth_level(Some("OTP")), "OTP");
+        assert_eq!(card_auth_level(Some("NO_THREE_DS")), "UNKNOWN");
+        assert_eq!(card_auth_level(None), "UNKNOWN");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod sr_key_tests {
+    use super::{sr_cluster, sr_key, sr_key_components};
+    use crate::decider::gatewaydecider::types::GatewayScoringData;
+    use crate::types::payment_instrument::PaymentInstrument;
+
+    fn scoring_data(
+        instrument: PaymentInstrument,
+    ) -> Result<GatewayScoringData, serde_json::Error> {
+        let mut data: GatewayScoringData = serde_json::from_value(serde_json::json!({
+            "merchantId": "merchant_1",
+            "paymentMethod": "",
+            "paymentMethodType": "",
+            "orderType": "UNKNOWN",
+            "cardType": null, "bankCode": null, "authType": "NO_THREE_DS", "paymentSource": null,
+            "isPaymentSourceEnabledForSrRouting": false, "isAuthLevelEnabledForSrRouting": false,
+            "isBankLevelEnabledForSrRouting": false, "isGriEnabledForElimination": false,
+            "isGriEnabledForSrRouting": false, "routingApproach": null,
+            "dateCreated": [2026, 287, 0, 0, 0, 0, 0, 0, 0],
+            "eliminationEnabled": false, "cardIsIn": "453091", "cardSwitchProvider": "VISA",
+            "currency": "CAD", "country": null, "is_legacy_decider_flow": false,
+            "gatewayReferenceId": null, "udfs": null, "udfs_consumed_for_routing": null,
+        }))?;
+        data.instrument = instrument;
+        Ok(data)
+    }
+
+    /// The key a card payment's SR scores live under. Production scores are stored
+    /// under exactly this; a change here needs a key migration.
+    #[test]
+    fn a_card_keys_as_before() -> Result<(), serde_json::Error> {
+        let data = scoring_data(PaymentInstrument::parse_lenient(
+            Some("card"),
+            Some("credit"),
+        ))?;
+        assert_eq!(
+            sr_key(&sr_key_components(&data, true, &[], None)),
+            "{gw_sr_v3_score_merchant_1_UNKNOWN_CREDIT_CARD"
+        );
+        assert_eq!(
+            sr_key(&sr_key_components(
+                &data,
+                true,
+                &[
+                    "card_network".to_string(),
+                    "currency".to_string(),
+                    "country".to_string()
+                ],
+                Some(vec!["udf_1".to_string()]),
+            )),
+            "{gw_sr_v3_score_merchant_1_UNKNOWN_CREDIT_CARD_VISA_CAD_udf_1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_payment_without_a_type_keys_on_its_method() -> Result<(), serde_json::Error> {
+        let data = scoring_data(PaymentInstrument::parse_lenient(Some("wallet"), None))?;
+        // A missing type keys as UNKNOWN, as every empty key part does (the order type here is
+        // UNKNOWN too). Before the instrument, a hybrid payment without a type keyed as `NULL`.
+        assert_eq!(
+            sr_key(&sr_key_components(&data, true, &[], None)),
+            "{gw_sr_v3_score_merchant_1_UNKNOWN_UNKNOWN_WALLET"
+        );
+        Ok(())
+    }
+
+    /// The cluster `/decide` reports is the key without the prefix and merchant, so the two can
+    /// never disagree about which dimensions a payment scored under.
+    #[test]
+    fn a_cluster_is_the_key_without_its_prefix() -> Result<(), serde_json::Error> {
+        let data = scoring_data(PaymentInstrument::parse_lenient(
+            Some("card"),
+            Some("credit"),
+        ))?;
+        let fields = ["card_network".to_string(), "currency".to_string()];
+        let components = sr_key_components(&data, true, &fields, None);
+        assert_eq!(
+            sr_key(&components),
+            "{gw_sr_v3_score_merchant_1_UNKNOWN_CREDIT_CARD_VISA_CAD"
+        );
+        assert_eq!(sr_cluster(&components), "UNKNOWN, CREDIT, CARD, VISA, CAD");
+        Ok(())
+    }
+
+    /// A configured dimension the payment has no value for is dropped from the key, so the
+    /// reported cluster drops it too rather than claiming a grain the scores do not have.
+    #[test]
+    fn a_cluster_drops_a_dimension_the_payment_lacks() -> Result<(), serde_json::Error> {
+        let data = scoring_data(PaymentInstrument::parse_lenient(
+            Some("card"),
+            Some("credit"),
+        ))?;
+        let fields = ["card_network".to_string(), "country".to_string()];
+        assert_eq!(
+            sr_cluster(&sr_key_components(&data, true, &fields, None)),
+            "UNKNOWN, CREDIT, CARD, VISA"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cluster_ends_with_the_udf_values() -> Result<(), serde_json::Error> {
+        let data = scoring_data(PaymentInstrument::parse_lenient(
+            Some("card"),
+            Some("credit"),
+        ))?;
+        let fields = ["card_network".to_string()];
+        assert_eq!(
+            sr_cluster(&sr_key_components(
+                &data,
+                true,
+                &fields,
+                Some(vec!["udf_1".to_string()])
+            )),
+            "UNKNOWN, CREDIT, CARD, VISA, udf_1"
+        );
+        Ok(())
+    }
+
+    /// A legacy card payment keeps the legacy key order: category, brand, then card type.
+    #[tokio::test]
+    async fn a_legacy_card_keys_as_before() -> Result<(), serde_json::Error> {
+        let data = scoring_data(PaymentInstrument::from_legacy_txn("CARD", "VISA"))?;
+        assert_eq!(
+            super::get_legacy_unified_sr_key(&data, true, true).await,
+            "{gw_sr_v3_score_merchant_1_UNKNOWN_CARD_VISA_UNKNOWN"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reset_eligibility_tests {
+    use super::is_reset_eligible;
+    use crate::types::gateway_routing_input::GatewayScore;
+
+    fn low_score_reset_at(last_reset: i64) -> GatewayScore {
+        GatewayScore {
+            timestamp: 0,
+            score: 0.1,
+            transactionCount: 0,
+            lastResetTimestamp: last_reset,
+        }
+    }
+
+    #[test]
+    fn a_soft_ttl_longer_than_the_clock_is_not_yet_eligible() {
+        // `now - ttl` underflowed here, then failed the conversion back to i64.
+        assert!(!is_reset_eligible(
+            Some(1e15),
+            1_000,
+            0.5,
+            low_score_reset_at(0)
+        ));
+    }
+
+    #[test]
+    fn a_low_score_reset_before_the_soft_ttl_is_eligible() {
+        assert!(is_reset_eligible(
+            Some(1_000.0),
+            10_000,
+            0.5,
+            low_score_reset_at(5_000)
+        ));
+        assert!(!is_reset_eligible(
+            Some(1_000.0),
+            10_000,
+            0.5,
+            low_score_reset_at(9_500)
+        ));
     }
 }

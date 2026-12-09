@@ -34,15 +34,17 @@ async fn set_to_memory_cache(prefixed_key: &str, value: &str, ttl_seconds: Optio
 
 async fn get_from_redis_cache(prefixed_key: &str) -> Result<String, String> {
     let app_state = get_tenant_app_state().await;
-    match app_state.redis_conn.get_key_string(prefixed_key).await {
-        Ok(value) => Ok(value),
-        Err(e) => Err(format!("Redis cache get failed: {:?}", e)),
-    }
+    app_state
+        .redis_conn
+        .get_key_string(prefixed_key)
+        .await
+        .map_err(|e| format!("Redis cache get failed: {:?}", e))
 }
 
 async fn set_to_redis_cache(prefixed_key: &str, value: &str, ttl_seconds: i64) {
     let app_state = get_tenant_app_state().await;
-    match app_state
+    // A failed write is skipped; the next miss writes it again.
+    if let Err(e) = app_state
         .redis_conn
         .setx(
             prefixed_key,
@@ -53,17 +55,21 @@ async fn set_to_redis_cache(prefixed_key: &str, value: &str, ttl_seconds: i64) {
         )
         .await
     {
-        Ok(_) => {}
-        Err(e) => {
-            crate::logger::warn!(
-                tag = "redis_cache_write_failed",
-                action = "redis_cache_write_failed",
-                "Failed to write Redis cache for key: {}, error: {:?}",
-                prefixed_key,
-                e
-            );
-        }
+        crate::logger::warn!(
+            tag = "redis_cache_write_failed",
+            action = "redis_cache_write_failed",
+            "Failed to write Redis cache for key: {}, error: {:?}",
+            prefixed_key,
+            e
+        );
     }
+}
+
+/// Writes a value a read found in the database (or its default) to Redis without holding the
+/// caller, who already has it: a Redis that does not answer costs the read path one timeout per key,
+/// not two. Config writes stay awaited, so their value is in Redis before the invalidation goes out.
+fn fill_redis_cache(prefixed_key: String, value: String, ttl_seconds: i64) {
+    tokio::spawn(async move { set_to_redis_cache(&prefixed_key, &value, ttl_seconds).await });
 }
 
 // // Converted data types
@@ -194,7 +200,7 @@ where
     match res {
         Ok(Some(service_config)) => match service_config.value {
             Some(value) => {
-                set_to_redis_cache(&prefixed_key, &value, ttl_seconds).await;
+                fill_redis_cache(prefixed_key.clone(), value.clone(), ttl_seconds);
                 set_to_memory_cache(&prefixed_key, &value, ttl_seconds_u64).await;
 
                 match decode_fn {
@@ -237,7 +243,7 @@ where
                     let ttl_seconds = app_state.config.cache_config.service_config_ttl;
                     let ttl_seconds_u64 = Some(ttl_seconds as u64);
 
-                    set_to_redis_cache(&prefixed_key, &default_json, ttl_seconds).await;
+                    fill_redis_cache(prefixed_key.clone(), default_json.clone(), ttl_seconds);
                     set_to_memory_cache(&prefixed_key, &default_json, ttl_seconds_u64).await;
 
                     logger::debug!(
@@ -271,6 +277,7 @@ pub async fn write_through_service_config(key: String, value: &str) {
     let ttl = app_state.config.cache_config.service_config_ttl;
     set_to_redis_cache(&prefixed_key, value, ttl).await;
     set_to_memory_cache(&prefixed_key, value, Some(ttl as u64)).await;
+    super::invalidation::publish(super::invalidation::CacheKind::ServiceConfig(key)).await;
 }
 
 /// Evict a service_config key from both Redis and memory cache after a DB delete.
@@ -281,6 +288,15 @@ pub async fn evict_service_config(key: String) {
     let ttl = app_state.config.cache_config.service_config_ttl;
     set_to_redis_cache(&prefixed_key, "", ttl).await;
     set_to_memory_cache(&prefixed_key, "", Some(ttl as u64)).await;
+    super::invalidation::publish(super::invalidation::CacheKind::ServiceConfig(key)).await;
+}
+
+/// Drop this process's in-memory copy of a service_config key; the next read falls through to Redis.
+pub(crate) fn evict_service_config_from_memory(
+    cache_config: &crate::config::CacheConfig,
+    key: &str,
+) {
+    let _ = GLOBAL_CACHE.remove(&cache_config.add_prefix(key));
 }
 
 pub fn extractValue<A>(value: String) -> Option<A>

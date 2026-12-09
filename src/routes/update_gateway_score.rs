@@ -1,3 +1,4 @@
+use crate::custom_extractors::{Json, RequestIds, ScopedJson, ScopedJsonRejection};
 // use std::sync::Arc;
 //
 // use axum::{routing::post, Json};
@@ -20,13 +21,11 @@
 
 use crate::decider::gatewaydecider::types::ErrorResponse;
 use crate::feedback::gateway_scoring_service::{
-    check_and_update_gateway_score_, SCORE_UPDATE_SKIPPED,
+    check_and_update_gateway_score_, load_scoring_context, SCORE_UPDATE_SKIPPED,
 };
-use crate::feedback::types::{UpdateScorePayload, UpdateScoreResponse};
-use crate::metrics::API_LATENCY_HISTOGRAM;
-use crate::metrics::API_REQUEST_COUNTER;
-use crate::metrics::API_REQUEST_TOTAL_COUNTER;
-use axum::extract::Json;
+use crate::feedback::smart_retry::RetryConnectors;
+use crate::feedback::types::{UpdateScoreGsmInfo, UpdateScorePayload, UpdateScoreResponse};
+use crate::gsm::{GatewayIdentifier, Gsm};
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use tokio_util::task::TaskTracker;
@@ -71,9 +70,12 @@ struct UpdateGatewayScoreSkippedDetail<'a> {
 struct UpdateGatewayScoreFailureDetail<'a> {
     payment_id: &'a str,
     request_id: Option<&'a str>,
+    /// The reported transaction status, so the payment's outcome still reaches the A/B
+    /// experiment results when the score update itself failed.
+    status: &'a str,
 }
 
-fn request_parse_error_response(error: impl ToString) -> ErrorResponse {
+fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection) -> ErrorResponse {
     ErrorResponse {
         status: "400".to_string(),
         error_code: "400".to_string(),
@@ -84,7 +86,7 @@ fn request_parse_error_response(error: impl ToString) -> ErrorResponse {
         error_info: crate::decider::gatewaydecider::types::UnifiedError {
             code: "INVALID_INPUT".to_string(),
             user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: error.to_string(),
+            developer_message: crate::custom_extractors::json_rejection_message(error),
         },
         priority_logic_output: None,
         is_dynamic_mga_enabled: false,
@@ -93,89 +95,156 @@ fn request_parse_error_response(error: impl ToString) -> ErrorResponse {
 
 #[axum::debug_handler]
 pub async fn update_gateway_score(
-    req: axum::http::Request<axum::body::Body>,
+    headers: axum::http::HeaderMap,
+    request: Result<ScopedJson<UpdateScorePayload>, ScopedJsonRejection>,
 ) -> Result<Json<UpdateScoreResponse>, ErrorResponse> {
-    let x_request_id = req
-        .headers()
-        .get(crate::storage::consts::X_REQUEST_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let global_request_id = crate::analytics::global_request_id_from_headers(req.headers());
-    let trace_id = crate::analytics::trace_id_from_headers(req.headers());
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["update_gateway_score"])
-        .start_timer();
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["update_gateway_score"])
-        .inc();
+    let RequestIds {
+        request_id: x_request_id,
+        global_request_id,
+        trace_id,
+    } = RequestIds::from_headers(&headers);
 
-    let headers = req.headers();
-    for (name, value) in headers.iter() {
-        crate::logger::debug!(tag = "UpdateGatewayScore", "Header: {}: {:?}", name, value);
-    }
-    let body = match crate::routes::body::read_request_body(req.into_body()).await {
-        Ok(body) => {
+    // Mask values by default and consolidate header diagnostics into one event.
+    crate::logger::debug!(
+        tag = "UpdateGatewayScore",
+        headers = ?headers
+            .keys()
+            .map(|name| (name.as_str(), "**MASKED**"))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "Incoming request headers"
+    );
+    let update_score_request = match request {
+        Ok(ScopedJson { payload, body, .. }) => {
             crate::logger::debug!(tag = "UpdateGatewayScore", "Body: {:?}", body);
-
-            body
+            Ok(payload)
         }
-        Err(e) => {
-            crate::logger::debug!(tag = "UpdateGatewayScore", "Error: {:?}", e);
+        Err(ScopedJsonRejection::Parse { body, error }) => {
+            crate::logger::debug!(tag = "UpdateGatewayScore", "Body: {:?}", body);
+            Err(error)
+        }
+        Err(ScopedJsonRejection::Scope(violation)) => {
+            return Err(violation.into());
+        }
+        Err(ScopedJsonRejection::Read(e)) => {
             let (error_code, error_message) = e.analytics_code_and_message();
-            crate::analytics::DomainAnalyticsEvent::record_error(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::DynamicRouting,
-                    crate::analytics::FlowType::UpdateGatewayScoreError,
-                ),
-                crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-                None,
-                None,
-                None,
-                global_request_id.clone(),
-                trace_id.clone(),
-                None,
-                None,
-                error_code,
-                error_message.to_string(),
-                Some("request body parse failure".to_string()),
-                Some(e.analytics_stage().to_string()),
-                None,
-            );
-            API_REQUEST_COUNTER
-                .with_label_values(&["update_gateway_score", "failure"])
-                .inc();
-            timer.observe_duration();
+            crate::analytics::DomainAnalyticsEvent {
+                global_request_id: global_request_id.clone(),
+                trace_id: trace_id.clone(),
+                details: Some("request body parse failure".to_string()),
+                event_stage: Some(e.analytics_stage().to_string()),
+                ..crate::analytics::DomainAnalyticsEvent::error(
+                    crate::analytics::AnalyticsFlowContext::new(
+                        crate::analytics::ApiFlow::DynamicRouting,
+                        crate::analytics::FlowType::UpdateGatewayScoreError,
+                    ),
+                    crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                    error_code,
+                    error_message.to_string(),
+                )
+            }
+            .emit();
             return Err(e.into_error_response());
         }
     };
 
-    let update_score_request: Result<UpdateScorePayload, _> = serde_json::from_slice(&body);
     match update_score_request {
         Ok(payload) => {
             let merchant_id = payload.merchant_id.clone();
             let gateway = payload.gateway.clone();
             let payment_id = payload.payment_id.clone();
-            crate::analytics::DomainAnalyticsEvent::record_request_hit(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::DynamicRouting,
-                    crate::analytics::FlowType::UpdateGatewayScoreRequestHit,
-                ),
-                crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-                Some(merchant_id.clone()),
-                Some(payment_id.clone()),
-                x_request_id.clone(),
-                global_request_id.clone(),
-                trace_id.clone(),
-                None,
-            );
-            // GSM lookup is a fast in-memory lookup — compute it synchronously so the
-            // caller gets the result immediately without waiting for the score update.
-            let gsm_info = payload.error_info.as_ref().and_then(|ei| {
-                crate::gsm::lookup(&crate::gsm::GsmErrorInfo {
-                    connector: payload.gateway.clone(),
-                    ..ei.clone()
-                })
-            });
+            let span = tracing::Span::current();
+            if !merchant_id.is_empty() {
+                span.record("merchant_id", merchant_id.as_str());
+            }
+            if !payment_id.is_empty() {
+                span.record("payment_id", payment_id.as_str());
+            }
+            crate::analytics::DomainAnalyticsEvent {
+                merchant_id: Some(merchant_id.clone()),
+                payment_id: Some(payment_id.clone()),
+                request_id: x_request_id.clone(),
+                global_request_id: global_request_id.clone(),
+                trace_id: trace_id.clone(),
+                ..crate::analytics::DomainAnalyticsEvent::request_hit(
+                    crate::analytics::AnalyticsFlowContext::new(
+                        crate::analytics::ApiFlow::DynamicRouting,
+                        crate::analytics::FlowType::UpdateGatewayScoreRequestHit,
+                    ),
+                    crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                )
+            }
+            .emit();
+            // The payment's scoring context, read once when a step before the response needs it and
+            // handed to the score update, so every step works from the same decision.
+            let mut context = match payload.attempted_connector {
+                Some(_) => Some(load_scoring_context(&merchant_id, &payment_id).await),
+                None => None,
+            };
+            // An update naming its attemptedConnector is only scored for a connector /decide offered.
+            let checked = match context.as_ref() {
+                Some(read) => crate::feedback::attempted_connector::check(&payload, read),
+                None => Ok(()),
+            };
+            if let Err(refusal) = checked {
+                let error_response = refusal.into_error_response(&payload);
+                crate::analytics::DomainAnalyticsEvent {
+                    merchant_id: Some(merchant_id.clone()),
+                    payment_id: Some(payment_id.clone()),
+                    gateway: Some(gateway.clone()),
+                    request_id: x_request_id.clone(),
+                    global_request_id: global_request_id.clone(),
+                    trace_id: trace_id.clone(),
+                    event_stage: Some("attempted_connector_refused".to_string()),
+                    ..crate::analytics::DomainAnalyticsEvent::error(
+                        crate::analytics::AnalyticsFlowContext::new(
+                            crate::analytics::ApiFlow::DynamicRouting,
+                            crate::analytics::FlowType::UpdateGatewayScoreError,
+                        ),
+                        crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                        error_response.error_code.clone(),
+                        error_response.error_message.clone(),
+                    )
+                }
+                .emit();
+                return Err(error_response);
+            }
+            // GSM (pod rules or a Hyperswitch call) is looked up before responding, only with errorInfo.
+            let rule = match payload.error_info.as_ref() {
+                Some(error_info) => {
+                    Gsm::source()
+                        .find_rule(payload.gateway.connector_name(), error_info)
+                        .await
+                }
+                None => None,
+            };
+            // A retryable failure gets the connectors to retry on, so the caller need not ask again.
+            let gsm_info = match rule {
+                Some(rule) if rule.decision == crate::gsm::GsmDecision::Retry.to_string() => {
+                    let read = match context.take() {
+                        Some(read) => read,
+                        None => load_scoring_context(&merchant_id, &payment_id).await,
+                    };
+                    let retry_connectors = RetryConnectors::new(&payload).find(&read).await;
+                    context = Some(read);
+                    Some(UpdateScoreGsmInfo {
+                        rule,
+                        retry_connectors: Some(retry_connectors),
+                    })
+                }
+                Some(rule) => Some(UpdateScoreGsmInfo {
+                    rule,
+                    retry_connectors: None,
+                }),
+                None => None,
+            };
+            // Marks a response enriched with a GSM rule, like `binEnrichmentFromCardInfo` for card info.
+            if gsm_info.is_some() {
+                crate::logger::debug!(
+                    action = "ruleEnrichmentFromGsm",
+                    tag = "ruleEnrichmentFromGsm",
+                    "Enriched gsm_info from GSM rule"
+                );
+            }
 
             let analytics_gsm_info = gsm_info.clone();
             let response = UpdateScoreResponse {
@@ -196,20 +265,15 @@ pub async fn update_gateway_score(
                     .trim_matches('"')
                     .to_string();
 
-                match check_and_update_gateway_score_(payload.clone()).await {
+                match check_and_update_gateway_score_(payload.clone(), context).await {
                     Ok(outcome) => {
                         // A payment without a scoring context had no score to update.
                         if outcome != SCORE_UPDATE_SKIPPED {
-                            crate::analytics::DomainAnalyticsEvent::record_gateway_update(
-                                crate::analytics::AnalyticsFlowContext::new(
-                                    crate::analytics::ApiFlow::DynamicRouting,
-                                    crate::analytics::FlowType::UpdateGatewayScoreUpdate,
-                                ),
-                                Some(merchant_id.clone()),
-                                Some(gateway.clone()),
-                                Some(transaction_status.clone()),
-                                crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-                                crate::analytics::serialize_details(
+                            crate::analytics::DomainAnalyticsEvent {
+                                merchant_id: Some(merchant_id.clone()),
+                                gateway: Some(gateway.clone()),
+                                status: Some(transaction_status.clone()),
+                                details: crate::analytics::serialize_details(
                                     &UpdateGatewayScoreSuccessDetail {
                                         request: UpdateGatewayScoreRequestDetail {
                                             merchant_id: &merchant_id,
@@ -239,23 +303,26 @@ pub async fn update_gateway_score(
                                         },
                                     },
                                 ),
-                                Some(payment_id.clone()),
-                                x_request_id.clone(),
-                                global_request_id.clone(),
-                                trace_id.clone(),
-                                Some("score_updated".to_string()),
-                            );
+                                payment_id: Some(payment_id.clone()),
+                                request_id: x_request_id.clone(),
+                                global_request_id: global_request_id.clone(),
+                                trace_id: trace_id.clone(),
+                                event_stage: Some("score_updated".to_string()),
+                                ..crate::analytics::DomainAnalyticsEvent::new(
+                                    crate::analytics::AnalyticsFlowContext::new(
+                                        crate::analytics::ApiFlow::DynamicRouting,
+                                        crate::analytics::FlowType::UpdateGatewayScoreUpdate,
+                                    ),
+                                    crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                                )
+                            }
+                            .emit();
                         } else {
-                            crate::analytics::DomainAnalyticsEvent::record_gateway_update(
-                                crate::analytics::AnalyticsFlowContext::new(
-                                    crate::analytics::ApiFlow::DynamicRouting,
-                                    crate::analytics::FlowType::UpdateGatewayScoreSkipped,
-                                ),
-                                Some(merchant_id.clone()),
-                                Some(gateway.clone()),
-                                Some(transaction_status.clone()),
-                                crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-                                crate::analytics::serialize_details(
+                            crate::analytics::DomainAnalyticsEvent {
+                                merchant_id: Some(merchant_id.clone()),
+                                gateway: Some(gateway.clone()),
+                                status: Some(transaction_status.clone()),
+                                details: crate::analytics::serialize_details(
                                     &UpdateGatewayScoreSkippedDetail {
                                         request: UpdateGatewayScoreRequestDetail {
                                             merchant_id: &merchant_id,
@@ -273,47 +340,53 @@ pub async fn update_gateway_score(
                                         },
                                         selection_reason: UpdateGatewayScoreSelectionReason {
                                             transaction_status: &transaction_status,
-                                            stage: "no scoring context; nothing to update",
+                                            stage: "no scoring context, nothing to update",
                                         },
                                     },
                                 ),
-                                Some(payment_id.clone()),
-                                x_request_id.clone(),
-                                global_request_id.clone(),
-                                trace_id.clone(),
-                                Some("score_skipped".to_string()),
-                            );
+                                payment_id: Some(payment_id.clone()),
+                                request_id: x_request_id.clone(),
+                                global_request_id: global_request_id.clone(),
+                                trace_id: trace_id.clone(),
+                                event_stage: Some("score_skipped".to_string()),
+                                ..crate::analytics::DomainAnalyticsEvent::new(
+                                    crate::analytics::AnalyticsFlowContext::new(
+                                        crate::analytics::ApiFlow::DynamicRouting,
+                                        crate::analytics::FlowType::UpdateGatewayScoreSkipped,
+                                    ),
+                                    crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                                )
+                            }
+                            .emit();
                         }
-                        API_REQUEST_COUNTER
-                            .with_label_values(&["update_gateway_score", "success"])
-                            .inc();
                     }
                     Err(e) => {
-                        API_REQUEST_COUNTER
-                            .with_label_values(&["update_gateway_score", "failure"])
-                            .inc();
-                        crate::analytics::DomainAnalyticsEvent::record_error(
-                            crate::analytics::AnalyticsFlowContext::new(
-                                crate::analytics::ApiFlow::DynamicRouting,
-                                crate::analytics::FlowType::UpdateGatewayScoreError,
-                            ),
-                            crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-                            Some(merchant_id.clone()),
-                            Some(payment_id.clone()),
-                            x_request_id,
+                        crate::analytics::DomainAnalyticsEvent {
+                            merchant_id: Some(merchant_id.clone()),
+                            payment_id: Some(payment_id.clone()),
+                            request_id: x_request_id,
                             global_request_id,
                             trace_id,
-                            Some(gateway.clone()),
-                            None,
-                            e.error_code.clone(),
-                            e.error_message.clone(),
-                            crate::analytics::serialize_details(&UpdateGatewayScoreFailureDetail {
-                                payment_id: &payment_id,
-                                request_id: None,
-                            }),
-                            Some("score_update_failed".to_string()),
-                            None,
-                        );
+                            gateway: Some(gateway.clone()),
+                            details: crate::analytics::serialize_details(
+                                &UpdateGatewayScoreFailureDetail {
+                                    payment_id: &payment_id,
+                                    request_id: None,
+                                    status: &transaction_status,
+                                },
+                            ),
+                            event_stage: Some("score_update_failed".to_string()),
+                            ..crate::analytics::DomainAnalyticsEvent::error(
+                                crate::analytics::AnalyticsFlowContext::new(
+                                    crate::analytics::ApiFlow::DynamicRouting,
+                                    crate::analytics::FlowType::UpdateGatewayScoreError,
+                                ),
+                                crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                                e.error_code.clone(),
+                                e.error_message.clone(),
+                            )
+                        }
+                        .emit();
                         crate::logger::error!(
                             merchant_id = %merchant_id,
                             gateway = %gateway,
@@ -338,36 +411,51 @@ pub async fn update_gateway_score(
                 }
             });
 
-            timer.observe_duration();
             Ok(Json(response))
         }
         Err(e) => {
-            crate::logger::debug!(tag = "UpdateScoreRequest", "Error: {:?}", e);
             let error_response = request_parse_error_response(&e);
-            crate::analytics::DomainAnalyticsEvent::record_error(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::DynamicRouting,
-                    crate::analytics::FlowType::UpdateGatewayScoreError,
-                ),
-                crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-                None,
-                None,
-                None,
+            crate::analytics::DomainAnalyticsEvent {
                 global_request_id,
                 trace_id,
-                None,
-                None,
-                "400".to_string(),
-                "Error parsing request".to_string(),
-                Some("request body parse failure".to_string()),
-                Some("request_parse_failed".to_string()),
-                None,
-            );
-            API_REQUEST_COUNTER
-                .with_label_values(&["update_gateway_score", "failure"])
-                .inc();
-            timer.observe_duration();
+                details: Some("request body parse failure".to_string()),
+                event_stage: Some("request_parse_failed".to_string()),
+                ..crate::analytics::DomainAnalyticsEvent::error(
+                    crate::analytics::AnalyticsFlowContext::new(
+                        crate::analytics::ApiFlow::DynamicRouting,
+                        crate::analytics::FlowType::UpdateGatewayScoreError,
+                    ),
+                    crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                    "400".to_string(),
+                    "Error parsing request".to_string(),
+                )
+            }
+            .emit();
             Err(error_response)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use crate::custom_extractors::{ScopedJson, ScopedJsonRejection};
+    use crate::feedback::types::UpdateScorePayload;
+    use axum::{body::Body, extract::FromRequest, http::Request};
+
+    // A body that does not parse is answered with the field that failed, never the value sent.
+    #[tokio::test]
+    async fn a_parse_failure_names_the_field_not_the_value() {
+        let body = r#"{"merchantId":"m","gateway":"adyen","gatewayReferenceId":null,
+            "status":"SUCCESS","paymentId":"p"}"#;
+        let request = Request::builder().body(Body::from(body)).unwrap();
+        let error = match ScopedJson::<UpdateScorePayload>::from_request(request, &()).await {
+            Err(ScopedJsonRejection::Parse { error, .. }) => error,
+            other => panic!("expected a parse failure, got {other:?}"),
+        };
+        let developer_message = super::request_parse_error_response(&error)
+            .error_info
+            .developer_message;
+        assert_eq!(developer_message, "Invalid value for field `status`");
     }
 }

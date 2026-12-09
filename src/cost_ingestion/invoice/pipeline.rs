@@ -59,10 +59,11 @@ pub async fn ingest_invoice_bytes(
     clickhouse: &ClickHouseAnalyticsConfig,
     connector: &str,
     account: &str,
-    merchant_id: &str,
+    merchant: &crate::auth::AuthorizedMerchant,
     invoice_ref: &str,
     bytes: &[u8],
 ) -> Result<InvoiceOutcome, IngestError> {
+    let merchant_id = merchant.as_str();
     let connector = connector.to_lowercase();
     let registry = InvoiceRegistry::with_builtins();
     let source = registry.get(&connector)?;
@@ -100,10 +101,11 @@ pub async fn ingest_invoice_bytes(
 
     let updated_at = crate::utils::date_time::now().to_string();
     let stored = StoredAddon::new(addon, &parsed.summary, updated_at);
-    store::put(merchant_id, &connector, &stored).await?;
+    store::put(merchant, &connector, &stored).await?;
 
     // Serve the new add-on now rather than after the periodic tick (same as the report upload path).
-    if let Err(e) = crate::cost_ingestion::serving::refresh_merchant(clickhouse, merchant_id).await
+    if let Err(e) =
+        crate::cost_ingestion::serving::refresh_merchant_everywhere(clickhouse, merchant_id).await
     {
         crate::logger::warn!(
             tag = "invoice_ingest",
@@ -230,6 +232,14 @@ async fn settled_volume(
     })
 }
 
+/// Budget for one invoice query, matching the other cost-pipeline reads.
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| crate::cost_ingestion::ch_http::client(QUERY_TIMEOUT))
+}
+
 /// POST a `{name:Type}`-parameterized query to ClickHouse (same transport as `fit`/`serving`).
 pub(super) async fn exec(
     cfg: &ClickHouseAnalyticsConfig,
@@ -240,7 +250,7 @@ pub(super) async fn exec(
         .iter()
         .map(|(k, v)| (format!("param_{k}"), v.clone()))
         .collect();
-    let mut req = crate::cost_ingestion::ch_http::post(&reqwest::Client::new(), &cfg.url)
+    let mut req = crate::cost_ingestion::ch_http::post(client(), &cfg.url)
         .query(&q)
         .body(query.to_string());
     if !cfg.user.is_empty() {

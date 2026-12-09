@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useSearchParams } from 'react-router-dom'
 import { releaseAdmits, type ReleasedFeature } from '../../lib/featureReleases'
+import { useCloseOnFrameBlur } from '../../hooks/useCloseOnFrameBlur'
 import { useAuthStore } from '../../store/authStore'
 import useSWR from 'swr'
 import {
@@ -17,6 +18,7 @@ import {
 } from 'recharts'
 import { CheckCircle2, ChevronRight, RefreshCw } from 'lucide-react'
 import { fetcher } from '../../lib/api'
+import { overviewRouteLabel } from '../../lib/auditLabels'
 import { FEATURE_FLAGS } from '../../lib/featureFlags'
 import { CHART_TOOLTIP_ITEM_STYLE, CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from '../../lib/chartStyles'
 import {
@@ -78,20 +80,21 @@ type RoutingFilters = {
 }
 
 const ANALYTICS_VIEW_TABS = [
-  { value: 'hybrid', label: 'Hybrid Routing' },
-  { value: 'multi_objective', label: 'Multi-objective' },
+  { value: 'multi_objective', label: 'Multi Objective' },
+  { value: 'auth_rate', label: 'Auth Rate' },
   { value: 'rule_based', label: 'Rule based / Volume based' },
   { value: 'volume_commitments', label: 'Volume commitments', gate: 'volume-contracts' },
 ] as const satisfies readonly { value: string; label: string; gate?: ReleasedFeature }[]
 
 type AnalyticsView = (typeof ANALYTICS_VIEW_TABS)[number]['value']
-const DEFAULT_ANALYTICS_VIEW: AnalyticsView = 'hybrid'
+const DEFAULT_ANALYTICS_VIEW: AnalyticsView = 'multi_objective'
 
 function unhandledView(view: never): null {
   console.warn(`Analytics view has no panel: ${String(view)}`)
   return null
 }
 
+// The `routing_kind` the analytics API takes: `hybrid` is the /decide + /routing/hybrid event family.
 type AnalyticsRoutingKindValue = 'multi_objective' | 'hybrid'
 
 type PreviewTraceKey = readonly [
@@ -159,20 +162,20 @@ const CARD_INFO: Record<'hits' | 'share' | 'alignment' | 'sr' | 'preview_hits' |
   hits: {
     title: 'API call counts',
     purpose: 'Use these cards to see how much traffic each major decision-engine API handled in the selected window.',
-    calculation: 'Each request records one lightweight API-call event. The cards count those recorded calls for the endpoints surfaced in the current view.',
-    source: 'Counts come from ClickHouse-backed API analytics rows ingested from Kafka into `analytics_api_events`.',
+    calculation: 'Each request that reaches routing records one request-hit event. The cards count those events for the endpoints surfaced in the current view. Requests rejected before routing, for authentication or an invalid body, are not counted.',
+    source: 'Counts come from the request-hit rows ingested from Kafka into `analytics_domain_events`.',
   },
   share: {
-    title: 'Selected gateways over time',
+    title: 'Selected connectors over time',
     purpose: 'Use this to see when traffic shifted from one connector to another for the selected merchant and routing slice.',
-    calculation: 'Decision events are grouped by time and chosen connector. The chart shows how many filtered decisions each gateway received over time.',
+    calculation: 'Decision events are grouped by time and chosen connector. The chart shows how many filtered decisions each connector received over time.',
     source: 'Reads ClickHouse-backed domain analytics rows from `analytics_domain_events`.',
   },
   alignment: {
     title: 'Routing alignment',
     purpose: 'Use this to see whether the best-scoring connector is also leading traffic share.',
-    calculation: 'Compares the latest connector success-rate score with the gateways actually selected in the same time window.',
-    source: 'Reads the same ClickHouse-backed routing-stats response used by the gateway share and connector success-rate charts.',
+    calculation: 'Compares the latest connector success-rate score with the connectors actually selected in the same time window.',
+    source: 'Reads the same ClickHouse-backed routing-stats response used by the connector share and connector success-rate charts.',
   },
   sr: {
     title: 'Connector success rate over time',
@@ -183,7 +186,7 @@ const CARD_INFO: Record<'hits' | 'share' | 'alignment' | 'sr' | 'preview_hits' |
   preview_hits: {
     title: 'Rule-based summary',
     purpose: 'Use these cards to distinguish rule decision volume from the connector coverage produced by rule-based routing.',
-    calculation: 'Rule Evaluate counts come from request-hit analytics for `/routing/evaluate`. Gateway coverage counts the unique connectors selected in rule decisions for this window.',
+    calculation: 'Rule Evaluate counts come from request-hit analytics for `/routing/evaluate`. Connector coverage counts the unique connectors selected in rule decisions for this window.',
     source: 'Reads request-hit and rule decision analytics associated with rule-based routing activity.',
   },
   preview_activity: {
@@ -193,7 +196,7 @@ const CARD_INFO: Record<'hits' | 'share' | 'alignment' | 'sr' | 'preview_hits' |
     source: 'Reads rule decision activity through `/analytics/preview-trace`.',
   },
   preview_share: {
-    title: 'Rule-based gateway selection mix',
+    title: 'Rule-based connector selection mix',
     purpose: 'Use this to see which connectors lead selected rule decisions, separate from multi-objective transaction decisions.',
     calculation: 'Returned decision traces are grouped by latest selected connector and displayed as share of selected rule decisions.',
     source: 'Reads rule decision activity through `/analytics/preview-trace`.',
@@ -434,6 +437,8 @@ function InfoButton({ content }: { content: InfoContent }) {
     document.addEventListener('mousedown', handlePointerDown)
     return () => document.removeEventListener('mousedown', handlePointerDown)
   }, [open])
+
+  useCloseOnFrameBlur(open, () => setOpen(false))
 
   useLayoutEffect(() => {
     if (!open || !containerRef.current) return
@@ -730,7 +735,7 @@ function HybridRoutingSplitCard({ split }: { split: AnalyticsHybridSplit | null 
     return [
       {
         key: 'dynamic',
-        label: 'Multi-objective decided',
+        label: 'Auth Rate decided',
         count: split.dynamic_success,
         color: '#22c55e',
         hint: 'The dynamic decider scored the shortlist and picked the winner.',
@@ -795,7 +800,7 @@ function HybridRoutingSplitCard({ split }: { split: AnalyticsHybridSplit | null 
           ) : (
             <EmptyState
               title="No hybrid decisions yet"
-              body="Calls to /routing/hybrid will appear here once they are recorded in this window."
+              body="Calls to /decide or /routing/hybrid will appear here once they are recorded in this window."
             />
           )}
         </CardBody>
@@ -837,13 +842,6 @@ function HybridRoutingSplitCard({ split }: { split: AnalyticsHybridSplit | null 
   )
 }
 
-function analyticsRouteLabel(route: string) {
-  if (route === '/decide_gateway') return 'Decide Gateway'
-  if (route === '/routing_hybrid') return 'Hybrid Routing'
-  if (route === '/update_gateway') return 'Update Gateway'
-  if (route === '/rule_evaluate') return 'Rule Evaluate'
-  return route
-}
 
 function authRateColor(rate: number) {
   if (rate >= 0.85) return 'text-emerald-700 dark:text-emerald-400'
@@ -871,7 +869,7 @@ function SmartRetrySection({ stats }: { stats: SmartRetryStats | null }) {
         <CardHeader>
           <h2 className="text-[13px] font-semibold text-slate-800 dark:text-white leading-[18px]">Smart Retry</h2>
           <p className="mt-2 text-[13px] text-slate-500 dark:text-[#8a8a93] leading-[18px]">
-            Payments retried on a fallback gateway after GSM classified the failure as retryable.
+            Payments retried on a fallback connector after GSM classified the failure as retryable.
           </p>
         </CardHeader>
         <CardBody>
@@ -1031,10 +1029,11 @@ export function AnalyticsPage() {
 
   const costCurrency = 'USD'
 
-  // The hybrid tab reads the same metrics as the multi-objective tab, only over
+  // The Multi Objective tab (/decide and /routing/hybrid) reads the same metrics as the Auth Rate
+  // tab (/decide-gateway), only over
   // `routing_hybrid_*` events. Everything below is shared; only this key changes.
-  const routingKind: AnalyticsRoutingKindValue = view === 'hybrid' ? 'hybrid' : 'multi_objective'
-  const isDecisionView = view === 'multi_objective' || view === 'hybrid'
+  const routingKind: AnalyticsRoutingKindValue = view === 'multi_objective' ? 'hybrid' : 'multi_objective'
+  const isDecisionView = view === 'multi_objective' || view === 'auth_rate'
 
   const overviewUrl =
     activeQueryWindow
@@ -1132,7 +1131,7 @@ export function AnalyticsPage() {
   useEffect(() => {
     const revalidateCurrentView = () => {
       void overview.mutate()
-      if (view === 'multi_objective' || view === 'hybrid') {
+      if (view === 'multi_objective' || view === 'auth_rate') {
         void routing.mutate()
         void filteredRouting.mutate()
         return
@@ -1242,6 +1241,7 @@ export function AnalyticsPage() {
 
   const routeHits = useMemo(() => {
     const fallback = [
+      { route: '/decide', count: 0 },
       { route: '/decide_gateway', count: 0 },
       { route: '/routing_hybrid', count: 0 },
       { route: '/update_gateway', count: 0 },
@@ -1253,16 +1253,14 @@ export function AnalyticsPage() {
       count: overview.data?.route_hits.find((row) => row.route === item.route)?.count || 0,
     }))
   }, [overview.data])
-  // Each decision tab counts only its own entry point: `/decide_gateway` hits on the
-  // multi-objective tab, `/routing/hybrid` hits on the hybrid tab. Score feedback is shared.
-  const decisionRouteKey = view === 'hybrid' ? '/routing_hybrid' : '/decide_gateway'
-  const decisionRouteHits = useMemo(
-    () =>
-      routeHits.filter(
-        (item) => item.route === decisionRouteKey || item.route === '/update_gateway',
-      ),
-    [routeHits, decisionRouteKey],
-  )
+  // Each decision tab counts only its own entry points: `/decide` and `/routing/hybrid` on the
+  // Multi Objective tab, `/decide-gateway` on the Auth Rate tab. Score feedback is shared.
+  const decisionRouteHits = useMemo(() => {
+    const entryPoints = view === 'multi_objective' ? ['/decide', '/routing_hybrid'] : ['/decide_gateway']
+    return routeHits.filter(
+      (item) => entryPoints.includes(item.route) || item.route === '/update_gateway',
+    )
+  }, [routeHits, view])
   // From reported outcomes, not the SR score store — that holds one merchant-wide estimate over
   // the model's fixed window, so every view read the same number.
   const authRateCounts = overview.data?.auth_rate
@@ -1281,7 +1279,7 @@ export function AnalyticsPage() {
     const counts = new Map<string, number>()
 
     for (const row of previewRows) {
-      const gateway = row.latest_gateway || 'No gateway selected'
+      const gateway = row.latest_gateway || 'No connector selected'
       counts.set(gateway, (counts.get(gateway) || 0) + 1)
     }
 
@@ -1337,7 +1335,7 @@ export function AnalyticsPage() {
     }
 
     for (const row of previewRows) {
-      const gateway = row.latest_gateway || 'No gateway selected'
+      const gateway = row.latest_gateway || 'No connector selected'
       if (!gateways.includes(gateway)) continue
       const bucket_ms = bucketTimestamp(row.last_seen_ms, chartBucketSize)
       const bucket =
@@ -1365,7 +1363,7 @@ export function AnalyticsPage() {
     Math.ceil(previewListTotalResults / PREVIEW_LIST_PAGE_SIZE),
   )
   const previewGatewaysTouched = previewGatewaySummary.filter(
-    (item) => item.gateway !== 'No gateway selected',
+    (item) => item.gateway !== 'No connector selected',
   ).length
   const previewGatewayMaxCount = previewGatewaySummary[0]?.count || 1
   const previewIngestionPending =
@@ -1388,7 +1386,7 @@ export function AnalyticsPage() {
 
   const gatewayShareData = useMemo(() => {
     const gatewaySharePoints = filteredRouting.data?.gateway_share || []
-    const gateways = sortedGateways(gatewaySharePoints.map((point) => point.gateway || 'No gateway selected'))
+    const gateways = sortedGateways(gatewaySharePoints.map((point) => point.gateway || 'No connector selected'))
     if (!gateways.length) {
       return {
         gateways,
@@ -1412,7 +1410,7 @@ export function AnalyticsPage() {
     }
 
     for (const point of gatewaySharePoints) {
-      const gateway = point.gateway || 'No gateway selected'
+      const gateway = point.gateway || 'No connector selected'
       if (!gateways.includes(gateway)) continue
       const row =
         buckets.get(point.bucket_ms) ||
@@ -1797,7 +1795,7 @@ export function AnalyticsPage() {
   return (
     <div className="space-y-8 px-5 sm:px-5 lg:px-8 xl:px-8">
       <div className="grid grid-cols-1 items-center gap-3 xl:grid-cols-[minmax(0,1fr)_auto]">
-        <PageHeading title="Analytics" description="Real-time multi-gateway routing performance overview." />
+        <PageHeading title="Analytics" description="Real-time multi-connector routing performance overview." />
 
         <div className="flex flex-wrap items-center gap-2 justify-self-start xl:justify-self-end">
           <SelectMenu label="View" items={visibleViewTabs} value={view} onSelect={setView} />
@@ -1864,7 +1862,7 @@ export function AnalyticsPage() {
               <Card key={item.route} className="!rounded-2xl">
                 <CardBody>
                   <p className="text-[13px] font-medium text-slate-500 dark:text-[#8a8a93] leading-[18px]">
-                    {analyticsRouteLabel(item.route)}
+                    {overviewRouteLabel(item.route)}
                   </p>
                   <p className="mt-2 text-[34px] font-semibold tabular-nums text-slate-950 dark:text-white leading-[42px]">
                     {formatNumber(item.count, 0)}
@@ -1909,7 +1907,7 @@ export function AnalyticsPage() {
             onToggle={() => setRoutingAlignmentOpen((value) => !value)}
           />
 
-          {view === 'hybrid' ? (
+          {view === 'multi_objective' ? (
             <HybridRoutingSplitCard split={overview.data?.hybrid_split ?? null} />
           ) : null}
 
@@ -1919,7 +1917,7 @@ export function AnalyticsPage() {
         <CardHeader>
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h2 className="text-[13px] font-semibold text-slate-800 dark:text-white leading-[18px]">Selected gateways over time</h2>
+              <h2 className="text-[13px] font-semibold text-slate-800 dark:text-white leading-[18px]">Selected connectors over time</h2>
               <p className="mt-2 text-[13px] text-slate-500 dark:text-[#8a8a93] leading-[18px]">
                 Connector decision counts for the same active filters used by the success-rate chart.
               </p>
@@ -1957,8 +1955,8 @@ export function AnalyticsPage() {
             </div>
           ) : (
             <EmptyState
-              title="No gateway share history yet"
-              body="Gateway traffic will appear here after payments are routed in this window."
+              title="No connector share history yet"
+              body="Connector traffic will appear here after payments are routed in this window."
             />
           )}
         </CardBody>
@@ -2278,7 +2276,7 @@ export function AnalyticsPage() {
                             key={gateway}
                             dataKey={gateway}
                             fill={
-                              gateway === 'No gateway selected'
+                              gateway === 'No connector selected'
                                 ? '#64748b'
                                 : CHART_COLORS[index % CHART_COLORS.length]
                             }
@@ -2363,9 +2361,9 @@ export function AnalyticsPage() {
               <Card className="!rounded-2xl h-full overflow-visible">
                 <CardHeader>
                   <div>
-                    <h2 className="text-[13px] font-semibold text-slate-800 dark:text-white leading-[18px]">Gateway activity</h2>
+                    <h2 className="text-[13px] font-semibold text-slate-800 dark:text-white leading-[18px]">Connector activity</h2>
                     <p className="mt-2 text-[13px] text-slate-500 dark:text-[#8a8a93] leading-[18px]">
-                      Recent decisions grouped by latest chosen gateway.
+                      Recent decisions grouped by latest chosen connector.
                     </p>
                   </div>
                 </CardHeader>
@@ -2392,12 +2390,12 @@ export function AnalyticsPage() {
                     </div>
                   ) : previewIngestionPending ? (
                     <PendingState
-                      title="Waiting for gateway activity"
-                      body="Recent rule decisions are still being processed. Gateway activity will appear automatically once rows are available."
+                      title="Waiting for connector activity"
+                      body="Recent rule decisions are still being processed. Connector activity will appear automatically once rows are available."
                     />
                   ) : (
                     <EmptyState
-                      title="No gateway activity yet"
+                      title="No connector activity yet"
                       body="Once rule decisions are captured, this panel will show which connectors are being selected."
                     />
                   )}

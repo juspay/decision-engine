@@ -1,5 +1,7 @@
 use crate::{
-    decider::configs::env_vars::groovy_executor_url,
+    decider::configs::env_vars::{
+        groovy_executor_url, groovy_runner_auth_token, GROOVY_RUNNER_AUTH_HEADER,
+    },
     error::ApiClientError,
     logger,
     redis::feature::roller,
@@ -239,11 +241,11 @@ pub fn make_payment_info(
                 .card_type
                 .as_ref()
                 .map(card_type_to_text)
-                .or(Some(txnCardInfo.paymentMethodType)),
+                .or(Some(txnCardInfo.instrument.method_code().to_string())),
             paymentMethod: txnCardInfo
                 .cardIssuerBankName
                 .clone()
-                .or(Some(txnCardInfo.paymentMethod)),
+                .or(Some(txnCardInfo.instrument.method_type_code().into_owned())),
             paymentSource: txnCardInfo.paymentSource,
             cardIssuer: txnCardInfo.cardIssuerBankName,
             cardType: txnCardInfo.card_type.map(|c| card_type_to_text(&c)),
@@ -320,7 +322,7 @@ fn go_card_isin(
         paymentMethod: txnCardInfo
             .cardSwitchProvider
             .clone()
-            .map(|csp| csp.peek().to_uppercase()),
+            .map(|csp| csp.to_uppercase()),
         paymentSource: None,
         cardIssuer: txnCardInfo
             .cardIssuerBankName
@@ -335,7 +337,7 @@ fn go_card_isin(
         cardBrand: cloned_txn_card_info
             .cardSwitchProvider
             .clone()
-            .map(|csp| csp.peek().to_uppercase()),
+            .map(|csp| csp.to_uppercase()),
         cardIssuerCountry: mCardInfo
             .as_ref()
             .and_then(|ci| ci.card_issuer_country.clone().map(|c| c.to_uppercase()))
@@ -1122,10 +1124,22 @@ pub async fn eval_script(
         "script": script,
     });
 
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = groovy_runner_auth_token() {
+        match reqwest::header::HeaderValue::from_str(&token) {
+            Ok(mut value) => {
+                value.set_sensitive(true);
+                headers.insert(GROOVY_RUNNER_AUTH_HEADER, value);
+            }
+            Err(_) => logger::error!("GROOVY_RUNNER_AUTH_TOKEN is not a valid header value"),
+        }
+    }
+
     // Call the API
     let response = call_api(
         &format!("http://{}/evaluate-script", groovy_executor_url()),
         &payload,
+        headers,
     )
     .await;
 

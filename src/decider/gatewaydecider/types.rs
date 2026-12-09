@@ -1,10 +1,12 @@
 use crate::app::{get_tenant_app_state, TenantAppState};
 use crate::decider::network_decider;
+use crate::euclid::{ast::ValueType, types::RoutingRequest};
 use crate::redis::feature::RedisCompressionConfigCombined;
 use crate::types::country::country_iso::CountryISO2;
 use crate::types::currency::Currency;
 use crate::types::money::internal as ETMo;
 use crate::types::order::udfs::UDFs;
+use crate::types::payment_instrument::{InstrumentError, PaymentInstrument};
 use crate::types::transaction::id as ETId;
 use crate::types::txn_details::types::TxnObjectType;
 use masking::{PeekInterface, Secret};
@@ -527,8 +529,7 @@ pub fn initial_decider_state(date_created: String) -> DeciderState {
         volume_steer_info: None,
         gateway_scoring_data: GatewayScoringData {
             merchantId: String::new(),
-            paymentMethodType: String::new(),
-            paymentMethod: String::new(),
+            instrument: PaymentInstrument::default(),
             orderType: String::new(),
             cardType: None,
             bankCode: None,
@@ -550,6 +551,7 @@ pub fn initial_decider_state(date_created: String) -> DeciderState {
             udfs: None,
             udfs_consumed_for_routing: None,
             gatewayReferenceId: None,
+            eligibleConnectors: None,
         },
         ab_test_sr_override: None,
     }
@@ -558,8 +560,9 @@ pub fn initial_decider_state(date_created: String) -> DeciderState {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct GatewayScoringData {
     pub merchantId: String,
-    pub paymentMethodType: String,
-    pub paymentMethod: String,
+    /// Stored as `paymentMethod` and `paymentMethodType`, in the standard meaning.
+    #[serde(flatten)]
+    pub instrument: crate::types::payment_instrument::PaymentInstrument,
     pub orderType: String,
     pub cardType: Option<String>,
     pub bankCode: Option<String>,
@@ -575,13 +578,16 @@ pub struct GatewayScoringData {
     pub dateCreated: OffsetDateTime,
     pub eliminationEnabled: bool,
     pub cardIsIn: Option<String>,
-    pub cardSwitchProvider: Option<Secret<String>>,
+    pub cardSwitchProvider: Option<String>,
     pub currency: Option<Currency>,
     pub country: Option<CountryISO2>,
     pub is_legacy_decider_flow: bool,
     pub gatewayReferenceId: Option<String>,
     pub udfs: Option<UDFs>,
     pub udfs_consumed_for_routing: Option<String>,
+    /// Connectors `/decide` found eligible (`connector:mca`), the smart-retry candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligibleConnectors: Option<Vec<String>>,
 }
 
 impl GatewayScoringData {
@@ -590,6 +596,174 @@ impl GatewayScoringData {
             .as_ref()
             .map(|s| s.peek().to_string())
             .unwrap_or_default()
+    }
+}
+
+/// Lets V2 leave `false` flags out of the stored JSON.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Lets V2 leave out UDFs that are missing or empty.
+fn is_empty_udfs(udfs: &Option<UDFs>) -> bool {
+    udfs.as_ref().is_none_or(|udfs| udfs.0.is_empty())
+}
+
+/// Stores `dateCreated` as i64 Unix millis, readable by the untagged [`StoredGatewayScoringData`].
+mod unix_millis {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    // Writes the time as whole milliseconds.
+    pub fn serialize<S: Serializer>(
+        value: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let millis = value.unix_timestamp_nanos() / 1_000_000;
+        serializer.serialize_i64(i64::try_from(millis).map_err(serde::ser::Error::custom)?)
+    }
+
+    // Reads whole milliseconds back into a time.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        let millis = i64::deserialize(deserializer)?;
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Compact [`GatewayScoringData`] for Redis: no empty or unread fields, millis `dateCreated`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct GatewayScoringDataV2 {
+    pub merchantId: String,
+    /// Stored as `paymentMethod` and `paymentMethodType`, in the standard meaning.
+    #[serde(flatten)]
+    pub instrument: crate::types::payment_instrument::PaymentInstrument,
+    pub orderType: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardType: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bankCode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authType: Option<String>,
+    #[serde(
+        default,
+        serialize_with = "mask_secret_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paymentSource: Option<Secret<String>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isPaymentSourceEnabledForSrRouting: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isAuthLevelEnabledForSrRouting: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isBankLevelEnabledForSrRouting: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isGriEnabledForElimination: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isGriEnabledForSrRouting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routingApproach: Option<String>,
+    #[serde(with = "unix_millis")]
+    pub dateCreated: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eliminationEnabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardIsIn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardSwitchProvider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<Currency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<CountryISO2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gatewayReferenceId: Option<String>,
+    #[serde(default, skip_serializing_if = "is_empty_udfs")]
+    pub udfs: Option<UDFs>,
+    /// Connectors `/decide` found eligible; omitted when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligibleConnectors: Option<Vec<String>>,
+}
+
+// Full scoring data to the compact form `flow_new` writes.
+impl From<GatewayScoringData> for GatewayScoringDataV2 {
+    fn from(data: GatewayScoringData) -> Self {
+        Self {
+            merchantId: data.merchantId,
+            instrument: data.instrument,
+            orderType: data.orderType,
+            cardType: data.cardType,
+            bankCode: data.bankCode,
+            authType: data.authType,
+            paymentSource: data.paymentSource,
+            isPaymentSourceEnabledForSrRouting: data.isPaymentSourceEnabledForSrRouting,
+            isAuthLevelEnabledForSrRouting: data.isAuthLevelEnabledForSrRouting,
+            isBankLevelEnabledForSrRouting: data.isBankLevelEnabledForSrRouting,
+            isGriEnabledForElimination: data.isGriEnabledForElimination,
+            isGriEnabledForSrRouting: data.isGriEnabledForSrRouting,
+            routingApproach: data.routingApproach,
+            dateCreated: data.dateCreated,
+            eliminationEnabled: data.eliminationEnabled,
+            cardIsIn: data.cardIsIn,
+            cardSwitchProvider: data.cardSwitchProvider,
+            currency: data.currency,
+            country: data.country,
+            gatewayReferenceId: data.gatewayReferenceId,
+            udfs: data.udfs,
+            eligibleConnectors: data.eligibleConnectors.filter(|list| !list.is_empty()),
+        }
+    }
+}
+
+// Compact form back to full scoring data, with the dropped fields at their defaults.
+impl From<GatewayScoringDataV2> for GatewayScoringData {
+    fn from(data: GatewayScoringDataV2) -> Self {
+        Self {
+            merchantId: data.merchantId,
+            instrument: data.instrument,
+            orderType: data.orderType,
+            cardType: data.cardType,
+            bankCode: data.bankCode,
+            authType: data.authType,
+            paymentSource: data.paymentSource,
+            isPaymentSourceEnabledForSrRouting: data.isPaymentSourceEnabledForSrRouting,
+            isAuthLevelEnabledForSrRouting: data.isAuthLevelEnabledForSrRouting,
+            isBankLevelEnabledForSrRouting: data.isBankLevelEnabledForSrRouting,
+            isGriEnabledForElimination: data.isGriEnabledForElimination,
+            isGriEnabledForSrRouting: data.isGriEnabledForSrRouting,
+            routingApproach: data.routingApproach,
+            dateCreated: data.dateCreated,
+            eliminationEnabled: data.eliminationEnabled,
+            cardIsIn: data.cardIsIn,
+            cardSwitchProvider: data.cardSwitchProvider,
+            currency: data.currency,
+            country: data.country,
+            is_legacy_decider_flow: false,
+            gatewayReferenceId: data.gatewayReferenceId,
+            // flow_new always wrote UDFs, empty when the order had none.
+            udfs: Some(data.udfs.unwrap_or_else(|| UDFs(HashMap::new()))),
+            udfs_consumed_for_routing: None,
+            eligibleConnectors: data.eligibleConnectors,
+        }
+    }
+}
+
+/// A scoring context read from Redis: V1 (old, full) is tried first, then V2 (compact).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum StoredGatewayScoringData {
+    V1(GatewayScoringData),
+    V2(GatewayScoringDataV2),
+}
+
+// Either stored form as the scoring data `/update-gateway-score` works with.
+impl From<StoredGatewayScoringData> for GatewayScoringData {
+    fn from(stored: StoredGatewayScoringData) -> Self {
+        match stored {
+            StoredGatewayScoringData::V2(data) => data.into(),
+            StoredGatewayScoringData::V1(data) => data,
+        }
     }
 }
 
@@ -661,6 +835,10 @@ pub enum GatewayDeciderApproach {
     /// A volume-contract nudge moved the payment off the SR head — the volume-driven sibling of
     /// [`Self::SrSelectionMultiObjective`].
     SrSelectionVolumeCommitment,
+    PreferredConnectorRouting,
+    PreferredConnectorAllDowntimeRouting,
+    PreferredConnectorDowntimeRouting,
+    PreferredConnectorGlobalDowntimeRouting,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -727,7 +905,7 @@ pub struct ApiDeciderRequest {
     pub orderMetadata: ApiOrderMetadataV2,
     pub txnDetail: ApiTxnDetail,
     pub txnCardInfo: ApiTxnCardInfo,
-    pub card_token: Option<String>,
+    pub card_token: Option<Secret<String>>,
     pub txn_type: Option<String>,
     pub should_create_mandate: Option<bool>,
     pub enforce_gateway_list: Option<Vec<AValue>>,
@@ -765,14 +943,14 @@ pub struct ApiMerchantAccount {
     pub useCodeForGatewayPriority: bool,
     pub enableTransactionFilter: Option<bool>,
     pub enabledInstantRefund: bool,
-    pub cardEncodingKey: Option<String>,
+    pub cardEncodingKey: Option<Secret<String>>,
     pub shouldAddSurcharge: Option<bool>,
     pub enableGatewayReferenceIdBasedRouting: Option<bool>,
     pub enableSuccessRateBasedGatewayElimination: bool,
     pub gatewaySuccessRateBasedDeciderInput: String,
     pub gatewaySuccessRateBasedOutageInput: String,
     pub secondaryMerchantAccountId: Option<i64>,
-    pub internalHashKey: Option<String>,
+    pub internalHashKey: Option<Secret<String>>,
     pub tokenLockerId: Option<String>,
     pub executeMandateAutoRetryEnabled: Option<bool>,
     pub autoRevokeMandate: Option<bool>,
@@ -951,15 +1129,20 @@ pub struct ApiTxnCardInfo {
 //     }
 // }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+/// The legacy decider request carries its merchant in three places; all of them must agree with
+/// the session.
+#[derive(Debug, Serialize, Deserialize, Clone, crate::auth::MerchantScoped)]
 pub struct DomainDeciderRequest {
+    #[merchant]
     pub orderReference: ETO::Order,
     pub orderMetadata: ETOMV2::OrderMetadataV2,
+    #[merchant]
     pub txnDetail: ETTD::TxnDetail,
     pub txnOfferDetails: Option<Vec<ETTOD::TxnOfferDetail>>,
     pub txnCardInfo: ETCa::txn_card_info::TxnCardInfo,
+    #[merchant]
     pub merchantAccount: ETM::merchant_account::MerchantAccount,
-    pub cardToken: Option<String>,
+    pub cardToken: Option<Secret<String>>,
     pub txnType: Option<String>,
     pub shouldCreateMandate: Option<bool>,
     pub enforceGatewayList: Option<Vec<String>>,
@@ -970,10 +1153,11 @@ pub struct DomainDeciderRequest {
 }
 
 // impl Given<SecretContext> for DomainDeciderRequest {}
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, crate::auth::MerchantScoped)]
 #[serde(rename_all = "camelCase")]
 pub struct DomainDeciderRequestForApiCallV2 {
     pub payment_info: PaymentInfo,
+    #[merchant]
     pub merchant_id: String,
     pub eligible_gateway_list: Option<Vec<String>>,
     pub ranking_algorithm: Option<RankingAlgorithm>,
@@ -1016,7 +1200,8 @@ pub struct PaymentInfo {
     customer_id: Option<ETCu::CustomerId>,
     #[serde(default, deserialize_with = "deserialize_optional_udfs_to_hashmap")]
     udfs: Option<UDFs>,
-    preferred_gateway: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preferred_connectors: Option<Vec<String>>,
     payment_type: TxnObjectType,
     pub metadata: Option<String>,
     internal_metadata: Option<String>,
@@ -1025,12 +1210,12 @@ pub struct PaymentInfo {
     emi_tenure: Option<i32>,
     payment_method_type: String,
     payment_method: String,
-    payment_source: Option<String>,
+    payment_source: Option<Secret<String>>,
     auth_type: Option<ETCa::txn_card_info::AuthType>,
     card_issuer_bank_name: Option<String>,
     pub card_isin: Option<String>,
     card_type: Option<ETCa::card_type::CardType>,
-    card_switch_provider: Option<Secret<String>>,
+    card_switch_provider: Option<String>,
     #[serde(default)]
     card_program: Option<String>,
     #[serde(default)]
@@ -1041,19 +1226,181 @@ pub struct PaymentInfo {
     channel: Option<String>,
 }
 
+fn routing_param_text(request: &RoutingRequest, key: &str) -> Option<String> {
+    request.parameters.get(key).and_then(|value| match value {
+        Some(ValueType::EnumVariant(value))
+        | Some(ValueType::StrValue(value))
+        | Some(ValueType::GlobalRef(value)) => Some(value.clone()),
+        Some(ValueType::MetadataVariant(value)) => Some(value.value.clone()),
+        _ => None,
+    })
+}
+
+fn routing_param_number(request: &RoutingRequest, key: &str) -> Option<u64> {
+    request.parameters.get(key).and_then(|value| match value {
+        Some(ValueType::Number(value)) => Some(*value),
+        _ => None,
+    })
+}
+
+fn normalize_static_enum(value: String) -> String {
+    value.replace('-', "_").to_ascii_uppercase()
+}
+
+impl From<(&RoutingRequest, Option<Self>)> for DomainDeciderRequestForApiCallV2 {
+    fn from((request, dynamic): (&RoutingRequest, Option<Self>)) -> Self {
+        Self {
+            payment_info: PaymentInfo {
+                payment_id: request.payment_id.clone().unwrap_or_default(),
+                amount: routing_param_number(request, "amount").unwrap_or_default() as f64,
+                currency: routing_param_text(request, "currency")
+                    .and_then(|value| Currency::text_to_curr(&normalize_static_enum(value)).ok())
+                    .unwrap_or(Currency::USD),
+                country: routing_param_text(request, "billing_country")
+                    .or_else(|| routing_param_text(request, "business_country"))
+                    .and_then(|value| {
+                        CountryISO2::text_to_country(&normalize_static_enum(value)).ok()
+                    }),
+                customer_id: None,
+                udfs: None,
+                preferred_connectors: dynamic.and_then(|r| r.payment_info.preferred_connectors),
+                payment_type: routing_param_text(request, "payment_type")
+                    .and_then(|value| TxnObjectType::from_text(normalize_static_enum(value)))
+                    .unwrap_or(TxnObjectType::Unknown),
+                metadata: None,
+                internal_metadata: None,
+                is_emi: None,
+                emi_bank: None,
+                emi_tenure: None,
+                payment_method_type: routing_param_text(request, "payment_method_type")
+                    .map(normalize_static_enum)
+                    .unwrap_or_else(|| "null".to_string()),
+                payment_method: routing_param_text(request, "payment_method")
+                    .map(normalize_static_enum)
+                    .unwrap_or_default(),
+                payment_source: None,
+                auth_type: routing_param_text(request, "authentication_type")
+                    .or_else(|| routing_param_text(request, "auth_type"))
+                    .and_then(|value| {
+                        ETCa::txn_card_info::text_to_auth_type(&normalize_static_enum(value)).ok()
+                    }),
+                card_issuer_bank_name: None,
+                card_isin: routing_param_text(request, "card_bin")
+                    .or_else(|| routing_param_text(request, "extended_card_bin")),
+                card_type: routing_param_text(request, "card_type").and_then(|value| {
+                    ETCa::card_type::CardType::try_from(normalize_static_enum(value)).ok()
+                }),
+                card_switch_provider: routing_param_text(request, "card_network"),
+                card_program: None,
+                card_issuer_country: routing_param_text(request, "issuer_country"),
+                channel: None,
+            },
+            merchant_id: request.created_by.clone(),
+            eligible_gateway_list: request.fallback_output.as_ref().map(|connectors| {
+                connectors
+                    .iter()
+                    .map(crate::euclid::ast::ConnectorInfo::identifier)
+                    .collect()
+            }),
+            ranking_algorithm: Some(RankingAlgorithm::SrBasedRouting),
+            elimination_enabled: None,
+            enable_multi_objective: None,
+        }
+    }
+}
+
 // write a function to transfer DomainDeciderRequestForApiCallV2 to DomainDeciderRequest
 
 impl DomainDeciderRequestForApiCallV2 {
+    pub fn from_decide(
+        request: &crate::types::decide::DecideRequest,
+        static_request: &RoutingRequest,
+    ) -> Result<Self, String> {
+        let mut dynamic = Self::from((static_request, None));
+        let info = &mut dynamic.payment_info;
+        info.amount = request.amount as f64;
+        info.payment_method = request
+            .payment_method_type
+            .clone()
+            .map(normalize_static_enum)
+            .unwrap_or_default();
+        info.payment_method_type = request
+            .payment_method_sub_type
+            .clone()
+            .map(normalize_static_enum)
+            .unwrap_or_else(|| "null".to_string());
+        info.currency = Currency::text_to_curr(&request.currency.to_ascii_uppercase())
+            .map_err(|_| "Invalid currency".to_string())?;
+        info.country = request
+            .billing_country
+            .as_ref()
+            .or(request.business_country.as_ref())
+            .map(|country| {
+                CountryISO2::text_to_country(&country.to_ascii_uppercase())
+                    .map_err(|_| "Country fields must use ISO 3166 alpha-2 codes".to_string())
+            })
+            .transpose()?;
+        info.customer_id = request.customer_id.clone().map(ETCu::CustomerId);
+        if let Some(auth_type) = request.authentication_type.as_ref() {
+            info.auth_type = Some(
+                ETCa::txn_card_info::text_to_auth_type(&normalize_static_enum(auth_type.clone()))
+                    .map_err(|_| "Invalid authentication type".to_string())?,
+            );
+        }
+        if let Some(card) = &request.card {
+            info.card_isin = card.card_isin.clone().or(card.card_extended_bin.clone());
+            info.card_type = card.card_type.clone().and_then(|value| {
+                ETCa::card_type::CardType::try_from(normalize_static_enum(value)).ok()
+            });
+            info.card_issuer_bank_name = card.card_issuer.clone();
+            info.card_program = card.card_subtype.clone();
+            info.card_issuer_country = card.card_issuing_country_code.clone();
+            info.card_switch_provider = card
+                .card_switch_provider
+                .clone()
+                .or(card.card_network.clone());
+        }
+        info.preferred_connectors =
+            request
+                .routing_config
+                .preferred_connectors
+                .as_ref()
+                .map(|connectors| {
+                    connectors
+                        .iter()
+                        .map(crate::types::decide::DecideConnector::identifier)
+                        .collect()
+                });
+        dynamic.ranking_algorithm = request
+            .routing_config
+            .ranking_algorithm
+            .clone()
+            .or(dynamic.ranking_algorithm);
+        dynamic.elimination_enabled = request.routing_config.elimination_enabled;
+        dynamic.enable_multi_objective = request.routing_config.enable_multi_objective;
+        Ok(dynamic)
+    }
+
     pub fn payment_id(&self) -> &str {
         &self.payment_info.payment_id
     }
 
-    pub fn payment_method_type(&self) -> &str {
-        &self.payment_info.payment_method_type
+    /// The payment's instrument, checked as [`PaymentInstrument::parse`] does.
+    /// `/decide-gateway` rejects a request that fails this.
+    pub fn check_payment_method(&self) -> Result<PaymentInstrument, InstrumentError> {
+        PaymentInstrument::parse(
+            &self.payment_info.payment_method,
+            Some(&self.payment_info.payment_method_type),
+        )
     }
 
-    pub fn payment_method(&self) -> &str {
-        &self.payment_info.payment_method
+    /// The payment's instrument, unchecked: what the engine routes on once the request is in.
+    /// `/routing/hybrid` builds its request from rule parameters its caller already validated.
+    pub fn instrument(&self) -> PaymentInstrument {
+        PaymentInstrument::parse_lenient(
+            Some(&self.payment_info.payment_method),
+            Some(&self.payment_info.payment_method_type),
+        )
     }
 
     pub fn auth_type(&self) -> Option<String> {
@@ -1066,10 +1413,7 @@ impl DomainDeciderRequestForApiCallV2 {
     /// Card scheme (card_network SR dimension) — the card switch provider, matching how the
     /// decider keys SR clusters.
     pub fn card_network(&self) -> Option<String> {
-        self.payment_info
-            .card_switch_provider
-            .as_ref()
-            .map(|s| s.peek().to_string())
+        self.payment_info.card_switch_provider.clone()
     }
 
     pub fn currency(&self) -> String {
@@ -1089,7 +1433,12 @@ impl DomainDeciderRequestForApiCallV2 {
             .map(ToString::to_string)
     }
 
-    pub async fn to_domain_decider_request(&self) -> DomainDeciderRequest {
+    /// The domain request for this call, for `merchant_account` — the merchant the caller already
+    /// loaded and answered "not found" for, so the conversion itself cannot fail.
+    pub fn to_domain_decider_request(
+        &self,
+        merchant_account: ETM::merchant_account::MerchantAccount,
+    ) -> DomainDeciderRequest {
         DomainDeciderRequest {
             orderReference: ETO::Order {
                 id: ETO::id::to_order_prim_id(1),
@@ -1106,7 +1455,7 @@ impl DomainDeciderRequestForApiCallV2 {
                     .udfs
                     .clone()
                     .unwrap_or(UDFs(HashMap::new())),
-                preferredGateway: self.payment_info.preferred_gateway.clone(),
+                preferredGateway: self.payment_info.preferred_connector_for_routing(),
                 productId: None,
                 orderType: ETO::OrderType::from_txn_object_type(
                     self.payment_info.payment_type.clone(),
@@ -1142,7 +1491,8 @@ impl DomainDeciderRequestForApiCallV2 {
                 merchantGatewayAccountId: None,
                 txnAmount: Some(ETMo::Money::from_double(self.payment_info.amount)),
                 txnObjectType: Some(self.payment_info.payment_type.clone()),
-                sourceObject: Some(self.payment_info.payment_method.clone()),
+                // The engine reads the specific method from the source object, as legacy routing did.
+                sourceObject: Some(self.instrument().method_type_code().into_owned()),
                 sourceObjectId: None,
                 currency: self.payment_info.currency.clone(),
                 country: self.payment_info.country,
@@ -1168,17 +1518,12 @@ impl DomainDeciderRequestForApiCallV2 {
                 channel: self.payment_info.channel.clone(),
                 nameOnCard: None,
                 dateCreated: OffsetDateTime::now_utc(),
-                paymentMethodType: self.payment_info.payment_method_type.to_string(),
-                paymentMethod: self.payment_info.payment_method.clone(),
-                paymentSource: self.payment_info.payment_source.clone().map(Secret::new),
+                instrument: self.instrument(),
+                paymentSource: self.payment_info.payment_source.clone(),
                 authType: self.payment_info.auth_type.clone(),
                 partitionKey: None,
             },
-            merchantAccount: ETM::merchant_account::load_merchant_by_merchant_id(
-                self.merchant_id.clone(),
-            )
-            .await
-            .expect("Merchant account not found"),
+            merchantAccount: merchant_account,
             cardToken: None,
             txnType: None,
             shouldCreateMandate: None,
@@ -1196,7 +1541,7 @@ pub struct DomainDeciderRequestForApiCall {
     pub orderMetadata: ETOMV2::OrderMetadataV2,
     pub txnDetail: ETTD::TxnDetail,
     pub txnCardInfo: ETCa::txn_card_info::TxnCardInfo,
-    pub card_token: Option<String>,
+    pub card_token: Option<Secret<String>>,
     pub txn_type: Option<String>,
     pub should_create_mandate: Option<bool>,
     pub enforce_gateway_list: Option<Vec<AValue>>,
@@ -1331,6 +1676,35 @@ pub struct ErrorResponse {
     pub error_info: UnifiedError,
     pub priority_logic_output: Option<GatewayPriorityLogicOutput>,
     pub is_dynamic_mga_enabled: bool,
+}
+
+impl ErrorResponse {
+    /// 503 `SCORES_UNAVAILABLE`: a routing score could not be read, so no decision is made and
+    /// the caller routes with its own fallback.
+    pub fn scores_unavailable(is_dynamic_mga_enabled: bool) -> Self {
+        crate::logger::error!(
+            tag = "redis_score_unavailable",
+            action = "decision_refused",
+            "Refusing the routing decision: a routing score could not be read"
+        );
+        let message =
+            "Routing scores are temporarily unavailable; route this payment with a fallback.";
+        Self {
+            status: "503".to_string(),
+            error_code: "scores_unavailable".to_string(),
+            error_message: message.to_string(),
+            priority_logic_tag: None,
+            routing_approach: None,
+            filter_wise_gateways: None,
+            error_info: UnifiedError {
+                code: "SCORES_UNAVAILABLE".to_string(),
+                user_message: "Routing scores are temporarily unavailable.".to_string(),
+                developer_message: message.to_string(),
+            },
+            priority_logic_output: None,
+            is_dynamic_mga_enabled,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1602,6 +1976,16 @@ impl fmt::Display for GatewayDeciderApproach {
             }
             Self::SrSelectionVolumeCommitment => {
                 write!(f, "SR_SELECTION_VOLUME_COMMITMENT")
+            }
+            Self::PreferredConnectorRouting => write!(f, "PREFERRED_CONNECTOR_ROUTING"),
+            Self::PreferredConnectorAllDowntimeRouting => {
+                write!(f, "PREFERRED_CONNECTOR_ALL_DOWNTIME_ROUTING")
+            }
+            Self::PreferredConnectorDowntimeRouting => {
+                write!(f, "PREFERRED_CONNECTOR_DOWNTIME_ROUTING")
+            }
+            Self::PreferredConnectorGlobalDowntimeRouting => {
+                write!(f, "PREFERRED_CONNECTOR_GLOBAL_DOWNTIME_ROUTING")
             }
         }
     }
@@ -1997,6 +2381,35 @@ pub enum ConfigSource {
     REDIS,
 }
 
+/// SR1, SR2 and N for elimination v2, with the dimension they were found for and their source.
+#[derive(Debug)]
+pub struct EliminationV2Inputs {
+    pub sr1: f64,
+    pub sr2: f64,
+    pub n: f64,
+    pub n_prime: Option<f64>,
+    pub payment_method_type: Option<String>,
+    pub payment_method: Option<String>,
+    pub txn_object_type: Option<String>,
+    pub source: ConfigSource,
+}
+
+impl EliminationV2Inputs {
+    /// Values that hold for every dimension of the merchant.
+    pub fn for_all_dimensions(sr1: f64, sr2: f64, n: f64, source: ConfigSource) -> Self {
+        Self {
+            sr1,
+            sr2,
+            n,
+            n_prime: None,
+            payment_method_type: None,
+            payment_method: None,
+            txn_object_type: None,
+            source,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BooleanOrString;
 
@@ -2067,4 +2480,184 @@ pub struct MetricEntry {
 pub struct SrMetrics {
     pub dimension: String,
     pub value: MetricEntry,
+}
+
+impl PaymentInfo {
+    fn preferred_connector_for_routing(&self) -> Option<String> {
+        self.preferred_connectors
+            .as_ref()
+            .and_then(|connectors| connectors.first().cloned())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod preferred_connectors_contract_tests {
+    use super::{GatewayDeciderApproach, PaymentInfo};
+    use serde_json::json;
+
+    #[test]
+    fn canonical_contract_selects_and_serializes_the_first_connector(
+    ) -> Result<(), serde_json::Error> {
+        let value = json!({"paymentId":"pay_test", "amount":100, "currency":"CAD",
+            "preferredConnectors":["loonio:mca_one", "gigadat:mca_two"],
+            "paymentType":"ORDER_PAYMENT", "paymentMethodType":"interac", "paymentMethod":"bank_redirect"});
+        let info: PaymentInfo = serde_json::from_value(value)?;
+        assert_eq!(
+            info.preferred_connector_for_routing().as_deref(),
+            Some("loonio:mca_one")
+        );
+        let serialized = serde_json::to_value(info)?;
+        assert_eq!(
+            serialized.get("preferredConnectors"),
+            Some(&json!(["loonio:mca_one", "gigadat:mca_two"]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn absent_and_empty_fields_do_not_select_a_connector() -> Result<(), serde_json::Error> {
+        let base = json!({"paymentId":"pay_test", "amount":100, "currency":"CAD", "paymentType":"ORDER_PAYMENT", "paymentMethodType":"interac", "paymentMethod":"bank_redirect"});
+        let no_preference: PaymentInfo = serde_json::from_value(base.clone())?;
+        assert_eq!(no_preference.preferred_connector_for_routing(), None);
+
+        let mut empty = base.clone();
+        empty["preferredConnectors"] = json!([]);
+        let empty: PaymentInfo = serde_json::from_value(empty)?;
+        assert_eq!(empty.preferred_connector_for_routing(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn routing_labels_use_only_connector_names() -> Result<(), serde_json::Error> {
+        for suffix in [
+            "ROUTING",
+            "ALL_DOWNTIME_ROUTING",
+            "DOWNTIME_ROUTING",
+            "GLOBAL_DOWNTIME_ROUTING",
+        ] {
+            let label = format!("PREFERRED_CONNECTOR_{suffix}");
+            let approach: GatewayDeciderApproach = serde_json::from_value(json!(label.clone()))?;
+            assert_eq!(approach.to_string(), label);
+            assert_eq!(serde_json::to_value(approach)?, json!(label));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod stored_gateway_scoring_data_tests {
+    use super::{GatewayScoringData, GatewayScoringDataV2, StoredGatewayScoringData};
+    use crate::decider::gatewaydecider::utils::{sr_key, sr_key_components};
+    use serde_json::json;
+
+    // Old (V1) and new (V2) scoring contexts both read, round-trip, and score the same SR v3 key.
+    #[test]
+    fn stored_scoring_data_reads_both_formats() -> Result<(), serde_json::Error> {
+        let read =
+            |value: serde_json::Value| -> Result<(bool, GatewayScoringData), serde_json::Error> {
+                let stored: StoredGatewayScoringData = serde_json::from_value(value)?;
+                let is_v1 = matches!(stored, StoredGatewayScoringData::V1(_));
+                Ok((is_v1, stored.into()))
+            };
+
+        // V1 as the deployed /decide writes it: "" card type, UNKNOWN bank code, empty UDFs.
+        let (is_v1, old) = read(json!({"merchantId":"m1","paymentMethod":"CARD",
+            "paymentMethodType":"CREDIT","orderType":"UNKNOWN","cardType":"","bankCode":"UNKNOWN",
+            "authType":"THREE_DS","paymentSource":"FILTERED",
+            "isPaymentSourceEnabledForSrRouting":false,
+            "isAuthLevelEnabledForSrRouting":false,"isBankLevelEnabledForSrRouting":false,
+            "isGriEnabledForElimination":false,"isGriEnabledForSrRouting":false,
+            "routingApproach":"PRIORITY_LOGIC","dateCreated":"2026-11-20 09:43:06.030351 +00:00:00",
+            "eliminationEnabled":true,"cardIsIn":"555534","cardSwitchProvider":"Mastercard",
+            "currency":"BRL","country":"BR","is_legacy_decider_flow":false,
+            "gatewayReferenceId":null,
+            "udfs":{},"udfs_consumed_for_routing":null}))?;
+        assert!(is_v1, "the deployed code's key reads as V1");
+
+        // V1 with the older array-form date also still reads.
+        let (is_v1, older) = read(json!({"merchantId":"m2","paymentMethod":"UNKNOWN",
+            "paymentMethodType":"","orderType":"UNKNOWN","cardType":null,"bankCode":null,
+            "authType":"THREE_DS","paymentSource":"FILTERED",
+            "isPaymentSourceEnabledForSrRouting":false,
+            "isAuthLevelEnabledForSrRouting":false,"isBankLevelEnabledForSrRouting":false,
+            "isGriEnabledForElimination":false,"isGriEnabledForSrRouting":false,
+            "routingApproach":"SR_SELECTION_V3_ROUTING",
+            "dateCreated":[2026, 322, 12, 20, 43, 479565000, 0, 0, 0],"eliminationEnabled":false,
+            "cardIsIn":null,"cardSwitchProvider":null,"currency":"EUR","country":null,
+            "is_legacy_decider_flow":false,"gatewayReferenceId":null,"udfs":{},
+            "udfs_consumed_for_routing":null}))?;
+        assert!(is_v1);
+        assert_eq!(older.merchantId, "m2");
+
+        // V2 as this branch writes the same payment: no empty fields, no bank code, no UDFs.
+        let v2 = json!({"merchantId":"m1","paymentMethod":"CARD","paymentMethodType":"CREDIT",
+            "orderType":"UNKNOWN","authType":"THREE_DS","routingApproach":"PRIORITY_LOGIC",
+            "dateCreated":1795167786030_i64,"eliminationEnabled":true,"cardIsIn":"555534",
+            "cardSwitchProvider":"Mastercard","currency":"BRL","country":"BR"});
+        let (is_v1, new) = read(v2.clone())?;
+        assert!(!is_v1, "a V2 key is not mistaken for V1");
+        assert_eq!(
+            (new.bankCode.as_deref(), new.cardType.as_deref()),
+            (None, None)
+        );
+        assert_eq!(
+            serde_json::to_value(GatewayScoringDataV2::from(new.clone()))?,
+            v2
+        );
+
+        // Older contexts read eligible connectors as absent; a stored list round-trips.
+        assert_eq!(
+            (
+                old.eligibleConnectors.clone(),
+                new.eligibleConnectors.clone()
+            ),
+            (None, None)
+        );
+        let mut with_eligible = v2.clone();
+        with_eligible["eligibleConnectors"] = json!(["checkout:mca_cko", "worldpay:mca_wp"]);
+        let (is_v1, with_eligible_read) = read(with_eligible.clone())?;
+        assert!(!is_v1);
+        assert_eq!(
+            serde_json::to_value(GatewayScoringDataV2::from(with_eligible_read))?,
+            with_eligible
+        );
+
+        // A real bank code is kept.
+        let mut with_bank = v2.clone();
+        with_bank["bankCode"] = json!("HDFC");
+        let (_, with_bank_read) = read(with_bank.clone())?;
+        assert_eq!(
+            serde_json::to_value(GatewayScoringDataV2::from(with_bank_read))?,
+            with_bank
+        );
+
+        // Old and new keys of one payment score the same SR v3 key, from the same instant.
+        let fields = [
+            "card_network",
+            "card_is_in",
+            "currency",
+            "country",
+            "auth_type",
+        ]
+        .map(String::from);
+        let key = |data: &GatewayScoringData| sr_key(&sr_key_components(data, true, &fields, None));
+        assert_eq!(
+            key(&old),
+            "{gw_sr_v3_score_m1_UNKNOWN_CREDIT_CARD_Mastercard_555534_BRL_BR_THREE_DS"
+        );
+        assert_eq!(key(&old), key(&new));
+        assert_eq!((new.dateCreated - old.dateCreated).whole_milliseconds(), 0);
+        Ok(())
+    }
+}
+
+// These requests name no payment.
+crate::impl_api_event_payload!(DomainDeciderRequest);
+
+impl crate::analytics::payload::ApiEventPayload for DomainDeciderRequestForApiCallV2 {
+    fn payment_id(&self) -> Option<&str> {
+        Some(Self::payment_id(self))
+    }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Navigate, Outlet } from 'react-router-dom'
 import { Loader2 } from 'lucide-react'
 import useSWR from 'swr'
@@ -8,6 +8,8 @@ import { fetcher } from '../../lib/api'
 import { refreshSessionScopedSWRCache } from '../../lib/swrCache'
 import { isEmbedded } from '../../lib/embedMode'
 import { postToDashboard } from '../../lib/embedBridge'
+import { tokenRef } from '../../lib/tokenRef'
+import { watchForSignOutInAnotherTab } from '../../lib/sessionSync'
 
 interface MeResponse {
   user_id: string
@@ -38,15 +40,43 @@ function SessionSpinner({ label }: { label: string }) {
  * user is synthetic, with no password). Ask the dashboard for a fresh hand-off — it re-mints a
  * code and replaces this frame's document — and hold a spinner until that happens.
  */
+const EMBED_REFRESH_ATTEMPTS = 4
+const EMBED_REFRESH_INTERVAL_MS = 6000
+
+/** Shown once the dashboard has had several chances to re-mint and the frame is still unauthorized. */
+function EmbedSessionUnavailable() {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-white px-4 text-slate-900 dark:bg-[#030507] dark:text-white">
+      <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-slate-200 bg-white px-6 py-6 text-center shadow-[0_16px_40px_-30px_rgba(15,23,42,0.35)] dark:border-[#1d1d23] dark:bg-[#111318] dark:shadow-none">
+        <p className="text-sm font-medium text-slate-900 dark:text-white">Couldn't restore your routing session</p>
+        <p className="text-sm text-slate-600 dark:text-[#c7cfdb]">
+          Reopen Routing from the dashboard to continue.
+        </p>
+      </div>
+    </div>
+  )
+}
+
 function EmbedSessionRefresh() {
+  const [exhausted, setExhausted] = useState(false)
   useEffect(() => {
     // Keep asking while this screen is up: the dashboard throttles re-mints, so a single message
-    // landing inside its cool-down would be dropped with nothing left to retry.
+    // landing inside its cool-down would be dropped with nothing left to retry. A successful
+    // re-mint replaces this frame's document, unmounting us — so the cap only bites when the
+    // session genuinely cannot be restored, instead of reposting forever.
+    let attempts = 1
     postToDashboard({ type: 'de:session-expired' })
-    const timer = window.setInterval(() => postToDashboard({ type: 'de:session-expired' }), 6000)
+    const timer = window.setInterval(() => {
+      attempts += 1
+      postToDashboard({ type: 'de:session-expired' })
+      if (attempts >= EMBED_REFRESH_ATTEMPTS) {
+        window.clearInterval(timer)
+        setExhausted(true)
+      }
+    }, EMBED_REFRESH_INTERVAL_MS)
     return () => window.clearInterval(timer)
   }, [])
-  return <SessionSpinner label="Refreshing your routing session" />
+  return exhausted ? <EmbedSessionUnavailable /> : <SessionSpinner label="Refreshing your routing session" />
 }
 
 // An HS-redirect (SSO) session has a synthetic user with no password, so the DE login page is a
@@ -84,9 +114,15 @@ export function AuthGuard() {
   // A redirect (HS SSO) session that 401s can't recover on the DE login page — remember it so we
   // show the "reopen from Hyperswitch" screen instead of bouncing to /login.
   const [redirectSessionExpired, setRedirectSessionExpired] = useState(false)
+  // Re-renders on return to the tab, so a token that lapsed while it was hidden is caught on sight.
+  const [, setVisibilityChecks] = useState(0)
+
+  // A token already past its expiry is never sent: `/auth/me` would only answer 401. Ending the
+  // session here leads to the same screen that 401 would.
+  const tokenExpired = hasHydrated && !!token && tokenRef.get() === token && tokenRef.isExpired()
 
   const { data: me, error, isValidating } = useSWR<MeResponse>(
-    token && hasHydrated ? ['/auth/me', token] : null,
+    token && hasHydrated && !tokenExpired ? ['/auth/me', token] : null,
     ([url]) => fetcher(url),
     { revalidateOnFocus: false, shouldRetryOnError: false },
   )
@@ -105,16 +141,33 @@ export function AuthGuard() {
   }, [me, token, setAuth, setMerchantId])
 
   useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') setVisibilityChecks((n) => n + 1)
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+  }, [])
+
+  const endSession = useCallback(() => {
+    if (user?.isRedirectSession) setRedirectSessionExpired(true)
+    clearAuth()
+    setMerchantId('')
+  }, [user, clearAuth, setMerchantId])
+
+  useEffect(() => {
+    if (tokenExpired) endSession()
+  }, [tokenExpired, endSession])
+
+  // A sign-out in another tab revoked this token too
+  useEffect(() => watchForSignOutInAnotherTab(endSession), [endSession])
+
+  useEffect(() => {
     // Don't clear auth while SWR is revalidating — the stale error may be from a previous
     // session and the fresh request (with the new token) could still succeed.
     if (!error || isValidating) return
     const statusCode = (error as { status?: number }).status
-    if (statusCode === 401 || statusCode === 403) {
-      if (user?.isRedirectSession) setRedirectSessionExpired(true)
-      clearAuth()
-      setMerchantId('')
-    }
-  }, [error, isValidating, clearAuth, setMerchantId, user])
+    if (statusCode === 401 || statusCode === 403) endSession()
+  }, [error, isValidating, endSession])
 
   if (!hasHydrated) return <SessionSpinner label="Restoring session" />
   if (redirectSessionExpired) return <RedirectSessionExpired />
@@ -122,6 +175,8 @@ export function AuthGuard() {
   // so ask the dashboard to re-mint instead of navigating to it.
   if (!token && isEmbedded()) return <EmbedSessionRefresh />
   if (!token) return <Navigate to="/login" replace />
+  // Held for the one commit until the effect above ends the session.
+  if (tokenExpired) return <SessionSpinner label="Validating session" />
   if (!me && !error) return <SessionSpinner label="Validating session" />
 
   if (error) {
@@ -133,6 +188,9 @@ export function AuthGuard() {
       // A redirect session can't recover on /login (synthetic user, no password) — the effect
       // above also latches this, but guard here so the first render doesn't flash /login.
       if (user?.isRedirectSession) return <RedirectSessionExpired />
+      // A password login cannot happen inside the dashboard's pane, so ask for a re-mint instead
+      // of rendering /login in the frame.
+      if (isEmbedded()) return <EmbedSessionRefresh />
       return <Navigate to="/login" replace />
     }
     // Transient failure (network/5xx): keep the session, let the user through.

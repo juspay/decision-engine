@@ -2,10 +2,13 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use masking::PeekInterface;
+use once_cell::sync::Lazy;
 use serde::Deserialize;
 
 use crate::app::get_tenant_app_state;
+use crate::config::HyperswitchServiceConfig;
 use crate::logger;
+use crate::redis::mem_cache::TypedCache;
 use crate::types::card::card_info::CardInfo;
 use crate::types::card::card_type::to_card_type;
 use crate::types::card::isin::to_isin;
@@ -36,7 +39,13 @@ struct CardInfoResponse {
     numeric_country_code: Option<String>,
 }
 
-fn client() -> &'static reqwest::Client {
+pub(crate) const HYPERSWITCH_OUTGOING_CALL_TAG: &str = "HYPERSWITCH_OUTGOING_CALL";
+const HYPERSWITCH_SERVICE: &str = "hyperswitch";
+pub(crate) const CARD_INFO_API: &str = "card_info";
+pub(crate) const GSM_LOOKUP_API: &str = "gsm_lookup";
+
+/// The HTTP client for Hyperswitch lookups, shared by the cards-info and GSM lookups.
+pub(crate) fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -48,7 +57,13 @@ fn client() -> &'static reqwest::Client {
 
 const RESPONSE_BODY_SNIPPET_MAX_BYTES: usize = 2048;
 
-async fn read_body_snippet(mut response: reqwest::Response) -> Option<String> {
+/// Card info per tenant and BIN, as the cards API answered it: `None` for a BIN it does not know.
+/// A BIN's card info does not change between payments, so a payment for a BIN seen within the
+/// last hour is enriched without a call to Hyperswitch.
+static CARD_INFO_CACHE: Lazy<TypedCache<Option<CardInfo>>> =
+    Lazy::new(|| TypedCache::new(60 * 60 * 1000, 50_000));
+
+pub(crate) async fn read_body_snippet(mut response: reqwest::Response) -> Option<String> {
     let mut buf: Vec<u8> = Vec::new();
     while buf.len() < RESPONSE_BODY_SNIPPET_MAX_BYTES {
         match response.chunk().await {
@@ -67,9 +82,9 @@ async fn read_body_snippet(mut response: reqwest::Response) -> Option<String> {
 }
 
 /// The upstream's `x-request-id` response header, for correlating a failure with the
-/// cards API's own logs. The decision engine's request id is already on the log line via
+/// upstream service's own logs. The decision engine's request id is already on the log line via
 /// the request span (see `utils::record_fields_from_header`), so a WARN carries both.
-fn upstream_request_id(headers: &reqwest::header::HeaderMap) -> String {
+pub(crate) fn upstream_request_id(headers: &reqwest::header::HeaderMap) -> String {
     headers
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
@@ -79,7 +94,7 @@ fn upstream_request_id(headers: &reqwest::header::HeaderMap) -> String {
 
 const ERROR_MESSAGE_LABEL_MAX_CHARS: usize = 120;
 
-fn upstream_error(body: Option<&str>) -> (String, String) {
+pub(crate) fn upstream_error(body: Option<&str>) -> (String, String) {
     let parsed = body.and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok());
     let field = |pointer: &str| {
         parsed
@@ -103,9 +118,18 @@ fn sanitize_error_message(message: &str) -> String {
         .collect()
 }
 
-fn record_lookup_failure(error_code: &str, upstream_code: &str, error_message: &str) {
-    crate::metrics::CARD_INFO_LOOKUP_FAILURE_COUNTER
+/// Counts one failed Hyperswitch call in `outgoing_call_failures_total`. `error_message` is cut
+/// to a bounded label (serde position suffix dropped, 120 chars) to keep cardinality in check.
+pub(crate) fn record_hyperswitch_call_failure(
+    api: &str,
+    error_code: &str,
+    upstream_code: &str,
+    error_message: &str,
+) {
+    crate::metrics::OUTGOING_CALL_FAILURE_COUNTER
         .with_label_values(&[
+            HYPERSWITCH_SERVICE,
+            api,
             error_code,
             upstream_code,
             sanitize_error_message(error_message).as_str(),
@@ -125,7 +149,12 @@ fn normalize_bin(bin: &str) -> String {
 
 /// Fetches card metadata for a BIN from the Hyperswitch cards API and maps it into the decision-engine [`CardInfo`].
 pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> {
-    logger::debug!("get_card_info_by_bin (cards API) cardBin: {:?}", card_bin);
+    logger::debug!(
+        tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+        api = CARD_INFO_API,
+        "get_card_info_by_bin (cards API) cardBin: {:?}",
+        card_bin
+    );
 
     let raw_bin = card_bin
         .map(|b| b.trim().to_string())
@@ -133,7 +162,8 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
     let bin = normalize_bin(&raw_bin);
     if bin.len() < 6 {
         logger::warn!(
-            tag = "cardInfoApi",
+            tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+            api = CARD_INFO_API,
             "card BIN {:?} too short after normalization; skipping lookup",
             raw_bin
         );
@@ -141,16 +171,31 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
     }
 
     let app_state = get_tenant_app_state().await;
-    let cfg = &app_state.config.card_info_service;
+    let cfg = &app_state.config.hyperswitch_service;
     if cfg.api_key.peek().is_empty() {
         logger::warn!(
-            tag = "cardInfoApi",
-            "card_info_service.api_key not configured; skipping BIN enrichment"
+            tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+            api = CARD_INFO_API,
+            "hyperswitch_service.api_key not configured; skipping BIN enrichment"
         );
         return None;
     }
 
-    let endpoint = cfg.base_url.trim_end_matches('/');
+    let cache_key = format!("{}:{}", cfg.tenant_id, bin);
+    CARD_INFO_CACHE
+        .get_or_load(&cache_key, || fetch_card_info(cfg, &bin))
+        .await
+        .unwrap_or(None)
+}
+
+/// The BIN's card info, or `None` for a BIN the cards API does not know (404). `Err` when it did
+/// not answer: a request error, a timeout, an error status or an unreadable body.
+async fn fetch_card_info(
+    cfg: &HyperswitchServiceConfig,
+    bin: &str,
+) -> Result<Option<CardInfo>, ()> {
+    let cards_url = cfg.cards_url();
+    let endpoint = cards_url.as_str();
     let url = format!("{}/{}", endpoint, bin);
     let fut = client()
         .get(&url)
@@ -164,29 +209,32 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
             // without_url: reqwest embeds the full URL (and thus the BIN) in messages.
             let error_message = e.without_url().to_string();
             logger::warn!(
-                tag = "cardInfoApi",
+                tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                api = CARD_INFO_API,
                 endpoint,
                 error = %error_message,
                 "request error for bin {}",
                 bin,
             );
-            record_lookup_failure("REQUEST_ERROR", "", &error_message);
-            return None;
+            record_hyperswitch_call_failure(CARD_INFO_API, "REQUEST_ERROR", "", &error_message);
+            return Err(());
         }
         Err(_) => {
             logger::warn!(
-                tag = "cardInfoApi",
+                tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                api = CARD_INFO_API,
                 endpoint,
                 "timeout after {}ms for bin {}",
                 cfg.timeout_ms,
                 bin
             );
-            record_lookup_failure(
+            record_hyperswitch_call_failure(
+                CARD_INFO_API,
                 "TIMEOUT",
                 "",
                 &format!("no response within {}ms", cfg.timeout_ms),
             );
-            return None;
+            return Err(());
         }
     };
 
@@ -197,38 +245,46 @@ pub async fn get_card_info_by_bin(card_bin: Option<String>) -> Option<CardInfo> 
         let body_snippet = read_body_snippet(response).await;
         let (upstream_code, upstream_message) = upstream_error(body_snippet.as_deref());
         logger::warn!(
-            tag = "cardInfoApi",
+            tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+            api = CARD_INFO_API,
             endpoint,
             upstream_request_id,
             upstream_code,
             upstream_message,
-            response_body = body_snippet.as_deref().unwrap_or(""),
+            upstream_response_body = body_snippet.as_deref().unwrap_or(""),
             "non-2xx for bin {}: {}",
             bin,
             status,
         );
-        record_lookup_failure(
+        record_hyperswitch_call_failure(
+            CARD_INFO_API,
             &status.as_u16().to_string(),
             &upstream_code,
             &upstream_message,
         );
-        return None;
+        return if status == reqwest::StatusCode::NOT_FOUND {
+            Ok(None)
+        } else {
+            Err(())
+        };
     }
 
     match response.json::<CardInfoResponse>().await {
-        Ok(body) => map_response_to_card_info(body),
+        // An unparsable card_bin is an upstream fault, not an unknown BIN: retry it next time.
+        Ok(body) => map_response_to_card_info(body).map(Some).ok_or(()),
         Err(e) => {
             let error_message = e.without_url().to_string();
             logger::warn!(
-                tag = "cardInfoApi",
+                tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                api = CARD_INFO_API,
                 endpoint,
                 upstream_request_id,
                 error = %error_message,
                 "parse error for bin {}",
                 bin,
             );
-            record_lookup_failure("PARSE_ERROR", "", &error_message);
-            None
+            record_hyperswitch_call_failure(CARD_INFO_API, "PARSE_ERROR", "", &error_message);
+            Err(())
         }
     }
 }
@@ -238,7 +294,8 @@ fn map_response_to_card_info(res: CardInfoResponse) -> Option<CardInfo> {
         Ok(isin) => isin,
         Err(_) => {
             logger::warn!(
-                tag = "cardInfoApi",
+                tag = HYPERSWITCH_OUTGOING_CALL_TAG,
+                api = CARD_INFO_API,
                 "unparsable card_bin {:?} from cards API",
                 res.card_bin
             );

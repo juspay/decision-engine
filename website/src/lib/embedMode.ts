@@ -44,3 +44,25 @@ const embedded = capture()
 export function isEmbedded(): boolean {
   return embedded
 }
+
+/**
+ * Inset classes for a full-bleed overlay. Standalone, an overlay has to clear this app's own
+ * chrome (16rem sidebar, 76px top bar); embedded, the dashboard renders that chrome outside the
+ * iframe, so reserving the same space leaves the overlay short of the frame on two sides.
+ * Pass false for overlays that already span the full width.
+ */
+export function overlayInsetClass(clearsSidebar = true): string {
+  if (embedded) return 'inset-0'
+  return clearsSidebar ? 'bottom-0 left-64 right-0 top-[76px]' : 'bottom-0 left-0 right-0 top-[76px]'
+}
+
+/**
+ * Pins a side panel while the page scrolls, one viewport tall. Standalone the 78px top bar is sticky
+ * in the same scroller and slides back in on scroll-up, so the panel sits 16px below it; embedded
+ * there is no top bar, so clearing it too would leave a dead band above the panel.
+ */
+export function stickyPanelClass(): string {
+  return embedded
+    ? 'xl:sticky xl:top-4 xl:h-[calc(100vh-32px)]'
+    : 'xl:sticky xl:top-[94px] xl:h-[calc(100vh-110px)]'
+}

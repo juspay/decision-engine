@@ -27,7 +27,7 @@ use crate::decider::gatewaydecider::gw_scoring::get_metric_entry_data;
 use crate::app::get_tenant_app_state;
 use crate::decider::gatewaydecider::constants::{self as DC, SR_V3_DEFAULT_INPUT_CONFIG};
 use crate::decider::gatewaydecider::types as T;
-use crate::decider::gatewaydecider::types::GatewayScoringData;
+use crate::decider::gatewaydecider::types::{GatewayScoringData, StoredGatewayScoringData};
 use crate::decider::gatewaydecider::types::{RoutingFlowType as RF, SrRoutingDimensions};
 use crate::decider::gatewaydecider::utils::{
     self as GU, get_m_id, get_payment_method, get_sr_v3_latency_threshold,
@@ -36,6 +36,7 @@ use crate::feedback::gateway_selection_scoring_v3 as GSSV3;
 use crate::feedback::types as FT;
 use crate::feedback::utils as Fbu;
 use crate::feedback::utils::GatewayScoringType as GST;
+use crate::gsm::{GatewayIdentifier, Gsm};
 use crate::merchant_config_util as MerchantConfig;
 use crate::redis::{feature as Cutover, types::ServiceConfigKey};
 use crate::types::card::txn_card_info::TxnCardInfo;
@@ -81,11 +82,10 @@ use serde::{Deserialize, Serialize};
 
 use super::constants::{
     default_sr_v3_latency_threshold_in_secs, GsmBasedScoringFilterEnabledMerchant, SrV3InputConfig,
-    UpdateGatewayScoreLockFlagTtl, UpdateScoreLockFeatureEnabledMerchant,
 };
 use super::utils::get_time_from_txn_created_in_mills;
 use crate::logger;
-use crate::types::payment::payment_method_type_const::*;
+use crate::types::payment_instrument::PaymentMethod;
 // Converted data types
 // Original Haskell data type: GatewayLatencyForScoring
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -254,6 +254,15 @@ pub fn txn_success_states() -> Vec<TxnStatus> {
     ]
 }
 
+/// A success after which no later outcome of the payment can be scored: authorization succeeded,
+/// so the payment is not retried, and every later state (capture, void, refund) is itself a
+/// success the lock drops. COD and to-be-charged are left out: they succeed before the payment
+/// has been authorised.
+pub fn is_final_success(txn_status: &TxnStatus) -> bool {
+    is_transaction_success(txn_status.clone())
+        && !matches!(txn_status, TS::CODInitiated | TS::ToBeCharged)
+}
+
 pub fn txn_failure_states() -> Vec<TxnStatus> {
     vec![
         TxnStatus::AuthenticationFailed,
@@ -265,7 +274,7 @@ pub fn txn_failure_states() -> Vec<TxnStatus> {
 
 pub async fn check_and_send_should_update_gateway_score(
     lock_key: String,
-    lock_key_ttl: i32,
+    lock_key_ttl: i64,
     redis_comp_config: Option<RedisCompressionConfigCombined>,
 ) -> bool {
     let app_state = get_tenant_app_state().await;
@@ -274,7 +283,7 @@ pub async fn check_and_send_should_update_gateway_score(
         .setXWithOption(
             lock_key.as_str(),
             "true",
-            lock_key_ttl as i64,
+            lock_key_ttl,
             SetOptions::NX,
             redis_comp_config,
             RedisDataStruct::STRING,
@@ -320,25 +329,30 @@ pub async fn get_gateway_scoring_type(
     }
 
     let txn_status = txn_detail.status.clone();
-    let merchant_id = txn_detail.merchantId.clone();
-    let is_success = is_transaction_success(txn_status.clone());
-    let is_failure = is_transaction_failure(txn_status.clone());
+    let merchant_id = get_m_id(txn_detail.merchantId.clone());
+    if is_transaction_success(txn_status.clone()) {
+        return GatewayScoringType::Reward;
+    }
+    if is_transaction_failure(txn_status) {
+        return GatewayScoringType::PenaliseSrv3;
+    }
+    // A pending update changes no SR score unless the latency threshold is on and has passed.
+    if !is_latency_threshold_enabled(merchant_id.clone()).await {
+        return GatewayScoringType::Penalise;
+    }
     let time_difference = get_time_from_txn_created_in_mills(txn_detail.clone());
     let merchant_sr_v3_input_config =
-        findByNameFromRedis(SrV3InputConfig(get_m_id(merchant_id)).get_key()).await;
-    let pmt = txn_card_info.paymentMethodType;
+        findByNameFromRedis(SrV3InputConfig(merchant_id).get_key()).await;
+    let pmt = txn_card_info.instrument.method_code();
     let pm = get_payment_method(
         pmt.to_string(),
-        txn_card_info.paymentMethod,
+        txn_card_info.instrument.method_type_code().into_owned(),
         txn_detail.sourceObject.unwrap_or_default(),
     );
     // Extract the new parameters from txn_card_info
 
     let sr_routing_dimensions = SrRoutingDimensions {
-        card_network: txn_card_info
-            .cardSwitchProvider
-            .as_ref()
-            .map(|s| s.peek().to_string()),
+        card_network: txn_card_info.cardSwitchProvider.clone(),
         card_isin: txn_card_info.card_isin.clone(),
         currency: Some(txn_detail.currency.to_string()),
         country: txn_detail.country.as_ref().map(|c| c.to_string()),
@@ -375,33 +389,36 @@ pub async fn get_gateway_scoring_type(
         time_difference
     );
 
-    if is_success {
-        GatewayScoringType::Reward
-    } else if is_failure {
-        GatewayScoringType::PenaliseSrv3
-    } else if time_difference < ((time_difference_threshold * 1000.0) as u128) {
+    if time_difference < ((time_difference_threshold * 1000.0) as u128) {
         GatewayScoringType::Penalise
     } else {
         GatewayScoringType::PenaliseSrv3
     }
 }
 
+/// Whether the merchant's `latency-threshold` feature is on, letting latency affect its scores.
+async fn is_latency_threshold_enabled(merchant_id: String) -> bool {
+    is_feature_enabled(
+        C::LATENCY_THRESHOLD_SCORING_FEATURE_FLAG.to_string(),
+        merchant_id,
+        C::kvRedis(),
+    )
+    .await
+}
+
+/// The score lock for one kind of update to a merchant's payment on a gateway.
 pub fn update_gateway_score_lock(
     gateway_scoring_type: GatewayScoringType,
-    txn_uuid: String,
-    gateway: String,
+    merchant_id: &str,
+    txn_uuid: &str,
+    gateway: &str,
 ) -> String {
-    match gateway_scoring_type {
-        GatewayScoringType::Penalise => {
-            format!("gateway_scores_lock_PENALISE_{}_{}", txn_uuid, gateway)
-        }
-        GatewayScoringType::PenaliseSrv3 => {
-            format!("gateway_scores_lock_PENALISE_SRV3_{}_{}", txn_uuid, gateway)
-        }
-        GatewayScoringType::Reward => {
-            format!("gateway_scores_lock_REWARD_{}_{}", txn_uuid, gateway)
-        }
-    }
+    let kind = match gateway_scoring_type {
+        GatewayScoringType::Penalise => "PENALISE",
+        GatewayScoringType::PenaliseSrv3 => "PENALISE_SRV3",
+        GatewayScoringType::Reward => "REWARD",
+    };
+    format!("gateway_scores_lock_{kind}_{merchant_id}_{txn_uuid}_{gateway}")
 }
 
 /// Returns true when the GSM rule indicates the failure is user/issuer-originated
@@ -451,26 +468,63 @@ pub fn invalid_request_error(detail: &str, e: &impl std::fmt::Display) -> T::Err
 /// never routed by the decider, and no context was stored for it), so no score was updated.
 pub const SCORE_UPDATE_SKIPPED: &str = "Skipped";
 
+/// Stops the variant or completes the experiment the guardrail named. A failure is logged and
+/// retried on the experiment's next payment outcome.
+async fn apply_guardrail_action(
+    merchant_id: &str,
+    action: crate::decider::gatewaydecider::ab_test::guardrail::GuardrailAction,
+) {
+    use crate::decider::gatewaydecider::ab_test::guardrail::GuardrailAction;
+    use crate::euclid::handlers::routing_rules::{
+        complete_payment_experiment, stop_breached_payment_experiment,
+    };
+
+    let (experiment_id, result) = match &action {
+        GuardrailAction::StopVariant {
+            experiment_id,
+            variant_id,
+        } => (
+            experiment_id,
+            stop_breached_payment_experiment(merchant_id, experiment_id, variant_id).await,
+        ),
+        GuardrailAction::Complete { experiment_id } => (
+            experiment_id,
+            complete_payment_experiment(merchant_id, experiment_id).await,
+        ),
+    };
+    if let Err(error) = result {
+        logger::error!(merchant_id = %merchant_id, experiment_id = %experiment_id,
+            action = ?action, error = %error,
+            "Failed to apply the A/B guardrail's action; the next payment outcome retries it");
+    }
+}
+
+/// Scores the outcome `api_payload` reports. `context` is the payment's scoring context when the
+/// caller has already read it; otherwise it is read here.
 pub async fn check_and_update_gateway_score_(
     api_payload: FT::UpdateScorePayload,
+    context: Option<ScoringContextRead>,
 ) -> Result<String, T::ErrorResponse> {
-    // Emit AB test outcome unconditionally — before any early returns.
-    // emit_if_in_flight only needs payment_id, merchant_id, and is_success; it does
-    // not depend on gateway scoring data or GSM lookups, so it must not be gated on
-    // either. Moving it here ensures the outcome is recorded even when:
-    //   (a) the GSM scoring filter skips gateway penalisation, or
-    //   (b) GatewayScoringData is absent from Redis (expired/not cached).
+    // Before any early return, because the guardrail needs only the payment's outcome and must
+    // not be gated on the GSM scoring filter or on GatewayScoringData still being cached.
     let is_success = is_transaction_success(api_payload.status.clone());
-    crate::decider::gatewaydecider::ab_test::emit_if_in_flight(
-        &api_payload.payment_id,
-        &api_payload.merchant_id,
-        is_success,
-    )
-    .await;
+    if is_success || is_transaction_failure(api_payload.status.clone()) {
+        if let Some(tracked) = crate::decider::gatewaydecider::ab_test::guardrail::track(
+            &api_payload.merchant_id,
+            &api_payload.payment_id,
+        )
+        .await
+        {
+            for action in tracked.record_outcome(is_success).await {
+                apply_guardrail_action(&api_payload.merchant_id, action).await;
+            }
+        }
+    }
 
     // GSM-based scoring filter: skip penalization for failures where the gateway
     // is healthy (user/issuer-originated errors). Gated per merchant so it can be
     // rolled back instantly without a deploy.
+    let mut gateway_not_at_fault = false;
     if let Some(error_info) = api_payload.error_info.as_ref() {
         let gsm_filter_enabled = is_feature_enabled(
             GsmBasedScoringFilterEnabledMerchant.get_key(),
@@ -493,11 +547,9 @@ pub async fn check_and_update_gateway_score_(
         );
         if gsm_filter_enabled {
             // Connector must be the gateway that processed the payment.
-            let effective_error_info = crate::gsm::GsmErrorInfo {
-                connector: api_payload.gateway.clone(),
-                ..error_info.clone()
-            };
-            let gsm_lookup_result = crate::gsm::lookup(&effective_error_info);
+            let gsm_lookup_result = Gsm::source()
+                .find_rule(api_payload.gateway.connector_name(), error_info)
+                .await;
             logger::debug!(
                 action = "GSM_SCORING_FILTER_LOOKUP",
                 tag = "GSM_SCORING_FILTER_LOOKUP",
@@ -519,7 +571,7 @@ pub async fn check_and_update_gateway_score_(
                         gsm_info.unified_message,
                         gsm_info.step_up_possible,
                     );
-                    return Ok("Success".to_string());
+                    gateway_not_at_fault = true;
                 }
             }
         }
@@ -533,24 +585,19 @@ pub async fn check_and_update_gateway_score_(
         );
     }
 
-    let redis_key = format!(
-        "{}{}",
-        C::GATEWAY_SCORING_DATA,
-        api_payload.clone().payment_id
-    );
-    let app_state = get_tenant_app_state().await;
+    let ScoringContextRead { redis_key, context } = match context {
+        Some(read) => read,
+        None => load_scoring_context(&api_payload.merchant_id, &api_payload.payment_id).await,
+    };
 
-    // Attempt to fetch gateway scoring data from Redis
-    let m_gateway_scoring_data: Result<
-        GatewayScoringData,
-        error_stack::Report<redis_interface::errors::RedisError>,
-    > = app_state
-        .redis_conn
-        .get_key(&redis_key, "GatewayScoringData")
-        .await;
-
-    match m_gateway_scoring_data {
-        Ok(gateway_scoring_data) => {
+    match context {
+        // The key is by payment id alone, so another merchant's payment is rejected untouched.
+        ScoringContext::OtherMerchant => Err(invalid_request_error(
+            "payment_id",
+            &"Payment does not belong to the requested merchant",
+        )),
+        ScoringContext::Found(gateway_scoring_data) => {
+            let gateway_scoring_data = *gateway_scoring_data;
             // Extract transaction details and card info from the API payload
             let txn_detail: TxnDetail = match Fbu::get_txn_detail_from_api_payload(
                 api_payload.clone(),
@@ -569,68 +616,169 @@ pub async fn check_and_update_gateway_score_(
             let log_message = "update_gateway_score";
             let enforce_failure = api_payload.enforce_dynamic_routing_failure.unwrap_or(false);
 
-            // Call the function to check and update the gateway score
-            check_and_update_gateway_score(
-                txn_detail,
-                txn_card_info,
-                log_message,
-                enforce_failure,
-                api_payload.gateway_reference_id.clone(),
-                api_payload.txn_latency.clone(),
-                crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::DynamicRouting,
-                    crate::analytics::FlowType::UpdateGatewayScoreScoreSnapshot,
-                ),
-                None,
-            )
-            .await;
+            // A failed or pending payment's context stays until its TTL, so a retry on another
+            // connector is still scored. A succeeded one's is cut to after_success_ttl_secs: an
+            // update after that finds no context and is skipped. Scoring uses the context already
+            // read, so cutting it first is safe. The score lock keeps a repeat from counting twice.
+            let lock_ttl_after_success = if !enforce_failure && is_final_success(&txn_detail.status)
+            {
+                expire_context_after_success(
+                    &redis_key,
+                    &api_payload.merchant_id,
+                    &api_payload.payment_id,
+                )
+                .await
+            } else {
+                None
+            };
+            if gateway_not_at_fault {
+                // Not scored, but locked like a scored update so a smart retry treats the gateway as tried.
+                take_score_lock(
+                    &txn_detail,
+                    &txn_card_info,
+                    enforce_failure,
+                    None,
+                    lock_ttl_after_success,
+                )
+                .await;
+            } else {
+                check_and_update_gateway_score(
+                    txn_detail,
+                    txn_card_info,
+                    log_message,
+                    enforce_failure,
+                    api_payload.gateway_reference_id.clone(),
+                    api_payload.txn_latency.clone(),
+                    crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+                    crate::analytics::AnalyticsFlowContext::new(
+                        crate::analytics::ApiFlow::DynamicRouting,
+                        crate::analytics::FlowType::UpdateGatewayScoreScoreSnapshot,
+                    ),
+                    None,
+                    Some(gateway_scoring_data),
+                    lock_ttl_after_success,
+                )
+                .await;
+            }
 
             // Return success response
             Ok("Success".to_string())
         }
-        Err(e) => {
-            // With compression on, a missing key also reads as `GetFailed`, which is otherwise a
-            // read or decode failure. Only a key confirmed absent is skipped.
-            let scoring_data_absent = match e.current_context() {
-                redis_interface::errors::RedisError::NotFound => true,
-                redis_interface::errors::RedisError::GetFailed => {
-                    matches!(app_state.redis_conn.key_exists(&redis_key).await, Ok(false))
-                }
-                _ => false,
-            };
-            if scoring_data_absent {
-                logger::info!(
-                    action = "GATEWAY_SCORING_DATA_NOT_FOUND_SKIP",
-                    tag = "GATEWAY_SCORING_DATA_NOT_FOUND_SKIP",
-                    "No GatewayScoringData in redis for merchant={} gateway={} payment_id={}; \
-                     skipping score update: {}",
-                    api_payload.merchant_id,
-                    api_payload.gateway,
-                    api_payload.payment_id,
-                    e,
-                );
-                return Ok(SCORE_UPDATE_SKIPPED.to_string());
-            }
+        ScoringContext::Absent => {
+            logger::info!(
+                action = "GATEWAY_SCORING_DATA_NOT_FOUND_SKIP",
+                tag = "GATEWAY_SCORING_DATA_NOT_FOUND_SKIP",
+                "No GatewayScoringData in redis for merchant={} gateway={} payment_id={}; \
+                 skipping score update",
+                api_payload.merchant_id,
+                api_payload.gateway,
+                api_payload.payment_id,
+            );
+            Ok(SCORE_UPDATE_SKIPPED.to_string())
+        }
+        ScoringContext::Unreadable(e) => {
+            logger::error!(
+                tag = "GATEWAY_SCORING_DATA_UNREADABLE",
+                action = "GATEWAY_SCORING_DATA_UNREADABLE",
+                "Scoring context unreadable for merchant={} payment_id={}: {}",
+                api_payload.merchant_id,
+                api_payload.payment_id,
+                e
+            );
+            let message = "The payment's scoring data could not be read; retry the update.";
             Err(T::ErrorResponse {
                 status: "400".to_string(),
                 error_code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
-                error_message: "GatewayScoringData is not found in redis".to_string(),
+                error_message: message.to_string(),
                 priority_logic_tag: None,
                 routing_approach: None,
                 filter_wise_gateways: None,
                 error_info: T::UnifiedError {
                     code: "GATEWAY_SCORING_DATA_NOT_FOUND".to_string(),
-                    user_message:
-                        "GatewayScoringData is not in redis. Please create the transaction."
-                            .to_string(),
-                    developer_message: e.to_string(),
+                    user_message: "Gateway score update is temporarily unavailable.".to_string(),
+                    developer_message: message.to_string(),
                 },
                 priority_logic_output: None,
                 is_dynamic_mga_enabled: false,
             })
         }
     }
+}
+
+/// The key to read a payment's scoring context from: the merchant-keyed one, or the payment-id-only
+/// key older code stored it under, while that one has not expired.
+pub(crate) async fn scoring_data_redis_key(merchant_id: &str, payment_id: &str) -> String {
+    let key = DC::scoring_data_key(merchant_id, payment_id);
+    let legacy_key = format!("{}{}", C::GATEWAY_SCORING_DATA, payment_id);
+    let redis = &get_tenant_app_state().await.redis_conn;
+    if matches!(redis.key_exists(&key).await, Ok(false))
+        && matches!(redis.key_exists(&legacy_key).await, Ok(true))
+    {
+        legacy_key
+    } else {
+        key
+    }
+}
+
+/// What a read of a payment's scoring context found.
+pub enum ScoringContext {
+    Found(Box<GatewayScoringData>),
+    /// The context is another merchant's: older code keyed it by payment id alone.
+    OtherMerchant,
+    /// No context is stored for the payment, or it has expired.
+    Absent,
+    /// A context may exist but could not be read.
+    Unreadable(String),
+}
+
+/// One read of a payment's scoring context, and the key it was read from.
+pub struct ScoringContextRead {
+    pub redis_key: String,
+    pub context: ScoringContext,
+}
+
+impl ScoringContextRead {
+    /// The context, when one of this merchant's was found.
+    pub fn found(&self) -> Option<&GatewayScoringData> {
+        match &self.context {
+            ScoringContext::Found(data) => Some(data),
+            ScoringContext::OtherMerchant
+            | ScoringContext::Absent
+            | ScoringContext::Unreadable(_) => None,
+        }
+    }
+}
+
+/// Reads the payment's scoring context. One read serves the whole update: the attempted-connector
+/// check, smart retry and the score update.
+pub async fn load_scoring_context(merchant_id: &str, payment_id: &str) -> ScoringContextRead {
+    let redis_key = scoring_data_redis_key(merchant_id, payment_id).await;
+    let redis = &get_tenant_app_state().await.redis_conn;
+    let context = match redis
+        .get_key::<StoredGatewayScoringData>(&redis_key, "GatewayScoringData")
+        .await
+        .map(GatewayScoringData::from)
+    {
+        Ok(data) if data.merchantId == merchant_id => ScoringContext::Found(Box::new(data)),
+        Ok(_) => ScoringContext::OtherMerchant,
+        Err(e) => {
+            // With compression on, a missing key also reads as `GetFailed`, which is otherwise a
+            // read or decode failure. Only a key confirmed absent counts as absent.
+            let absent = match e.current_context() {
+                redis_interface::errors::RedisError::NotFound => true,
+                redis_interface::errors::RedisError::GetFailed => {
+                    matches!(redis.key_exists(&redis_key).await, Ok(false))
+                }
+                _ => false,
+            };
+            if absent {
+                ScoringContext::Absent
+            } else {
+                ScoringContext::Unreadable(e.to_string())
+            }
+        }
+    };
+    ScoringContextRead { redis_key, context }
 }
 
 pub async fn check_and_update_gateway_score(
@@ -643,82 +791,111 @@ pub async fn check_and_update_gateway_score(
     analytics_route: crate::analytics::AnalyticsRoute,
     score_snapshot_flow: crate::analytics::AnalyticsFlowContext,
     redis_comp_config: Option<RedisCompressionConfigCombined>,
+    gateway_scoring_data: Option<GatewayScoringData>,
+    lock_ttl_after_success: Option<i64>,
 ) -> () {
-    // Get gateway scoring type
-    let gateway_scoring_type =
-        get_gateway_scoring_type(txn_detail.clone(), txn_card_info.clone(), enforce_failure).await;
-
     let gateway_in_string = txn_detail.gateway.clone().unwrap_or_default();
-
-    // Create update score lock key
-    let update_score_lock_key = update_gateway_score_lock(
-        gateway_scoring_type.clone(),
-        txn_detail.txnUuid.clone(), // This is Maybe type in haskell and here it is not Option
-        gateway_in_string,          // Convert Option to String
-    );
-
-    let lock_key_ttl = findByNameFromRedis(UpdateGatewayScoreLockFlagTtl.get_key())
-        .await
-        .unwrap_or(300);
-
-    let should_compute_gw_score = check_and_send_should_update_gateway_score(
-        update_score_lock_key,
-        lock_key_ttl,
+    let (gateway_scoring_type, should_compute_gw_score) = take_score_lock(
+        &txn_detail,
+        &txn_card_info,
+        enforce_failure,
         redis_comp_config.clone(),
+        lock_ttl_after_success,
     )
     .await;
 
-    // Check if feature is enabled for merchant
-    let feature_enabled = is_feature_enabled(
-        UpdateScoreLockFeatureEnabledMerchant.get_key(),
-        get_m_id(txn_detail.merchantId.clone()),
-        "kv_redis".to_string(),
-    )
-    .await;
-
-    // Logging and score update logic
-    if feature_enabled {
-        if should_compute_gw_score {
-            logger::debug!(
-                action = "UPDATE_GATEWAY_SCORE_LOCK",
-                tag = "UPDATE_GATEWAY_SCORE_LOCK",
-                "Updating Gateway Score in {} flow with status as {:?} and scoring type as {:?}",
-                log_message,
-                txn_detail.status,
-                gateway_scoring_type
-            );
-            update_gateway_score(
-                gateway_scoring_type.clone(),
-                txn_detail.clone(),
-                txn_card_info.clone(),
-                gateway_reference_id.clone(),
-                txn_latency.clone(),
-                analytics_route,
-                score_snapshot_flow,
-                redis_comp_config.clone(),
-            )
-            .await;
-        }
-    } else {
+    // Every merchant is locked: only the first update of a kind, per payment and gateway, scores.
+    if should_compute_gw_score {
         logger::debug!(
-            action = "GW_SCORE_LOCK_FEATURE_NOT_ENABLED",
-            tag = "GW_SCORE_LOCK_FEATURE_NOT_ENABLED",
+            action = "UPDATE_GATEWAY_SCORE_LOCK",
+            tag = "UPDATE_GATEWAY_SCORE_LOCK",
             "Updating Gateway Score in {} flow with status as {:?} and scoring type as {:?}",
             log_message,
             txn_detail.status,
             gateway_scoring_type
         );
         update_gateway_score(
-            gateway_scoring_type.clone(),
+            gateway_scoring_type,
             txn_detail,
-            txn_card_info.clone(),
-            gateway_reference_id.clone(),
-            txn_latency.clone(),
+            txn_card_info,
+            gateway_reference_id,
+            txn_latency,
             analytics_route,
             score_snapshot_flow,
             redis_comp_config,
+            gateway_scoring_data,
         )
         .await;
+    } else {
+        logger::info!(
+            action = "UPDATE_GATEWAY_SCORE_DUPLICATE_SKIP",
+            tag = "UPDATE_GATEWAY_SCORE_DUPLICATE_SKIP",
+            "Skipping a repeated {:?} update in {} flow for payment_id={} gateway={}",
+            gateway_scoring_type,
+            log_message,
+            txn_detail.txnUuid,
+            gateway_in_string,
+        );
+    }
+}
+
+/// Takes the score lock for this update's kind, payment and gateway; `false` when an earlier update took it.
+async fn take_score_lock(
+    txn_detail: &TxnDetail,
+    txn_card_info: &TxnCardInfo,
+    enforce_failure: bool,
+    redis_comp_config: Option<RedisCompressionConfigCombined>,
+    lock_ttl_after_success: Option<i64>,
+) -> (GatewayScoringType, bool) {
+    let gateway_scoring_type =
+        get_gateway_scoring_type(txn_detail.clone(), txn_card_info.clone(), enforce_failure).await;
+    let merchant_id = get_m_id(txn_detail.merchantId.clone());
+    let update_score_lock_key = update_gateway_score_lock(
+        gateway_scoring_type.clone(),
+        &merchant_id,
+        &txn_detail.txnUuid,
+        &txn_detail.gateway.clone().unwrap_or_default(),
+    );
+    // The lock lasts as long as the context, so a repeat is dropped for as long as it could score:
+    // the full TTL, or the shorter one the caller has already cut a succeeded payment's context to.
+    let full_ttl =
+        crate::decider::gatewaydecider::flow_new::scoring_data_ttl_secs(&merchant_id).await;
+    let lock_key_ttl = lock_ttl_after_success.map_or(full_ttl, |ttl| ttl.min(full_ttl));
+    let taken = check_and_send_should_update_gateway_score(
+        update_score_lock_key,
+        lock_key_ttl,
+        redis_comp_config,
+    )
+    .await;
+    (gateway_scoring_type, taken)
+}
+
+/// Cuts a succeeded payment's context to `scoring_data.after_success_ttl_secs`, keeping a TTL
+/// already shorter, and returns the TTL its success lock should take. None, so the lock keeps the
+/// full TTL, when the setting is off or the context could not be cut: the lock must not lapse
+/// while the context can still score a repeat.
+async fn expire_context_after_success(
+    context_key: &str,
+    merchant_id: &str,
+    payment_id: &str,
+) -> Option<i64> {
+    let app_state = get_tenant_app_state().await;
+    let ttl = app_state.config.scoring_data.after_success_ttl_secs()?;
+    match app_state.redis_conn.shorten_expiry(context_key, ttl).await {
+        Ok(_) => Some(ttl),
+        Err(error) => {
+            // The context keeps its full TTL, so this costs memory, not correctness.
+            logger::warn!(
+                action = "SCORING_DATA_EXPIRE_AFTER_SUCCESS_FAILED",
+                tag = "SCORING_DATA_EXPIRE_AFTER_SUCCESS_FAILED",
+                merchant_id = %merchant_id,
+                payment_id = %payment_id,
+                error = ?error,
+                "Could not shorten a succeeded payment's scoring context {}",
+                context_key,
+            );
+            None
+        }
     }
 }
 
@@ -732,13 +909,18 @@ pub async fn update_gateway_score(
     analytics_route: crate::analytics::AnalyticsRoute,
     score_snapshot_flow: crate::analytics::AnalyticsFlowContext,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
+    gateway_scoring_data: Option<GatewayScoringData>,
 ) -> () {
-    let mer_acc: MerchantAccount =
-        MA::load_merchant_by_merchant_id(MID::merchant_id_to_text(txn_detail.clone().merchantId))
-            .await
-            .expect("Merchant account not found");
-
-    //let mer_acc =
+    let merchant_id = MID::merchant_id_to_text(txn_detail.clone().merchantId);
+    let Some(mer_acc) = MA::load_merchant_by_merchant_id(merchant_id.clone()).await else {
+        // Unknown merchant, or the lookup failed: there is no score to update.
+        logger::error!(
+            action = "update_gateway_score",
+            merchant_id = %merchant_id,
+            "Skipping gateway score update: merchant account not found"
+        );
+        return;
+    };
     let routing_approach = get_routing_approach(txn_detail.clone());
     logger::debug!(
         action = "routing_approach_value",
@@ -747,10 +929,10 @@ pub async fn update_gateway_score(
         routing_approach
     );
 
-    let m_source_object = if txn_card_info.paymentMethodType == UPI {
+    let m_source_object = if txn_card_info.instrument.is(PaymentMethod::Upi) {
         txn_detail.sourceObject.clone()
     } else {
-        Some(txn_card_info.paymentMethod.clone())
+        Some(txn_card_info.instrument.method_type_code().into_owned())
     };
 
     let should_update_gateway_score = if gateway_scoring_type.clone() == GST::PenaliseSrv3 {
@@ -777,7 +959,7 @@ pub async fn update_gateway_score(
     };
 
     let should_update_explore_txn = if Cutover::is_feature_enabled(
-        DC::EnableExploreAndExploitOnSrv3(txn_card_info.clone().paymentMethodType.to_string())
+        DC::EnableExploreAndExploitOnSrv3(txn_card_info.instrument.method_code().to_string())
             .get_key(),
         MID::merchant_id_to_text(txn_detail.clone().merchantId),
         C::kvRedis(),
@@ -789,36 +971,33 @@ pub async fn update_gateway_score(
         true
     };
 
-    let redis_key = format!("{}{}", C::GATEWAY_SCORING_DATA, txn_detail.clone().txnUuid);
-    let app_state = get_tenant_app_state().await;
+    // The context the caller read; the legacy `/update-score` passes none, so it is read here.
+    let gateway_scoring_data = match gateway_scoring_data {
+        Some(data) => Some(data),
+        None => {
+            let redis_key = scoring_data_redis_key(&merchant_id, &txn_detail.txnUuid).await;
+            get_tenant_app_state()
+                .await
+                .redis_conn
+                .get_key::<StoredGatewayScoringData>(&redis_key, "GatewayScoringData")
+                .await
+                .ok()
+                .map(GatewayScoringData::from)
+        }
+    };
 
     let redis_gateway_score_data_initial: Option<GatewayScoringData> =
         if should_update_srv3_gateway_score
             && should_isolate_srv3_producer
             && should_update_explore_txn
         {
-            let mb_gateway_scoring_data: Option<GatewayScoringData> = app_state
-                .redis_conn
-                .get_key(&redis_key, "GatewayScoringData")
-                .await
-                .ok();
-            mb_gateway_scoring_data
+            gateway_scoring_data.clone()
         } else {
             None
         };
 
     let mb_gateway_scoring_data: Option<GatewayScoringData> = if should_update_gateway_score {
-        match redis_gateway_score_data_initial {
-            None => {
-                let redis_data: Option<GatewayScoringData> = app_state
-                    .redis_conn
-                    .get_key(&redis_key, "GatewayScoringData")
-                    .await
-                    .ok();
-                redis_data
-            }
-            Some(_) => redis_gateway_score_data_initial,
-        }
+        redis_gateway_score_data_initial.or_else(|| gateway_scoring_data.clone())
     } else {
         None
     };
@@ -826,7 +1005,7 @@ pub async fn update_gateway_score(
     let m_metric_entry: Option<MetricEntry> = match mb_gateway_scoring_data.clone() {
         None => {
             let merchant_id_str = MID::merchant_id_to_text(txn_detail.clone().merchantId);
-            let pmt_str = txn_card_info.paymentMethodType.to_string();
+            let pmt_str = txn_card_info.instrument.method_code().to_string();
             let txn_obj_type_str = txn_detail
                 .txnObjectType
                 .clone()
@@ -841,12 +1020,13 @@ pub async fn update_gateway_score(
                 card_type_str,
                 false,
                 None,
+                txn_card_info.instrument.is(PaymentMethod::Card),
             )
             .await
         }
         Some(gateway_scoring_data) => {
             let merchant_id_str = MID::merchant_id_to_text(txn_detail.clone().merchantId);
-            let pmt_str = txn_card_info.paymentMethodType.to_string();
+            let pmt_str = txn_card_info.instrument.method_code().to_string();
             let txn_obj_type_str = txn_detail
                 .txnObjectType
                 .clone()
@@ -861,11 +1041,15 @@ pub async fn update_gateway_score(
                 card_type_str,
                 gateway_scoring_data.isGriEnabledForElimination,
                 gateway_scoring_data.gatewayReferenceId,
+                txn_card_info.instrument.is(PaymentMethod::Card),
             )
             .await
         }
-    };
+    }
+    // A failed read counts as absent.
+    .unwrap_or_default();
 
+    // Only the legacy `/update-score` checks the payment's age; the context's TTL bounds the rest.
     let is_update_within_window = is_update_within_latency_window(
         txn_detail.clone(),
         txn_card_info.clone(),
@@ -873,6 +1057,7 @@ pub async fn update_gateway_score(
         mer_acc.clone(),
         txn_latency.clone(),
         m_metric_entry.clone(),
+        analytics_route != crate::analytics::AnalyticsRoute::UpdateGatewayScore,
     )
     .await;
 
@@ -882,43 +1067,40 @@ pub async fn update_gateway_score(
         && is_update_within_window;
     if !should_record_srv3_post_update {
         if let Some(metric_entry) = m_metric_entry.clone() {
-            crate::analytics::DomainAnalyticsEvent::record_score_snapshot(
-                score_snapshot_flow,
-                Some(MID::merchant_id_to_text(txn_detail.clone().merchantId)),
-                Some(txn_card_info.paymentMethodType.to_string()),
-                Some(m_source_object.clone().unwrap_or_default()),
-                txn_card_info
-                    .cardSwitchProvider
-                    .as_ref()
-                    .map(|provider| provider.peek().to_string()),
-                txn_card_info.card_isin.clone(),
-                Some(txn_detail.currency.to_string()),
-                txn_detail
+            crate::analytics::DomainAnalyticsEvent {
+                merchant_id: Some(MID::merchant_id_to_text(txn_detail.clone().merchantId)),
+                payment_method_type: Some(txn_card_info.instrument.method_type_code().into_owned()),
+                payment_method: Some(txn_card_info.instrument.method_code().to_string()),
+                card_network: txn_card_info.cardSwitchProvider.clone(),
+                card_is_in: txn_card_info.card_isin.clone(),
+                currency: Some(txn_detail.currency.to_string()),
+                country: txn_detail
                     .country
                     .as_ref()
                     .map(|country| country.to_string()),
-                txn_card_info
+                auth_type: txn_card_info
                     .authType
                     .as_ref()
                     .map(|auth_type| auth_type.to_string()),
-                txn_detail.gateway.clone().or(gateway_reference_id.clone()),
-                Some(metric_entry.success_rate.into()),
-                Some(metric_entry.sigma_factor.into()),
-                Some(metric_entry.average_latency.into()),
-                Some(metric_entry.tp99_latency.into()),
-                Some(metric_entry.n_value as i64),
-                analytics_route,
-                serialize_gateway_score_analytics_details(
+                gateway: txn_detail.gateway.clone().or(gateway_reference_id.clone()),
+                score_value: Some(metric_entry.success_rate.into()),
+                sigma_factor: Some(metric_entry.sigma_factor.into()),
+                average_latency: Some(metric_entry.average_latency.into()),
+                tp99_latency: Some(metric_entry.tp99_latency.into()),
+                transaction_count: Some(metric_entry.n_value as i64),
+                details: serialize_gateway_score_analytics_details(
                     &routing_approach,
                     &gateway_scoring_type,
                     "Gateway score updated successfully",
                 ),
-                Some(txn_detail.txnUuid.clone()),
-                None,
-                None,
-                None,
-                Some("score_updated".to_string()),
-            );
+                payment_id: Some(txn_detail.txnUuid.clone()),
+                event_stage: Some("score_updated".to_string()),
+                ..crate::analytics::DomainAnalyticsEvent::score_snapshot(
+                    score_snapshot_flow,
+                    analytics_route,
+                )
+            }
+            .emit();
         }
     }
 
@@ -930,12 +1112,7 @@ pub async fn update_gateway_score(
             gateway_scoring_type,
             txn_detail.status
         );
-        let app_state = get_tenant_app_state().await;
-        let mb_gateway_scoring_data: Option<GatewayScoringData> = app_state
-            .redis_conn
-            .get_key(&redis_key, "GatewayScoringData")
-            .await
-            .ok();
+        let mb_gateway_scoring_data: Option<GatewayScoringData> = gateway_scoring_data.clone();
         GSSV3::flow::update_sr_v3_score(
             gateway_scoring_type.clone(),
             txn_detail.clone(),
@@ -950,13 +1127,10 @@ pub async fn update_gateway_score(
             let gateway_name = txn_detail.gateway.clone().unwrap_or_default();
             if !gateway_name.is_empty() {
                 let merchant_id = MID::merchant_id_to_text(txn_detail.clone().merchantId);
-                let pmt_str = txn_card_info.paymentMethodType.to_string();
+                let pmt_str = txn_card_info.instrument.method_code().to_string();
                 let pm_str = m_source_object.clone().unwrap_or_default();
                 let sr_routing_dimensions = SrRoutingDimensions {
-                    card_network: txn_card_info
-                        .cardSwitchProvider
-                        .as_ref()
-                        .map(|s| s.peek().to_string()),
+                    card_network: txn_card_info.cardSwitchProvider.clone(),
                     card_isin: txn_card_info.card_isin.clone(),
                     currency: Some(txn_detail.currency.to_string()),
                     country: txn_detail.country.as_ref().map(|c| c.to_string()),
@@ -995,41 +1169,42 @@ pub async fn update_gateway_score(
                 )
                 .await;
 
+                // A snapshot is recorded only for a score Redis returned.
                 if let Some(redis_key) = redis_key_map.get(&gateway_name) {
-                    let score_value =
+                    if let Ok(score_value) =
                         crate::decider::gatewaydecider::gw_scoring::get_score_from_redis(
                             bucket_size,
                             redis_key,
                         )
-                        .await;
-                    crate::analytics::DomainAnalyticsEvent::record_score_snapshot(
-                        score_snapshot_flow,
-                        Some(merchant_id),
-                        Some(pmt_str),
-                        Some(pm_str),
-                        sr_routing_dimensions.card_network.clone(),
-                        sr_routing_dimensions.card_isin.clone(),
-                        sr_routing_dimensions.currency.clone(),
-                        sr_routing_dimensions.country.clone(),
-                        sr_routing_dimensions.auth_type.clone(),
-                        Some(gateway_name),
-                        Some(score_value),
-                        None,
-                        None,
-                        None,
-                        Some(bucket_size as i64),
-                        analytics_route,
-                        serialize_gateway_score_analytics_details(
-                            &routing_approach,
-                            &gateway_scoring_type,
-                            "Gateway score snapshot derived from sr_v3 redis score",
-                        ),
-                        Some(txn_detail.txnUuid.clone()),
-                        None,
-                        None,
-                        None,
-                        Some("score_updated".to_string()),
-                    );
+                        .await
+                    {
+                        crate::analytics::DomainAnalyticsEvent {
+                            merchant_id: Some(merchant_id),
+                            // Analytics columns in Hyperswitch's meaning: type, then category.
+                            payment_method_type: Some(pm_str),
+                            payment_method: Some(pmt_str),
+                            card_network: sr_routing_dimensions.card_network.clone(),
+                            card_is_in: sr_routing_dimensions.card_isin.clone(),
+                            currency: sr_routing_dimensions.currency.clone(),
+                            country: sr_routing_dimensions.country.clone(),
+                            auth_type: sr_routing_dimensions.auth_type.clone(),
+                            gateway: Some(gateway_name),
+                            score_value: Some(score_value),
+                            transaction_count: Some(bucket_size as i64),
+                            details: serialize_gateway_score_analytics_details(
+                                &routing_approach,
+                                &gateway_scoring_type,
+                                "Gateway score snapshot derived from sr_v3 redis score",
+                            ),
+                            payment_id: Some(txn_detail.txnUuid.clone()),
+                            event_stage: Some("score_updated".to_string()),
+                            ..crate::analytics::DomainAnalyticsEvent::score_snapshot(
+                                score_snapshot_flow,
+                                analytics_route,
+                            )
+                        }
+                        .emit();
+                    }
                 }
             }
         }
@@ -1038,18 +1213,7 @@ pub async fn update_gateway_score(
     if should_update_gateway_score && is_update_within_window {
         let mer_acc_p_id: ETM::id::MerchantPId = mer_acc.id;
         let m_pf_mc_config = MerchantConfig::getMerchantConfigEntityLevelLookupConfig().await;
-        let mb_gateway_scoring_data = match mb_gateway_scoring_data {
-            None => {
-                let app_state = get_tenant_app_state().await;
-                let redis_data: Option<GatewayScoringData> = app_state
-                    .redis_conn
-                    .get_key(&redis_key, "GatewayScoringData")
-                    .await
-                    .ok();
-                redis_data
-            }
-            Some(_) => mb_gateway_scoring_data,
-        };
+        let mb_gateway_scoring_data = mb_gateway_scoring_data.or(gateway_scoring_data);
         logger::debug!(tag = "GatewayScoringData", "{:?}", mb_gateway_scoring_data);
         match mb_gateway_scoring_data {
             None => {
@@ -1162,7 +1326,11 @@ pub fn isRoutingApproachInSRV2(maybe_text: Option<String>) -> bool {
 // chosen gateway's score never moves on success or failure.
 pub fn is_routing_approach_in_srv3(maybe_text: Option<String>) -> bool {
     match maybe_text {
-        Some(text) => text.contains("V3") || text.contains("MULTI_OBJECTIVE"),
+        Some(text) => {
+            text.contains("V3")
+                || text.contains("MULTI_OBJECTIVE")
+                || text.contains("PREFERRED_CONNECTOR")
+        }
         None => false,
     }
 }
@@ -1176,12 +1344,17 @@ pub fn is_routing_approach_in_srv3(maybe_text: Option<String>) -> bool {
 // cost-routed outcomes are excluded from scoring whenever explore/exploit is enabled.
 pub fn is_routing_approach_in_explore(maybe_text: Option<String>) -> bool {
     match maybe_text {
-        Some(text) => text.contains("HEDGING") || text.contains("MULTI_OBJECTIVE"),
+        Some(text) => {
+            text.contains("HEDGING")
+                || text.contains("MULTI_OBJECTIVE")
+                || text.contains("PREFERRED_CONNECTOR")
+        }
         None => false,
     }
 }
 
 // Original Haskell function: isUpdateWithinLatencyWindow
+/// Whether an update may change scores: connector latency (if on) and, optionally, payment age.
 pub async fn is_update_within_latency_window(
     txn_detail: TxnDetail,
     txn_card_info: TxnCardInfo,
@@ -1189,6 +1362,7 @@ pub async fn is_update_within_latency_window(
     mer_acc: MerchantAccount,
     txn_latency: Option<TransactionLatency>,
     m_metric_entry: Option<MetricEntry>,
+    check_update_age: bool,
 ) -> bool {
     match gateway_scoring_type {
         GatewayScoringType::Penalise => true,
@@ -1209,10 +1383,10 @@ pub async fn is_update_within_latency_window(
                         .unwrap_or(C::defaultGatewayScoreLatencyCheckInMins());
                 let gw_wise_latency_threshold = get_gateway_wise_latency(
                     &default_gw_latency_check_in_mins(),
-                    &txn_card_info.paymentMethodType.to_string(),
+                    &txn_card_info.instrument.method_code(),
                     &GU::get_payment_method(
-                        txn_card_info.paymentMethodType.to_string(),
-                        txn_card_info.paymentMethod.clone(),
+                        txn_card_info.instrument.method_code().to_string(),
+                        txn_card_info.instrument.method_type_code().into_owned(),
                         txn_detail.sourceObject.clone().unwrap_or_default(),
                     ),
                     &txn_detail.gateway.clone().unwrap_or_default(), // Convert Option to String
@@ -1224,23 +1398,29 @@ pub async fn is_update_within_latency_window(
                     gw_wise_latency_threshold
                 );
 
-                // check if the transaction latency calculated by orchestration is within the configured threshold
-                let is_gw_latency_within_threshold = isGwLatencyWithinConfiguredThreshold(
-                    txn_latency.and_then(|m| m.gateway_latency),
-                    GatewaySuccessRateBasedRoutingInput::from_str(
-                        &mer_acc.gatewaySuccessRateBasedDeciderInput,
-                    )
-                    .ok()
-                    .and_then(|m| m.txnLatency.and_then(|l| l.gatewayLatency)),
-                );
+                // Connector latency counts against the merchant's limit only when the flag is on.
+                let is_gw_latency_within_threshold =
+                    !is_latency_threshold_enabled(get_m_id(txn_detail.merchantId.clone())).await
+                        || isGwLatencyWithinConfiguredThreshold(
+                            txn_latency.and_then(|m| m.gateway_latency),
+                            GatewaySuccessRateBasedRoutingInput::from_str(
+                                &mer_acc.gatewaySuccessRateBasedDeciderInput,
+                            )
+                            .ok()
+                            .and_then(|m| m.txnLatency.and_then(|l| l.gatewayLatency)),
+                        );
+                // Without the age check, the scoring context's TTL is the only time limit.
+                if !check_update_age {
+                    return is_gw_latency_within_threshold;
+                }
                 // Cutover::findByNameFromRedis(C.gatewayScoreLatencyCheckInMins)
                 //     .await
                 //     .unwrap_or(C.defaultGatewayScoreLatencyCheckInMins);
                 let _merchant_id = MID::merchant_id_to_text(txn_detail.merchantId.clone());
-                let pmt = txn_card_info.paymentMethodType;
+                let pmt = txn_card_info.instrument.method_code().to_string();
                 let _pm = GU::get_payment_method(
                     pmt,
-                    txn_card_info.paymentMethod,
+                    txn_card_info.instrument.method_type_code().into_owned(),
                     txn_detail.sourceObject.clone().unwrap_or_default(),
                 );
 
@@ -1269,7 +1449,7 @@ pub async fn is_update_within_latency_window(
 
 async fn checkExemptIfMandateTxn(txn_detail: &TxnDetail, txn_card_info: &TxnCardInfo) -> bool {
     let is_recurring = isRecurringTxn(txn_detail.txnObjectType.clone());
-    let is_nb_pmt = txn_card_info.paymentMethodType == (NB);
+    let is_nb_pmt = txn_card_info.instrument.is(PaymentMethod::NetBanking);
     let is_penny_reg_txn = isPennyMandateRegTxn(txn_detail.clone());
     is_recurring || (is_nb_pmt && is_penny_reg_txn)
 }
@@ -1538,3 +1718,47 @@ mod tests {
 }
 
 // Helper function to filter by gateway only
+
+#[cfg(test)]
+mod preferred_connector_feedback_tests {
+    use super::{is_routing_approach_in_explore, is_routing_approach_in_srv3};
+
+    #[test]
+    fn preferred_connector_pins_keep_training_scores_during_downtime() {
+        for suffix in [
+            "ROUTING",
+            "ALL_DOWNTIME_ROUTING",
+            "DOWNTIME_ROUTING",
+            "GLOBAL_DOWNTIME_ROUTING",
+        ] {
+            let label = format!("PREFERRED_CONNECTOR_{suffix}");
+            assert!(is_routing_approach_in_srv3(Some(label.clone())));
+            assert!(is_routing_approach_in_explore(Some(label)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod final_success_tests {
+    use super::{is_final_success, txn_failure_states, txn_success_states, TS};
+
+    // Every authorised success ends the payment; COD and to-be-charged come before authorisation.
+    #[test]
+    fn only_authorised_successes_end_the_payment() {
+        for status in txn_success_states() {
+            let expected = !matches!(status, TS::CODInitiated | TS::ToBeCharged);
+            assert_eq!(is_final_success(&status), expected, "{status:?}");
+        }
+    }
+
+    // A failure or a pending payment can still be retried or resolved, so it keeps its context.
+    #[test]
+    fn failures_and_pending_payments_do_not_end_it() {
+        for status in txn_failure_states()
+            .into_iter()
+            .chain([TS::PendingVBV, TS::Started])
+        {
+            assert!(!is_final_success(&status), "{status:?}");
+        }
+    }
+}

@@ -7,21 +7,33 @@ on:
       - edited
       - synchronize
 
+  # The merge queue requires this check too. There the PR title is the queued commit's first line.
+  merge_group:
+    types:
+      - checks_requested
+
 jobs:
   typos:
     name: Spell check PR title
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Store PR title in a file
         shell: bash
         env:
           TITLE: ${{ github.event.pull_request.title }}
-        run: echo $TITLE > pr_title.txt
+          COMMIT_MESSAGE: ${{ github.event.merge_group.head_commit.message }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then TITLE="${COMMIT_MESSAGE%%$'\n'*}"; fi
+          echo "$TITLE" > pr_title.txt
 
       - name: Spell check
-        uses: crate-ci/typos@v1
+        uses: crate-ci/typos@v1.53.0
         with:
           files: ./pr_title.txt

@@ -58,7 +58,9 @@ use crate::types::merchant::id as Merchant;
 
 use crate::merchant_config_util as MCU;
 
-use crate::decider::gatewaydecider::types::{GatewayScoringData, ScoreKeyType};
+use crate::decider::gatewaydecider::types::{
+    EliminationV2Inputs, GatewayScoringData, ScoreKeyType,
+};
 
 use crate::utils as CUTILS;
 
@@ -796,10 +798,18 @@ pub async fn eliminationV2RewardFactor(
     is_gri_enabled_for_elimination: bool,
     gateway_reference_id: Option<String>,
 ) -> Option<f64> {
-    let merch_acc: MerchantAccount =
+    let Some(merch_acc) =
         MA::load_merchant_by_merchant_id(MID::merchant_id_to_text(txn_detail.clone().merchantId))
             .await
-            .expect("Merchant account not found");
+    else {
+        // No merchant, no reward factor: callers fall back to the failure-key score.
+        logger::error!(
+            action = "eliminationV2RewardFactor",
+            merchant_id = merchant_id,
+            "No reward factor: merchant account not found"
+        );
+        return None;
+    };
 
     let error_tag = "Gateway Decider Input Decode Error";
     let m_gateway_success_rate_merchant_input =
@@ -820,33 +830,44 @@ pub async fn eliminationV2RewardFactor(
         is_gri_enabled_for_elimination,
         gateway_reference_id.clone(),
     )
-    .await;
+    .await
+    // A failed read counts as not found.
+    .unwrap_or_default();
 
     match sr1_and_sr2_and_n {
-        Some((sr1, sr2, n, n_, m_pmt, m_pm, m_txn_object_type, source)) => {
+        Some(EliminationV2Inputs {
+            sr1,
+            sr2,
+            n,
+            n_prime,
+            payment_method_type,
+            payment_method,
+            txn_object_type,
+            source,
+        }) => {
             logger::info!(
                     "CALCULATING_ALPHA:SR1_SR2_N_PMT_PM_TXNOBJECTTYPE_CONFIGSOURCE {} {} {} {:?} {} {} {} {:?}",
                     sr1,
                     sr2,
                     n,
-                    n_,
-                    m_pmt.unwrap_or_else(|| "Nothing".to_string()),
-                    m_pm.unwrap_or_else(|| "Nothing".to_string()),
-                    m_txn_object_type.unwrap_or_else(|| "Nothing".to_string()),
+                    n_prime,
+                    payment_method_type.as_deref().unwrap_or("Nothing"),
+                    payment_method.as_deref().unwrap_or("Nothing"),
+                    txn_object_type.as_deref().unwrap_or("Nothing"),
                     source,
                 );
+            let alpha = calculate_alpha(sr1, sr2, n, n_prime);
             logger::info!(
                 action = "calculateAlpha",
                 tag = "ALPHA_VALUE",
-                alpha_value = calculate_alpha(sr1, sr2, n, n_),
+                alpha_value = alpha,
             );
-
-            Some(calculate_alpha(sr1, sr2, n, n_))
+            Some(alpha)
         }
         None => {
             logger::info!("ELIMINATION_V2_VALUES_NOT_FOUND:ALPHA:PMT_PM_TXNOBJECTTYPE_SOURCEOBJECT {:?} {:?} {:?} {:?}",
-                    txn_card_info.paymentMethodType,
-                    if txn_card_info.paymentMethod.is_empty() { "Nothing".to_string() } else { txn_card_info.paymentMethod.clone() },
+                    txn_card_info.instrument.method_code(),
+                    if txn_card_info.instrument.method_type_code().is_empty() { "Nothing".to_string() } else { txn_card_info.instrument.method_type_code().into_owned() },
                     txn_detail.txnObjectType,
                     txn_detail.sourceObject.as_ref().map_or_else(|| "Nothing".to_string(), |s| s.clone()),
                 );

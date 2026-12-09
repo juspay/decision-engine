@@ -1,6 +1,7 @@
 use super::arms;
 use super::config::{self, AbTestConfig};
-use super::outcome::{self, ExperimentAssignment};
+use super::guardrail;
+use super::outcome::{CostOutcome, ExperimentAssignment};
 use crate::analytics::{serialize_details, AnalyticsFlowContext, ApiFlow, FlowType};
 use crate::decider::gatewaydecider::types::DomainDeciderRequestForApiCallV2;
 use crate::euclid::types::ExperimentEndpoint;
@@ -12,23 +13,33 @@ pub enum AbTestIntercept {
     Disabled,
     /// Run SR routing with this arm's SR layer; the decision is attributed to `experiment`'s arm.
     SrArm {
-        /// SR overrides (hedging / elimination / margin / multi-objective / autopilot). `None`
-        /// when the served arm has no SR layer, which routes with the live SR config.
-        sr_config_override: Option<crate::euclid::types::SrConfigOverride>,
+        /// Keep the served layers until routing completes so the A/B event records the
+        /// selected gateway alongside the same rule and SR configuration used to route it.
+        projection: arms::ArmProjection,
         experiment: ExperimentAssignment,
     },
 }
 
-/// Emit a routing-time `RoutingEvaluateAbTest` event so the rule-based Decision Audit
-/// shows the actual decision details (arm, endpoint, layers, gateway) rather than just the
-/// thin outcome event emitted later by outcome::emit_if_in_flight.
-pub fn emit_routing_event(
+/// Emit a routing-time `RoutingEvaluateAbTest` event: the decision the experiment results
+/// attribute to the arm (arm, endpoint, layers, gateway, cost and amount). The payment's outcome
+/// is joined to it later from the score updates reported for the same payment. The payment is
+/// recorded for the guardrail before this returns, so its feedback finds it however soon it comes.
+pub async fn emit_routing_event(
     payment_id: &str,
     merchant_id: &str,
     assignment: &ExperimentAssignment,
     projection: &arms::ArmProjection,
     gateway: Option<&str>,
+    cost: &CostOutcome,
+    amount: Option<f64>,
 ) {
+    guardrail::record_routed(
+        merchant_id,
+        &assignment.experiment_id,
+        &assignment.side,
+        payment_id,
+    )
+    .await;
     let variant_arm = assignment.side.as_str();
     let arm_label = match (&projection.rule_algorithm_id, &projection.sr) {
         (Some(rule), Some(_)) => format!("{rule}+sr_routing"),
@@ -44,20 +55,24 @@ pub fn emit_routing_event(
         "sr_config": projection.sr,
         "preview_kind": "routing_evaluate_ab_test",
         "routing_source": "real_payment_intercept",
+        "cost_saved_bps": cost.cost_saved_bps,
+        "chosen_cost_bps": cost.chosen_cost_bps,
+        "margin": cost.margin,
+        "amount": amount,
     }));
 
-    crate::analytics::DomainAnalyticsEvent::record_rule_evaluation_preview(
-        AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, FlowType::RoutingEvaluateAbTest),
-        Some(merchant_id.to_string()),
-        Some(payment_id.to_string()),
-        gateway.map(str::to_string),
-        Some(format!("ab_test_{variant_arm}_{arm_label}")),
-        Some("ab_test_decision".to_string()),
+    crate::analytics::DomainAnalyticsEvent {
+        merchant_id: Some(merchant_id.to_string()),
+        payment_id: Some(payment_id.to_string()),
+        gateway: gateway.map(str::to_string),
+        rule_name: Some(format!("ab_test_{variant_arm}_{arm_label}")),
+        status: Some("ab_test_decision".to_string()),
         details,
-        None,
-        None,
-        None,
-    );
+        ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
+            AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, FlowType::RoutingEvaluateAbTest),
+        )
+    }
+    .emit();
 }
 
 /// Whether the arm served on `/routing/hybrid` for this payment has an SR layer, when an active
@@ -129,26 +144,10 @@ pub async fn intercept(
         return AbTestIntercept::Disabled;
     }
 
-    // SR layer (or none): the gateway is unknown until the decider runs, so the routing event
-    // carries no gateway and the decided gateway is backfilled by `record_cost_outcome`.
-    emit_routing_event(
-        payment_id,
-        &dreq.merchant_id,
-        &assignment,
-        &plan.projection,
-        None,
-    );
-    outcome::store_inflight(
-        payment_id,
-        &assignment,
-        None,
-        false,
-        Some(dreq.payment_info.amount),
-    )
-    .await;
-
+    // The caller emits the routing event after the decider returns, when the selected gateway
+    // and its cost are known.
     AbTestIntercept::SrArm {
-        sr_config_override: plan.projection.sr,
+        projection: plan.projection,
         experiment: assignment,
     }
 }

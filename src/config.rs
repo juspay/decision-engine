@@ -49,8 +49,6 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub debit_routing_config: network_decider::types::DebitRoutingConfig,
     pub compression_filepath: Option<CompressionFilepath>,
-    #[serde(default = "default_true")]
-    pub api_key_auth_enabled: bool,
     pub user_auth: UserAuthConfig,
     pub admin_secret: AdminSecretConfig,
     #[serde(default)]
@@ -67,29 +65,109 @@ pub struct GlobalConfig {
     pub volume_commitment: VolumeCommitmentConfig,
     #[serde(default)]
     pub sr_auto_calibration: SrAutoCalibrationConfig,
+    /// `[hyperswitch_service]`, read as `[card_info_service]` too, its earlier name.
+    #[serde(default, alias = "card_info_service")]
+    pub hyperswitch_service: HyperswitchServiceConfig,
+    /// Scoring-context TTL settings; defaults apply when the section is missing.
     #[serde(default)]
-    pub card_info_service: CardInfoServiceConfig,
+    pub scoring_data: ScoringDataConfig,
+    /// A/B experiment settings; defaults apply when the section is missing.
+    #[serde(default)]
+    pub ab_test: AbTestSettings,
 }
 
-/// Configuration for the external Hyperswitch cards-info API used to enrich a payment's
-/// card attributes from its BIN (see the BIN-enrichment step in `flow_new`).
+/// `[ab_test]`: Redis retention of the A/B guardrail's state.
 #[derive(Clone, serde::Deserialize, Debug)]
 #[serde(default)]
-pub struct CardInfoServiceConfig {
+pub struct AbTestSettings {
+    /// How long an experiment's guardrail keys (its routed payments and outcome counts) are kept
+    /// after their last write; each write resets it.
+    pub guardrail_keys_ttl_secs: i64,
+}
+
+// 30 days when the config leaves it out.
+impl Default for AbTestSettings {
+    fn default() -> Self {
+        Self {
+            guardrail_keys_ttl_secs: 30 * 24 * 60 * 60,
+        }
+    }
+}
+
+/// `[scoring_data]`: the default and max TTL of the scoring context `/decide` stores in Redis, and
+/// how long it is kept once the payment succeeds.
+#[derive(Clone, serde::Deserialize, Debug)]
+#[serde(default)]
+pub struct ScoringDataConfig {
+    pub default_ttl_secs: i64,
+    pub max_ttl_secs: i64,
+    /// Seconds a payment's context and its success lock stay once `/update-gateway-score`
+    /// reports it succeeded; 0 keeps them for their full TTL.
+    pub after_success_ttl_secs: i64,
+}
+
+// 30 minutes by default, 3 days at most, 15 minutes after a success, when the config leaves them out.
+impl Default for ScoringDataConfig {
+    fn default() -> Self {
+        Self {
+            default_ttl_secs: 1_800,
+            max_ttl_secs: 259_200,
+            after_success_ttl_secs: 900,
+        }
+    }
+}
+
+impl ScoringDataConfig {
+    /// The merchant's own TTL if set, else the default, never more than the max.
+    pub fn ttl_secs(&self, merchant_ttl: Option<i64>) -> i64 {
+        merchant_ttl
+            .filter(|ttl| *ttl > 0)
+            .unwrap_or(self.default_ttl_secs)
+            .min(self.max_ttl_secs)
+    }
+
+    /// How long a succeeded payment's context is kept, or None to keep it for its full TTL.
+    pub fn after_success_ttl_secs(&self) -> Option<i64> {
+        (self.after_success_ttl_secs > 0).then_some(self.after_success_ttl_secs)
+    }
+}
+
+/// Hyperswitch APIs Decision Engine calls as a merchant: cards-info (BIN) and GSM lookups.
+#[derive(Clone, serde::Deserialize, Debug)]
+#[serde(default)]
+pub struct HyperswitchServiceConfig {
+    /// Hyperswitch's root URL; each lookup adds its own path.
     pub base_url: String,
     pub api_key: masking::Secret<String>,
     pub timeout_ms: u64,
     pub tenant_id: String,
 }
 
-impl Default for CardInfoServiceConfig {
+impl Default for HyperswitchServiceConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://integ.hyperswitch.io/api/cards".to_string(),
+            base_url: "https://integ.hyperswitch.io/api".to_string(),
             api_key: masking::Secret::new(String::new()),
             timeout_ms: 2_000,
             tenant_id: "public".to_string(),
         }
+    }
+}
+
+impl HyperswitchServiceConfig {
+    /// Hyperswitch's root URL, without a trailing `/`.
+    fn root_url(&self) -> &str {
+        self.base_url.trim_end_matches('/')
+    }
+
+    /// The cards-info lookup, `GET {root}/cards/{bin}`.
+    pub fn cards_url(&self) -> String {
+        format!("{}/cards", self.root_url())
+    }
+
+    /// The GSM rule lookup, `POST {root}/gsm/get`.
+    pub fn gsm_url(&self) -> String {
+        format!("{}/gsm/get", self.root_url())
     }
 }
 
@@ -169,6 +247,46 @@ pub struct UserAuthConfig {
     /// answer is cached; a revoked token is refused and never re-admitted. `0` disables the cache.
     #[serde(default)]
     pub jwt_revocation_cache_ttl_ms: u64,
+    /// Two-factor authentication (TOTP) for dashboard password logins.
+    #[serde(default)]
+    pub two_factor_auth: TwoFactorAuthConfig,
+}
+
+/// Whether dashboard users must use an authenticator app at sign-in.
+///
+/// Sessions handed over from Hyperswitch are not affected: Hyperswitch runs its own second factor
+/// before it hands a user over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwoFactorMode {
+    /// No enrolment and no challenge.
+    #[default]
+    Off,
+    /// Every password login completes two-factor authentication. A user who has not enrolled is
+    /// taken through re-verifying their email and then enrolling before any session is issued.
+    Required,
+}
+
+#[derive(Clone, serde::Deserialize, Debug)]
+#[serde(default)]
+pub struct TwoFactorAuthConfig {
+    pub mode: TwoFactorMode,
+    /// Shown as the account's issuer in authenticator apps.
+    pub issuer_name: String,
+    /// Hex-encoded 32-byte key. Seals TOTP secrets at rest (AES-256-GCM) and keys the recovery-code
+    /// digests, so it must stay stable: changing it invalidates every enrolment. Required unless
+    /// `mode` is `off`.
+    pub secret_key: masking::Secret<String>,
+}
+
+impl Default for TwoFactorAuthConfig {
+    fn default() -> Self {
+        Self {
+            mode: TwoFactorMode::Off,
+            issuer_name: "Juspay Decision Engine".to_string(),
+            secret_key: String::new().into(),
+        }
+    }
 }
 
 /// Deserialize a `Vec<String>` from either a sequence (TOML array) or a single comma-separated
@@ -227,7 +345,9 @@ fn default_hs_redirect_jwt_expiry() -> u64 {
     1200 // 20 minutes
 }
 
+// Placeholders for local and docker runs. Booting with either needs allow_placeholder_secrets.
 const DEFAULT_ADMIN_SECRET: &str = "test_admin";
+const DEFAULT_JWT_SECRET: &str = "change_me_in_production_use_32chars!!";
 
 #[derive(Clone, serde::Deserialize, Debug)]
 pub struct AdminSecretConfig {
@@ -249,10 +369,17 @@ impl AdminSecretConfig {
     }
 }
 
+impl UserAuthConfig {
+    pub fn is_default_jwt_secret(&self) -> bool {
+        self.jwt_secret.peek() == DEFAULT_JWT_SECRET
+    }
+}
+
 impl Default for UserAuthConfig {
     fn default() -> Self {
         Self {
-            jwt_secret: "change_me_in_production_use_32chars!!".to_string().into(),
+            // Same placeholder contract as DEFAULT_ADMIN_SECRET.
+            jwt_secret: DEFAULT_JWT_SECRET.to_string().into(),
             jwt_expiry_seconds: default_jwt_expiry(),
             hs_redirect_jwt_expiry_seconds: default_hs_redirect_jwt_expiry(),
             email_verification_enabled: false,
@@ -260,6 +387,7 @@ impl Default for UserAuthConfig {
             super_admin_emails: Vec::new(),
             require_explicit_permissions: false,
             jwt_revocation_cache_ttl_ms: 0,
+            two_factor_auth: TwoFactorAuthConfig::default(),
         }
     }
 }
@@ -403,7 +531,11 @@ pub struct TenantConfig {
     pub hypersense: HypersenseConfig,
     pub cost_ingestion: CostIngestionConfig,
     pub volume_commitment: VolumeCommitmentConfig,
-    pub card_info_service: CardInfoServiceConfig,
+    pub hyperswitch_service: HyperswitchServiceConfig,
+    /// Scoring-context TTL settings, copied from the global config.
+    pub scoring_data: ScoringDataConfig,
+    /// A/B experiment settings, copied from the global config.
+    pub ab_test: AbTestSettings,
 }
 
 /// Deployment-level mechanics for volume commitment routing; everything per-merchant arrives
@@ -477,6 +609,10 @@ impl Default for VolumeCommitmentConfig {
             server: Server {
                 host: "127.0.0.1".to_string(),
                 port: 9095,
+                shutdown_timeout: Server::default_shutdown_timeout(),
+                shutdown_drain_delay: Server::default_shutdown_drain_delay(),
+                routing_request_timeout_ms: Server::default_routing_request_timeout_ms(),
+                allow_placeholder_secrets: false,
             },
             main_server_url: "http://127.0.0.1:8080".to_string(),
             tick_secs: 30,
@@ -491,11 +627,38 @@ impl Default for VolumeCommitmentConfig {
     }
 }
 
+/// Server-owned report API endpoints for a connector, grouped by environment.
+/// Missing settings retain the connector production endpoints for existing deployments.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct ConnectorReportApiConfig {
+    pub checkout_production_api_base_url: String,
+    pub checkout_sandbox_api_base_url: String,
+    pub chase_token_url: String,
+    pub chase_reports_url: String,
+}
+
+impl Default for ConnectorReportApiConfig {
+    fn default() -> Self {
+        Self {
+            checkout_production_api_base_url: "https://api.checkout.com".to_string(),
+            checkout_sandbox_api_base_url: "https://api.sandbox.checkout.com".to_string(),
+            chase_token_url: "https://idag2.jpmorganchase.com/adfs/oauth2/token".to_string(),
+            chase_reports_url: "https://api.reports.jpmorgan.com/api/v1/reports".to_string(),
+        }
+    }
+}
+
+/// Fallback for [`CostIngestionConfig::max_upload_bytes`].
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
+
 /// Configuration for the in-house cost-estimation settlement ingestion pipeline
 /// (see `scratch/inhouse-cost-architecture.md` §7).
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default)]
 pub struct CostIngestionConfig {
+    /// Connector settlement report API endpoints.
+    pub connector: ConnectorReportApiConfig,
     /// Key id used to encrypt *new* connector credentials. Must name a key present in
     /// `creds_encryption_keys`. Rotate by adding a new key there and pointing this at it —
     /// old keys stay in the ring so existing credentials still decrypt. Empty ⇒ storage disabled.
@@ -524,11 +687,14 @@ pub struct CostIngestionConfig {
     /// AWS region for S3 sample downloads. If omitted, the SDK uses the default region provider
     /// chain (env vars, profile, IMDS, etc.).
     pub aws_region: Option<String>,
+    /// Cap on a single uploaded or sampled report, in bytes.
+    pub max_upload_bytes: usize,
 }
 
 impl Default for CostIngestionConfig {
     fn default() -> Self {
         Self {
+            connector: ConnectorReportApiConfig::default(),
             creds_encryption_current: String::new(),
             creds_encryption_keys: std::collections::HashMap::new(),
             worker_enabled: false,
@@ -538,6 +704,7 @@ impl Default for CostIngestionConfig {
             report_poll_interval_secs: 3600,
             aws_bucket: String::new(),
             aws_region: None,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
         }
     }
 }
@@ -648,7 +815,9 @@ impl TenantConfig {
             hypersense: global_config.hypersense.clone(),
             cost_ingestion: global_config.cost_ingestion.clone(),
             volume_commitment: global_config.volume_commitment.clone(),
-            card_info_service: global_config.card_info_service.clone(),
+            hyperswitch_service: global_config.hyperswitch_service.clone(),
+            scoring_data: global_config.scoring_data.clone(),
+            ab_test: global_config.ab_test.clone(),
         }
     }
 }
@@ -705,6 +874,29 @@ pub struct Limit {
 pub struct Server {
     pub host: String,
     pub port: u16,
+    #[serde(default = "Server::default_shutdown_timeout")]
+    pub shutdown_timeout: u64,
+    #[serde(default = "Server::default_shutdown_drain_delay")]
+    pub shutdown_drain_delay: u64,
+    /// Longest a routing hot-path request (decide, evaluate, hybrid, score update) may run before
+    /// it is answered with `504`. Bounds how long a slow Redis or database holds a connection.
+    #[serde(default = "Server::default_routing_request_timeout_ms")]
+    pub routing_request_timeout_ms: u64,
+    #[serde(default)]
+    pub allow_placeholder_secrets: bool,
+}
+
+impl Server {
+    // drain_delay + shutdown_timeout + 5s feedback drain must stay under terminationGracePeriodSeconds (chart default 35).
+    fn default_shutdown_timeout() -> u64 {
+        20
+    }
+    fn default_shutdown_drain_delay() -> u64 {
+        5
+    }
+    fn default_routing_request_timeout_ms() -> u64 {
+        2000
+    }
 }
 
 #[derive(Clone, serde::Deserialize, Debug)]
@@ -738,9 +930,27 @@ pub struct PgDatabase {
 pub struct CacheConfig {
     pub service_config_redis_prefix: String,
     pub service_config_ttl: i64,
+    #[serde(default = "CacheConfig::default_invalidation_channel")]
+    pub invalidation_channel: String,
+    /// Timeout of every Redis command (fred's, replacing `redis.default_command_timeout`). A
+    /// command past it fails, and its caller's fallback applies.
+    #[serde(default = "CacheConfig::default_redis_timeout_ms")]
+    pub redis_timeout_ms: u64,
 }
 
 impl CacheConfig {
+    fn default_invalidation_channel() -> String {
+        "decision_engine_invalidate".to_string()
+    }
+
+    fn default_redis_timeout_ms() -> u64 {
+        150
+    }
+
+    pub fn redis_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.redis_timeout_ms)
+    }
+
     pub fn add_prefix(&self, key: &str) -> String {
         format!("{}{}", self.service_config_redis_prefix, key)
     }
@@ -1032,10 +1242,19 @@ impl GlobalConfig {
             )
             .build()?;
 
-        serde_path_to_error::deserialize(config).map_err(|error| {
-            logger::error!("Unable to deserialize application configuration: {error}");
-            error.into_inner()
-        })
+        let mut global_config: Self =
+            serde_path_to_error::deserialize(config).map_err(|error| {
+                logger::error!("Unable to deserialize application configuration: {error}");
+                error.into_inner()
+            })?;
+        // Payment method keys come from the code, not the file.
+        global_config.routing_config =
+            global_config
+                .routing_config
+                .map(|routing_config| TomlConfig {
+                    keys: routing_config.keys.with_payment_method_keys(),
+                });
+        Ok(global_config)
     }
 
     pub fn builder(
@@ -1139,11 +1358,11 @@ impl GlobalConfig {
             );
         }
 
-        self.card_info_service.api_key = secret_management_client
-            .get_secret(self.card_info_service.api_key.clone())
+        self.hyperswitch_service.api_key = secret_management_client
+            .get_secret(self.hyperswitch_service.api_key.clone())
             .await
             .change_context(error::ConfigurationError::KmsDecryptError(
-                "card_info_service_api_key",
+                "hyperswitch_service_api_key",
             ))?;
 
         self.hypersense.password = secret_management_client
@@ -1167,6 +1386,31 @@ impl GlobalConfig {
                 "admin_secret_secret",
             ))?;
 
+        if !self.user_auth.two_factor_auth.secret_key.peek().is_empty() {
+            self.user_auth.two_factor_auth.secret_key = secret_management_client
+                .get_secret(self.user_auth.two_factor_auth.secret_key.clone())
+                .await
+                .change_context(error::ConfigurationError::KmsDecryptError(
+                    "user_auth_two_factor_auth_secret_key",
+                ))?;
+        }
+        // Checked on the decrypted value, so it runs here rather than in `validate`, which sees the
+        // key as configured — possibly still KMS-encrypted.
+        if self.user_auth.two_factor_auth.mode != TwoFactorMode::Off
+            && crate::auth::two_factor::TwoFactorKeys::from_hex(
+                self.user_auth.two_factor_auth.secret_key.peek(),
+            )
+            .is_none()
+        {
+            return Err(error_stack::report!(
+                error::ConfigurationError::InvalidConfigurationValueError(
+                    "user_auth.two_factor_auth.secret_key must be a hex-encoded 32-byte key when \
+                     two_factor_auth.mode is required"
+                        .to_string(),
+                )
+            ));
+        }
+
         for secret in self.cost_ingestion.creds_encryption_keys.values_mut() {
             *secret = secret_management_client
                 .get_secret(secret.clone())
@@ -1181,6 +1425,36 @@ impl GlobalConfig {
 
     pub fn validate(&self) -> error_stack::Result<(), error::ConfigurationError> {
         self.secrets_management.validate()?;
+        if !self.server.allow_placeholder_secrets {
+            if self.admin_secret.is_default() {
+                return Err(error_stack::report!(
+                    error::ConfigurationError::InvalidConfigurationValueError(
+                        "admin_secret.secret is the built-in placeholder. Set a strong secret, or \
+                         set server.allow_placeholder_secrets = true for local runs"
+                            .to_string(),
+                    )
+                ));
+            }
+            if self.user_auth.is_default_jwt_secret() {
+                return Err(error_stack::report!(
+                    error::ConfigurationError::InvalidConfigurationValueError(
+                        "user_auth.jwt_secret is the built-in placeholder. Set a strong random \
+                         secret, or set server.allow_placeholder_secrets = true for local runs"
+                            .to_string(),
+                    )
+                ));
+            }
+        }
+        // Enrolling starts with a link sent to the user's mailbox, so without an email backend no
+        // one could enrol — and under `required`, no one could sign in.
+        if self.user_auth.two_factor_auth.mode != TwoFactorMode::Off && !self.email.is_active() {
+            return Err(error_stack::report!(
+                error::ConfigurationError::InvalidConfigurationValueError(
+                    "user_auth.two_factor_auth.mode needs an email backend (email.active_email_client)"
+                        .to_string(),
+                )
+            ));
+        }
         if self.analytics.capture.details_max_bytes == 0 {
             return Err(error_stack::report!(
                 error::ConfigurationError::InvalidConfigurationValueError(
@@ -1202,6 +1476,35 @@ impl GlobalConfig {
                 )
             ));
         }
+        // The scoring-context TTLs must satisfy 0 < default_ttl_secs <= max_ttl_secs.
+        if self.scoring_data.max_ttl_secs <= 0 {
+            return Err(error_stack::report!(
+                error::ConfigurationError::InvalidConfigurationValueError(
+                    "scoring_data.max_ttl_secs".to_string(),
+                )
+            ));
+        }
+        if !(1..=self.scoring_data.max_ttl_secs).contains(&self.scoring_data.default_ttl_secs) {
+            return Err(error_stack::report!(
+                error::ConfigurationError::InvalidConfigurationValueError(
+                    "scoring_data.default_ttl_secs".to_string(),
+                )
+            ));
+        }
+        if self.scoring_data.after_success_ttl_secs < 0 {
+            return Err(error_stack::report!(
+                error::ConfigurationError::InvalidConfigurationValueError(
+                    "scoring_data.after_success_ttl_secs".to_string(),
+                )
+            ));
+        }
+        if self.ab_test.guardrail_keys_ttl_secs <= 0 {
+            return Err(error_stack::report!(
+                error::ConfigurationError::InvalidConfigurationValueError(
+                    "ab_test.guardrail_keys_ttl_secs".to_string(),
+                )
+            ));
+        }
         Ok(())
     }
 }
@@ -1219,6 +1522,57 @@ mod tests {
     struct TestDeser {
         #[serde(default)]
         pub secrets_management: SecretsManagementConfig,
+    }
+
+    // Only the dev config opts into the placeholders.
+    #[test]
+    fn test_placeholder_secrets_gate_startup() {
+        let mut config = GlobalConfig::new().expect("failed to parse the development config");
+        assert!(config.server.allow_placeholder_secrets);
+        assert!(config.admin_secret.is_default());
+        assert!(config.user_auth.is_default_jwt_secret());
+        config.validate().expect("the dev config should validate");
+
+        config.server.allow_placeholder_secrets = false;
+        assert!(config.validate().is_err());
+
+        config.admin_secret.secret = "a-real-admin-secret".to_string().into();
+        assert!(config.validate().is_err());
+
+        config.user_auth.jwt_secret = "a-real-jwt-secret-of-32-chars-min".to_string().into();
+        config
+            .validate()
+            .expect("real secrets should validate without the opt-out");
+    }
+
+    #[test]
+    fn two_factor_authentication_needs_an_email_backend() {
+        let mut config = GlobalConfig::new().expect("failed to parse the development config");
+        assert_eq!(config.user_auth.two_factor_auth.mode, TwoFactorMode::Off);
+
+        config.email.active_email_client = EmailClientChoice::NoEmailClient;
+        config.user_auth.two_factor_auth.mode = TwoFactorMode::Required;
+        assert!(
+            config.validate().is_err(),
+            "required without email must not start"
+        );
+
+        config.user_auth.two_factor_auth.mode = TwoFactorMode::Off;
+        config.validate().expect("off needs no email backend");
+    }
+
+    #[test]
+    fn two_factor_mode_reads_its_config_spelling() {
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            two_factor_auth: TwoFactorAuthConfig,
+        }
+        let holder: Holder =
+            toml::from_str("[two_factor_auth]\nmode = \"required\"\nsecret_key = \"00\"\n")
+                .expect("parses");
+        assert_eq!(holder.two_factor_auth.mode, TwoFactorMode::Required);
+        assert_eq!(holder.two_factor_auth.issuer_name, "Juspay Decision Engine");
+        assert!(toml::from_str::<Holder>("[two_factor_auth]\nmode = \"optional\"\n").is_err());
     }
 
     #[test]
@@ -1291,6 +1645,59 @@ mod tests {
             }
             _ => assert!(false),
         }
+    }
+
+    // 0 keeps a succeeded payment's context for its full TTL; anything else replaces it.
+    #[test]
+    fn after_success_ttl_zero_keeps_the_full_ttl() {
+        let mut config = ScoringDataConfig::default();
+        assert_eq!(config.after_success_ttl_secs(), Some(900));
+        config.after_success_ttl_secs = 0;
+        assert_eq!(config.after_success_ttl_secs(), None);
+    }
+
+    // A negative after-success TTL is refused; 0 and any positive value start.
+    #[test]
+    fn after_success_ttl_must_not_be_negative() {
+        let mut config = GlobalConfig::new().expect("failed to parse the development config");
+        config.scoring_data.after_success_ttl_secs = -1;
+        assert!(config.validate().is_err());
+        for ttl in [0, 60, 900] {
+            config.scoring_data.after_success_ttl_secs = ttl;
+            config.validate().expect("0 or a positive TTL is allowed");
+        }
+    }
+
+    // A merchant's TTL is used as is, or cut to the max when above it.
+    #[test]
+    fn scoring_data_ttl_is_the_merchants_capped_at_the_max() {
+        let config = ScoringDataConfig {
+            default_ttl_secs: 1_800,
+            max_ttl_secs: 259_200,
+            ..ScoringDataConfig::default()
+        };
+        assert_eq!(config.ttl_secs(Some(172_800)), 172_800);
+        assert_eq!(config.ttl_secs(Some(10_000_000)), 259_200);
+    }
+
+    // No TTL, or one that isn't positive, falls back to the default.
+    #[test]
+    fn scoring_data_ttl_falls_back_to_the_default() {
+        let config = ScoringDataConfig {
+            default_ttl_secs: 3_600,
+            max_ttl_secs: 7_200,
+            ..ScoringDataConfig::default()
+        };
+        assert_eq!(config.ttl_secs(None), 3_600);
+        assert_eq!(config.ttl_secs(Some(0)), 3_600);
+        assert_eq!(config.ttl_secs(Some(-5)), 3_600);
+    }
+
+    #[test]
+    fn ab_test_guardrail_keys_default_to_thirty_days() {
+        assert_eq!(AbTestSettings::default().guardrail_keys_ttl_secs, 2_592_000);
+        let parsed: AbTestSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(parsed.guardrail_keys_ttl_secs, 2_592_000);
     }
 }
 

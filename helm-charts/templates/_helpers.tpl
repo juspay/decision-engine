@@ -105,6 +105,24 @@ Tarball URL the migration Job runs against.
 {{- end }}
 
 {{/*
+The Secret holding the token the Groovy Runner requires on script evaluation
+*/}}
+{{- define "decision-engine.groovyRunnerAuthSecretName" -}}
+{{- default (printf "%s-auth" (include "decision-engine.groovyRunnerName" .)) .Values.groovyRunner.auth.existingSecret }}
+{{- end }}
+
+{{/*
+GROOVY_RUNNER_AUTH_TOKEN, read from the runner's auth Secret
+*/}}
+{{- define "decision-engine.groovyRunnerAuthTokenEnv" -}}
+- name: GROOVY_RUNNER_AUTH_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "decision-engine.groovyRunnerAuthSecretName" . }}
+      key: {{ ternary (.Values.groovyRunner.auth.existingSecretKey | default "token") "token" (not (empty .Values.groovyRunner.auth.existingSecret)) }}
+{{- end }}
+
+{{/*
 Create the name for the PostgreSQL Migration Job
 */}}
 {{- define "decision-engine.postgresqlMigrationName" -}}
@@ -182,4 +200,19 @@ Define the MySQL hostname
 {{- else }}
 {{- .Values.mysql.hostname | default (printf "%s-mysql" .Release.Name) }}
 {{- end }}
+{{- end }}
+
+{{/*
+Container securityContext: the chart-wide .Values.securityContext with the
+component's own keys laid over it. Keys are set one by one rather than with
+merge/mergeOverwrite, because those treat an explicit `false` as empty and
+would let a global `true` win over a component's `false`.
+Usage: include "decision-engine.containerSecurityContext" (dict "global" .Values.securityContext "component" .Values.x.securityContext)
+*/}}
+{{- define "decision-engine.containerSecurityContext" -}}
+{{- $sc := deepCopy (.global | default dict) -}}
+{{- range $key, $value := (.component | default dict) }}
+{{- $_ := set $sc $key $value }}
+{{- end }}
+{{- toYaml $sc }}
 {{- end }}

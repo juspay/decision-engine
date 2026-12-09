@@ -7,12 +7,17 @@ use fred::prelude::RedisKey;
 use fred::types::SetOptions;
 use fred::{
     clients::Transaction,
-    interfaces::{HashesInterface, KeysInterface, ListInterface, TransactionInterface},
+    interfaces::{
+        HashesInterface, HyperloglogInterface, KeysInterface, ListInterface, SetsInterface,
+        TransactionInterface,
+    },
     types::{Expiration, FromRedis, MultipleValues},
 };
-use redis_interface::{errors, types::DelReply, RedisConnectionPool};
+use redis_interface::{errors, types::DelReply, RedisConnectionPool, RedisConnectionWithContext};
 use std::fmt::Debug;
 use std::str;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::config::CompressionFilepath;
 #[cfg(feature = "redis_compression")]
@@ -39,7 +44,7 @@ use zstd::bulk::Compressor;
 use zstd::stream::read::Decoder;
 
 pub struct RedisConnectionWrapper {
-    pub conn: RedisConnectionPool,
+    pub conn: Arc<RedisConnectionPool>,
     pub compression_file_path: Option<CompressionFilepath>,
 }
 
@@ -50,11 +55,30 @@ impl RedisConnectionWrapper {
     pub fn new(
         redis_conn: RedisConnectionPool,
         compression_file_path: Option<CompressionFilepath>,
+        command_timeout: Duration,
     ) -> Self {
+        use fred::interfaces::ClientLike;
+        // fred's own per-command timeout, for the pool and the pub/sub clients beside it.
+        // `redis_interface` only takes whole seconds, at least `unresponsive_timeout`, so it is
+        // set here instead.
+        fn set_command_timeout(client: &impl ClientLike, command_timeout: Duration) {
+            let mut perf = client.perf_config();
+            perf.default_command_timeout = command_timeout;
+            client.update_perf_config(perf);
+        }
+        set_command_timeout(&*redis_conn.pool, command_timeout);
+        set_command_timeout(&**redis_conn.publisher, command_timeout);
+        set_command_timeout(&**redis_conn.subscriber, command_timeout);
         Self {
-            conn: redis_conn,
+            conn: Arc::new(redis_conn),
             compression_file_path,
         }
+    }
+
+    /// Handle for the `redis_interface` command helpers, which take the connection
+    /// through a request-scoped wrapper.
+    pub fn commands(&self) -> RedisConnectionWithContext {
+        RedisConnectionWithContext::new_without_context(Arc::clone(&self.conn))
     }
 
     #[cfg(feature = "redis_compression")]
@@ -208,7 +232,9 @@ impl RedisConnectionWrapper {
     where
         V: serde::Serialize + Debug,
     {
-        self.conn.serialize_and_set_key(key, value).await
+        self.commands()
+            .serialize_and_set_key(&key.into(), value)
+            .await
     }
 
     #[cfg(feature = "redis_compression")]
@@ -252,8 +278,8 @@ impl RedisConnectionWrapper {
     where
         V: serde::Serialize + Debug,
     {
-        self.conn
-            .serialize_and_set_key_with_expiry(key, value, ttl)
+        self.commands()
+            .serialize_and_set_key_with_expiry(&key.into(), value, ttl)
             .await
     }
 
@@ -342,13 +368,22 @@ impl RedisConnectionWrapper {
     where
         T: DeserializeOwned,
     {
-        let raw_bytes: Vec<u8> = self.conn.get_key(key).await?;
+        let raw_bytes: Vec<u8> = self.commands().get_key(&key.into()).await?;
 
         if raw_bytes.is_empty() {
             return Err(errors::RedisError::GetFailed.into());
         }
 
-        match Self::extract_dict_id_from_cdata(&raw_bytes) {
+        self.decode_value(key, &raw_bytes)
+    }
+
+    /// Decodes a stored value, decompressing it first when it carries a zstd dictionary id.
+    #[cfg(feature = "redis_compression")]
+    fn decode_value<T>(&self, key: &str, raw_bytes: &[u8]) -> Result<T, errors::RedisError>
+    where
+        T: DeserializeOwned,
+    {
+        match Self::extract_dict_id_from_cdata(raw_bytes) {
             Some(dict_id) => {
                 let dict_file_path = match &self.compression_file_path {
                     Some(compression_config) => format!(
@@ -360,7 +395,7 @@ impl RedisConnectionWrapper {
                             "REDIS_ZSTD_COMPRESS - Compression filepath not configured for key: {}",
                             key
                         );
-                        return serde_json::from_slice(&raw_bytes)
+                        return serde_json::from_slice(raw_bytes)
                             .change_context(errors::RedisError::GetFailed);
                     }
                 };
@@ -381,7 +416,7 @@ impl RedisConnectionWrapper {
                     errors::RedisError::GetFailed
                 })?;
 
-                let mut decoder = Decoder::with_dictionary(Cursor::new(&raw_bytes), &dict_bytes)
+                let mut decoder = Decoder::with_dictionary(Cursor::new(raw_bytes), &dict_bytes)
                     .map_err(|e| {
                         logger::error!("Failed to create ZSTD decoder for key {}: {:?}", key, e);
                         errors::RedisError::GetFailed
@@ -395,9 +430,7 @@ impl RedisConnectionWrapper {
 
                 serde_json::from_slice(&decompressed).change_context(errors::RedisError::GetFailed)
             }
-            None => {
-                serde_json::from_slice(&raw_bytes).change_context(errors::RedisError::GetFailed)
-            }
+            None => serde_json::from_slice(raw_bytes).change_context(errors::RedisError::GetFailed),
         }
     }
 
@@ -410,7 +443,64 @@ impl RedisConnectionWrapper {
     where
         T: serde::de::DeserializeOwned,
     {
-        self.conn.get_and_deserialize_key(key, type_name).await
+        self.commands()
+            .get_and_deserialize_key(&key.into(), type_name)
+            .await
+    }
+
+    /// Reads a JSON value: `Ok(None)` if absent, `Err(JsonDeserializationFailed)` if it does not
+    /// decode, any other `Err` if Redis did not answer. Use it where "Redis down" must not read
+    /// as "no data": `get_key` returns `Err` for an absent key.
+    pub async fn get_key_opt<T>(&self, key: &str) -> Result<Option<T>, errors::RedisError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        // A nil reply reads as an empty byte string.
+        let raw_bytes: Vec<u8> = self.commands().get_key(&key.into()).await?;
+        if raw_bytes.is_empty() {
+            return Ok(None);
+        }
+        self.decode_present_value(key, &raw_bytes).map(Some)
+    }
+
+    /// Reads a routing score: `Ok(None)` when absent or undecodable, [`ScoresUnavailable`] when
+    /// Redis cannot answer.
+    pub async fn get_score<T>(&self, key: &str) -> ScoreRead<Option<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        score_read(key, self.get_key_opt::<T>(key).await)
+    }
+
+    /// The first `len` entries of a score window, empty when absent; as [`Self::get_score`].
+    pub async fn get_score_window(&self, key: &str, len: i64) -> ScoreRead<Vec<String>> {
+        score_read(key, self.get_list_range(key, 0, len - 1).await)
+    }
+
+    /// A routing score stored in a hash field; as [`Self::get_score`].
+    pub async fn hget_score<T>(&self, key: &str, field: &str) -> ScoreRead<Option<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        score_read(key, self.hget::<T>(key, field, "score").await)
+    }
+
+    #[cfg(feature = "redis_compression")]
+    fn decode_present_value<T>(&self, key: &str, raw_bytes: &[u8]) -> Result<T, errors::RedisError>
+    where
+        T: DeserializeOwned,
+    {
+        self.decode_value(key, raw_bytes)
+            .change_context(errors::RedisError::JsonDeserializationFailed)
+    }
+
+    #[cfg(not(feature = "redis_compression"))]
+    fn decode_present_value<T>(&self, _key: &str, raw_bytes: &[u8]) -> Result<T, errors::RedisError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        serde_json::from_slice(raw_bytes)
+            .change_context(errors::RedisError::JsonDeserializationFailed)
     }
 
     #[cfg(feature = "redis_compression")]
@@ -430,6 +520,14 @@ impl RedisConnectionWrapper {
         &self,
         key: &str,
     ) -> Result<Option<String>, errors::RedisError> {
+        self.get_and_delete_key(key).await
+    }
+
+    /// [`Self::get_and_delete_key_string`] for a JSON value written by `set_key_with_ttl`.
+    pub async fn get_and_delete_key<T>(&self, key: &str) -> Result<Option<T>, errors::RedisError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
         let value: Vec<u8> = self
             .conn
             .pool
@@ -504,17 +602,25 @@ impl RedisConnectionWrapper {
     }
 
     /// Delete every key matching `pattern` (glob, e.g. `prefix_*`) and return how many
-    /// were removed. Uses a cursor-based `SCAN` (never `KEYS`, which blocks the server)
-    /// and deletes each key individually: in cluster mode each SR key carries its own hash
-    /// tag, so a single multi-key `DEL` could span slots and fail — one at a time stays
-    /// slot-safe. Intended for scoped admin flushes (e.g. clearing one merchant's gateway
-    /// scores), not hot-path use.
+    /// were removed. Uses a cursor-based `SCAN` (never `KEYS`, which blocks the server),
+    /// run on every primary node in cluster mode, since a single `SCAN` only walks one
+    /// node. Deletes each key individually: in cluster mode each SR key carries its own
+    /// hash tag, so a single multi-key `DEL` could span slots and fail — one at a time
+    /// stays slot-safe. Intended for scoped admin flushes (e.g. clearing one merchant's
+    /// gateway scores), not hot-path use.
     pub async fn delete_keys_by_pattern(&self, pattern: &str) -> Result<usize, errors::RedisError> {
+        use fred::interfaces::ClientLike;
         use fred::types::Scanner;
         use futures::stream::StreamExt;
 
         let client = self.conn.pool.next();
-        let mut scan_stream = client.scan(pattern.to_string(), Some(100), None);
+        let mut scan_stream = if client.is_clustered() {
+            client
+                .scan_cluster(pattern.to_string(), Some(100), None)
+                .boxed()
+        } else {
+            client.scan(pattern.to_string(), Some(100), None).boxed()
+        };
         let mut deleted = 0usize;
 
         while let Some(page) = scan_stream.next().await {
@@ -570,12 +676,118 @@ impl RedisConnectionWrapper {
             .change_context(errors::RedisError::IncrementHashFieldFailed)
     }
 
+    /// `PFADD` `member` to each HyperLogLog in `keys` and sets each one's TTL to `ttl` seconds, in
+    /// one pipelined round trip.
+    pub async fn pfadd_all_with_ttl(
+        &self,
+        keys: &[String],
+        member: &str,
+        ttl: i64,
+    ) -> Result<(), errors::RedisError> {
+        let pipeline = self.conn.pool.next().pipeline();
+        for key in keys {
+            let _: () = pipeline
+                .pfadd(key.as_str(), member)
+                .await
+                .change_context(errors::RedisError::SetFailed)?;
+            let _: () = pipeline
+                .expire(key.as_str(), ttl)
+                .await
+                .change_context(errors::RedisError::SetFailed)?;
+        }
+        let _: Vec<fred::types::RedisValue> = pipeline
+            .all()
+            .await
+            .change_context(errors::RedisError::SetFailed)?;
+        Ok(())
+    }
+
+    /// `SADD` `member` to the set at `key` and sets its TTL to `ttl` seconds, in one pipelined
+    /// round trip.
+    pub async fn sadd_with_ttl(
+        &self,
+        key: &str,
+        member: &str,
+        ttl: i64,
+    ) -> Result<(), errors::RedisError> {
+        let pipeline = self.conn.pool.next().pipeline();
+        let _: () = pipeline
+            .sadd(key, member)
+            .await
+            .change_context(errors::RedisError::SetFailed)?;
+        let _: () = pipeline
+            .expire(key, ttl)
+            .await
+            .change_context(errors::RedisError::SetFailed)?;
+        let _: Vec<fred::types::RedisValue> = pipeline
+            .all()
+            .await
+            .change_context(errors::RedisError::SetFailed)?;
+        Ok(())
+    }
+
+    /// Whether `member` is in the set at `key`.
+    pub async fn sismember(&self, key: &str, member: &str) -> Result<bool, errors::RedisError> {
+        self.conn
+            .pool
+            .sismember(key, member)
+            .await
+            .change_context(errors::RedisError::GetFailed)
+    }
+
+    /// In one pipelined round trip: `PFCOUNT` of each HyperLogLog in `hyperloglogs`, then `SCARD`
+    /// of each set in `sets`, each in order and 0 for a key that doesn't exist.
+    pub async fn pfcount_and_scard(
+        &self,
+        hyperloglogs: &[String],
+        sets: &[String],
+    ) -> Result<(Vec<u64>, Vec<u64>), errors::RedisError> {
+        let pipeline = self.conn.pool.next().pipeline();
+        for key in hyperloglogs {
+            let _: () = pipeline
+                .pfcount(key.as_str())
+                .await
+                .change_context(errors::RedisError::GetFailed)?;
+        }
+        for key in sets {
+            let _: () = pipeline
+                .scard(key.as_str())
+                .await
+                .change_context(errors::RedisError::GetFailed)?;
+        }
+        let mut counts: Vec<u64> = pipeline
+            .all()
+            .await
+            .change_context(errors::RedisError::GetFailed)?;
+        let set_counts = counts.split_off(hyperloglogs.len().min(counts.len()));
+        Ok((counts, set_counts))
+    }
+
     pub async fn expire_key(&self, key: &str, ttl: i64) -> Result<(), errors::RedisError> {
         self.conn
             .pool
             .expire(key, ttl)
             .await
             .change_context(errors::RedisError::IncrementHashFieldFailed)
+    }
+
+    /// Lowers the key's TTL to `ttl` seconds, leaving a shorter TTL as it is (`EXPIRE … LT`,
+    /// Redis 7.0+). Returns whether the TTL changed; a missing key is left alone and returns false.
+    pub async fn shorten_expiry(&self, key: &str, ttl: i64) -> Result<bool, errors::RedisError> {
+        use fred::interfaces::ClientLike;
+        use fred::types::{ClusterHash, CustomCommand};
+
+        let changed: i64 = self
+            .conn
+            .pool
+            .next()
+            .custom(
+                CustomCommand::new_static("EXPIRE", ClusterHash::FirstKey, false),
+                vec![key.to_string(), ttl.to_string(), "LT".to_string()],
+            )
+            .await
+            .change_context(errors::RedisError::SetExpiryFailed)?;
+        Ok(changed == 1)
     }
 
     #[cfg(not(feature = "redis_compression"))]
@@ -637,7 +849,7 @@ impl RedisConnectionWrapper {
     }
     /// `EXISTS` on a key read through `get_key`, which applies the connection's key prefix.
     pub async fn key_exists(&self, key: &str) -> Result<bool, errors::RedisError> {
-        self.conn.exists::<String>(key).await
+        self.commands().exists::<String>(&key.into()).await
     }
 
     pub async fn exists(&self, key: &str) -> Result<bool, errors::RedisError> {
@@ -792,11 +1004,202 @@ impl RedisConnectionWrapper {
         match result {
             Some(value_str) => {
                 let value: T = serde_json::from_str(&value_str)
-                    .map_err(|_| errors::RedisError::UnknownResult)
-                    .change_context(errors::RedisError::GetFailed)?;
+                    .change_context(errors::RedisError::JsonDeserializationFailed)?;
                 Ok(Some(value))
             }
             None => Ok(None),
         }
+    }
+}
+
+/// Redis could not return a routing score (an error or a timeout), so the scores a decision
+/// would use are unknown. The cause is logged where the read failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoresUnavailable;
+
+/// The result of a routing score read.
+pub type ScoreRead<T> = std::result::Result<T, ScoresUnavailable>;
+
+/// A score read's result. A value that does not decode reads as absent (`T::default()`).
+fn score_read<T: Default>(key: &str, read: Result<T, errors::RedisError>) -> ScoreRead<T> {
+    match read {
+        Ok(value) => Ok(value),
+        Err(err)
+            if matches!(
+                err.current_context(),
+                errors::RedisError::JsonDeserializationFailed
+            ) =>
+        {
+            crate::logger::warn!(
+                tag = "redis_score_undecodable",
+                "Score at {} does not decode: {:?}",
+                key,
+                err
+            );
+            Ok(T::default())
+        }
+        Err(err) => {
+            crate::logger::error!(
+                tag = "redis_score_unavailable",
+                "Score read failed for {}: {:?}",
+                key,
+                err
+            );
+            Err(ScoresUnavailable)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_score_read_is_an_error() {
+        let read = |result: Result<Option<u8>, errors::RedisError>| score_read("k", result);
+        let undecodable = Err(error_stack::report!(
+            errors::RedisError::JsonDeserializationFailed
+        ));
+        let failed = Err(error_stack::report!(errors::RedisError::GetFailed));
+
+        assert_eq!(read(Ok(Some(7))), Ok(Some(7)));
+        assert_eq!(read(Ok(None)), Ok(None));
+        assert_eq!(read(undecodable), Ok(None));
+        assert_eq!(read(failed), Err(ScoresUnavailable));
+    }
+
+    /// Run with `REDIS_CLUSTER_URLS=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002`.
+    #[tokio::test]
+    #[ignore = "requires a Redis cluster at REDIS_CLUSTER_URLS"]
+    #[allow(clippy::panic_in_result_fn)]
+    async fn delete_keys_by_pattern_covers_every_cluster_node() -> std::result::Result<(), String> {
+        let urls = std::env::var("REDIS_CLUSTER_URLS")
+            .map_err(|_| "set REDIS_CLUSTER_URLS".to_string())?;
+        let mut nodes = urls.split(',');
+        let (host, port) = nodes
+            .next()
+            .and_then(|seed| seed.split_once(':'))
+            .ok_or("REDIS_CLUSTER_URLS needs host:port entries")?;
+        let settings = redis_interface::RedisSettings {
+            host: host.to_string(),
+            port: port.parse().map_err(|_| "bad port in REDIS_CLUSTER_URLS")?,
+            cluster_enabled: true,
+            cluster_urls: nodes.map(|node| format!("node={node}")).collect(),
+            ..Default::default()
+        };
+        let pool = RedisConnectionPool::new_without_event_emitter(&settings)
+            .await
+            .map_err(|error| error.to_string())?;
+        let redis = RedisConnectionWrapper::new(pool, None, std::time::Duration::from_millis(300));
+
+        // SR keys carry their dimensions inside the hash tag, so one merchant's keys sit in
+        // different hash slots, and so on different nodes.
+        let merchant = format!("reset_test_{}", uuid::Uuid::new_v4().simple());
+        let other_merchant = format!("reset_test_{}", uuid::Uuid::new_v4().simple());
+        let key = |merchant: &str, i: usize| {
+            format!("{{gw_sr_v3_score_{merchant}_ORDER_PAYMENT_CREDIT_CARD_dim{i}_}}score")
+        };
+        let count = 60;
+        for i in 0..count {
+            redis
+                .conn
+                .pool
+                .set::<(), _, _>(key(&merchant, i), "1", None, None, false)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        redis
+            .conn
+            .pool
+            .set::<(), _, _>(key(&other_merchant, 0), "1", None, None, false)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let deleted = redis
+            .delete_keys_by_pattern(&format!("{{gw_sr_v3_score_{merchant}_*"))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+
+        assert_eq!(deleted, count);
+        for i in 0..count {
+            assert!(!redis
+                .exists(&key(&merchant, i))
+                .await
+                .map_err(|e| format!("{e:?}"))?);
+        }
+        // Another merchant's scores are kept.
+        assert!(redis
+            .exists(&key(&other_merchant, 0))
+            .await
+            .map_err(|e| format!("{e:?}"))?);
+        redis
+            .delete_key(&key(&other_merchant, 0))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(())
+    }
+
+    /// Missing, undecodable and unanswered reads stay distinct. Starts a local `redis-server`.
+    #[tokio::test]
+    #[ignore = "starts and stops a local redis-server"]
+    #[allow(clippy::panic_in_result_fn)]
+    async fn get_key_opt_tells_missing_from_unanswered() -> std::result::Result<(), String> {
+        let port = 6392;
+        let mut server = crate::redis::test_support::start_redis(port)?;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let settings = redis_interface::RedisSettings {
+            host: "127.0.0.1".to_string(),
+            port,
+            reconnect_max_attempts: 0,
+            reconnect_delay: 500,
+            ..Default::default()
+        };
+        let pool = RedisConnectionPool::new_without_event_emitter(&settings)
+            .await
+            .map_err(|error| error.to_string())?;
+        let redis = RedisConnectionWrapper::new(pool, None, std::time::Duration::from_millis(300));
+        let set_raw = |key: &str, value: &'static str| {
+            redis
+                .conn
+                .pool
+                .set::<(), _, _>(redis.conn.add_prefix(key), value, None, None, false)
+        };
+
+        let missing = redis
+            .get_key_opt::<i32>("get_key_opt_missing")
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(missing, None);
+
+        set_raw("get_key_opt_present", "7")
+            .await
+            .map_err(|error| error.to_string())?;
+        let present = redis
+            .get_key_opt::<i32>("get_key_opt_present")
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(present, Some(7));
+
+        set_raw("get_key_opt_corrupt", "{not json")
+            .await
+            .map_err(|error| error.to_string())?;
+        let corrupt = redis.get_key_opt::<i32>("get_key_opt_corrupt").await;
+        assert!(matches!(
+            corrupt.as_ref().map_err(|error| error.current_context()),
+            Err(errors::RedisError::JsonDeserializationFailed)
+        ));
+
+        server.kill().map_err(|error| error.to_string())?;
+        let _ = server.wait();
+        // fred's command timeout bounds the read; it must fail, not read as absent or corrupt.
+        let unanswered = redis.get_key_opt::<i32>("get_key_opt_missing").await;
+        assert!(
+            matches!(
+                unanswered.as_ref().map_err(|error| error.current_context()),
+                Err(context) if !matches!(context, errors::RedisError::JsonDeserializationFailed)
+            ),
+            "a server that is gone read as data: {unanswered:?}"
+        );
+        Ok(())
     }
 }

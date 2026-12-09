@@ -3,6 +3,10 @@ name: ci-pr
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  # The merge queue runs the same jobs on the PR combined with the latest main, so a PR doesn't
+  # need updating with main itself, and `CI Gate` reports for the queue as it does for the PR.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -16,6 +20,10 @@ env:
   CARGO_NET_RETRY: 10
   RUSTUP_MAX_RETRIES: 10
   RUST_BACKTRACE: short
+  # The stable Rust toolchain for clippy, tests and builds. Keep this identical in ci-pr.yml and
+  # ci-push.yml: when the two drift, code that one clippy version accepts passes the PR checks and
+  # then fails on main. Bump it in both files together.
+  STABLE_RUST_TOOLCHAIN: "1.99.1"
 
 jobs:
   # Which of this PR's files decide whether the expensive jobs below have anything to say. The
@@ -30,10 +38,16 @@ jobs:
     outputs:
       e2e: ${{ steps.filter.outputs.e2e }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@v3.0.4
         id: filter
         with:
+          # In the merge queue there is no PR to list files from: compare the queued commit with
+          # the main it was built on. Both are empty, so unset, on a pull request.
+          base: ${{ github.event.merge_group.base_sha }}
+          ref: ${{ github.event.merge_group.head_sha }}
           filters: |
             # Everything the E2E job builds, boots or runs. Listed wide on purpose: an extra run
             # costs a runner, a missed one costs a regression that reaches main.
@@ -63,7 +77,9 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
@@ -73,11 +89,16 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    # ci-push denies warnings, so a lint that only warns here would pass the PR and fail on main.
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE_RUST_TOOLCHAIN }}
           components: clippy
       - name: Install native deps for rdkafka
         run: |
@@ -87,7 +108,7 @@ jobs:
             libcurl4-openssl-dev \
             libsasl2-dev \
             zlib1g-dev
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: just
           checksum: true
@@ -97,8 +118,10 @@ jobs:
     name: Spell Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: crate-ci/typos@v1
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: crate-ci/typos@v1.53.0
 
   ci-hack:
     name: Cargo Hack
@@ -107,11 +130,13 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE_RUST_TOOLCHAIN }}
       - name: Install native deps for rdkafka
         run: |
           sudo apt-get update
@@ -120,10 +145,10 @@ jobs:
             libcurl4-openssl-dev \
             libsasl2-dev \
             zlib1g-dev
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: just
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-hack
       - run: chmod +x scripts/ci-checks.sh
@@ -135,11 +160,13 @@ jobs:
     name: Unit Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE_RUST_TOOLCHAIN }}
       - name: Install native deps for rdkafka
         run: |
           sudo apt-get update
@@ -151,13 +178,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2.7.7
       - name: Run unit tests
         run: cargo test
+      # Each of these starts its own redis-server and stops it mid-test, so they are ignored by a
+      # plain `cargo test` and run here by name.
+      - name: Install redis-server
+        run: sudo apt-get install -y redis-server
+      - name: Run Redis outage tests
+        run: >-
+          cargo test -- --ignored --exact
+          redis::commands::tests::get_key_opt_tells_missing_from_unanswered
+          redis::connection_events::tests::pool_recovers_from_a_silent_and_a_replaced_server
 
   frontend-typecheck:
     name: Frontend Type Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4.4.0
         with:
           node-version: 20
           cache: npm
@@ -173,11 +211,13 @@ jobs:
     name: Helm Chart Validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Check for helm-charts changes
         id: helm-changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v3.0.4
         with:
           filters: |
             helm:
@@ -185,7 +225,7 @@ jobs:
 
       - name: Install Helm
         if: steps.helm-changes.outputs.helm == 'true'
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v4.3.1
 
       - name: Lint and validate chart
         if: steps.helm-changes.outputs.helm == 'true'
@@ -203,12 +243,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE_RUST_TOOLCHAIN }}
 
       - name: Install native deps for rdkafka
         run: |
@@ -222,7 +264,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.7.7
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: just
           checksum: true
@@ -230,7 +272,7 @@ jobs:
       - name: Install diesel CLI
         run: cargo install diesel_cli --no-default-features --features postgres --locked
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4.4.0
         with:
           node-version: 20
           cache: npm
@@ -254,9 +296,9 @@ jobs:
       - name: Start datastores
         run: |
           COMPOSE_PROFILES= docker compose --profile postgres-ghcr --profile analytics-clickhouse \
-            up -d postgresql redis kafka kafka-init clickhouse mailpit
+            up -d postgresql redis redis-outage kafka kafka-init clickhouse mailpit
           COMPOSE_PROFILES= docker compose --profile postgres-ghcr --profile analytics-clickhouse \
-            up -d --wait postgresql redis kafka clickhouse mailpit
+            up -d --wait postgresql redis redis-outage kafka clickhouse mailpit
 
       - name: Apply database schema
         run: just migrate-pg
@@ -284,7 +326,7 @@ jobs:
 
       - name: Upload Playwright report
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: playwright-report
           path: |
@@ -314,7 +356,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Require every upstream job to have succeeded or been skipped
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          echo '${{ toJSON(needs) }}' | jq .
-          echo '${{ toJSON(needs) }}' \
+          echo "${NEEDS_JSON}" | jq .
+          echo "${NEEDS_JSON}" \
             | jq -e 'all(.[]; .result == "success" or .result == "skipped")'

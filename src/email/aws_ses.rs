@@ -2,10 +2,12 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_config::BehaviorVersion;
 use aws_sdk_sesv2::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_sesv2::types::{Body, Content, Destination, EmailContent, Message};
-use aws_smithy_runtime::client::http::hyper_014::HyperClientBuilder;
+use aws_smithy_http_client::pool::{self, ConnectionPool};
+use aws_smithy_http_client::proxy::ProxyConfig;
+use aws_smithy_http_client::tls::{self, rustls_provider::CryptoMode};
+use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use error_stack::ResultExt;
-use hyper_proxy::{Intercept, Proxy, ProxyConnector};
 
 use crate::config::AwsSesEmailConfig;
 
@@ -83,16 +85,15 @@ impl AwsSesEmailClient {
     }
 }
 
-fn build_proxied_http_client(
-    proxy_url: &str,
-) -> Result<aws_smithy_runtime_api::client::http::SharedHttpClient, EmailError> {
-    let proxy_uri = proxy_url
-        .parse::<hyper014::Uri>()
+fn build_proxied_http_client(proxy_url: &str) -> Result<SharedHttpClient, EmailError> {
+    let proxy = ProxyConfig::all(proxy_url).map_err(|_| EmailError::MissingConfig)?;
+    let pool = ConnectionPool::builder()
+        .proxy_config(proxy)
+        .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+        .build_https()
         .map_err(|_| EmailError::MissingConfig)?;
-    let proxy = Proxy::new(Intercept::All, proxy_uri);
-    let connector = ProxyConnector::from_proxy(hyper014::client::HttpConnector::new(), proxy)
-        .map_err(|_| EmailError::MissingConfig)?;
-    Ok(HyperClientBuilder::new().build(connector))
+    let client = pool::Client::new(&pool).map_err(|_| EmailError::MissingConfig)?;
+    Ok(SharedHttpClient::new(client))
 }
 
 /// `SdkError`'s own `Display` renders as just "service error" or "dispatch failure",
@@ -197,5 +198,63 @@ impl EmailClient for AwsSesEmailClient {
             .attach_printable_lazy(|| format!("sender_email={}", self.sender_email))?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_sesv2::config::{retry::RetryConfig, Credentials, Region};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A send through the proxied client must reach the proxy: the pool opens its
+    /// connection on the runtime the request runs on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxied_client_sends_through_proxy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake proxy");
+        let proxy_url = format!("http://{}", listener.local_addr().expect("proxy addr"));
+
+        let proxy = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept proxy connection");
+            let mut buf = vec![0u8; 4096];
+            let read = socket.read(&mut buf).await.expect("read proxy request");
+            let _ = socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+                .await;
+            String::from_utf8_lossy(&buf[..read]).into_owned()
+        });
+
+        let http_client = build_proxied_http_client(&proxy_url).expect("build proxied client");
+        let config = aws_sdk_sesv2::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+            .retry_config(RetryConfig::disabled())
+            .http_client(http_client)
+            .build();
+        let client = aws_sdk_sesv2::Client::from_conf(config);
+
+        let result = client
+            .get_email_identity()
+            .email_identity("sender@example.com")
+            .send()
+            .await;
+        let err = result.expect_err("fake proxy refuses the tunnel");
+        let detail = describe_sdk_error(&err);
+        assert!(
+            !detail.contains("requires an active Tokio runtime"),
+            "pool had no runtime: {detail}"
+        );
+
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), proxy)
+            .await
+            .expect("proxy saw a request")
+            .expect("proxy task");
+        assert!(
+            request.starts_with("CONNECT email.us-east-1.amazonaws.com:443"),
+            "unexpected proxy request: {request}"
+        );
     }
 }

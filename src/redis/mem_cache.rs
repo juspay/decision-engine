@@ -1,5 +1,6 @@
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -97,12 +98,18 @@ impl SrScoreCache {
 //     `Vec<GatewayOutage>`) never cause lock contention under high concurrency.
 //   - `Arc::new(value)` in `store` runs before the lock is acquired for the
 //     same reason.
-//   - Bounded by `max_size` with expired-first eviction (falls back to
-//     arbitrary eviction only when no expired entry exists).
+//   - Bounded by `max_size`: a store into a full cache evicts an arbitrary
+//     entry, without scanning for an expired one.
+//   - `remove` and `clear` take the lock even under contention: an
+//     invalidation must never be skipped. Each one advances a generation, and
+//     `get_or_load` drops a value loaded before it, so a load that raced an
+//     invalidation cannot put the stale value back.
 pub struct TypedCache<T: Clone + Send + Sync> {
     data: std::sync::Mutex<HashMap<String, (Arc<T>, Instant)>>,
     ttl: Duration,
     max_size: usize,
+    /// Advanced, under the lock, by every `remove` and `clear`.
+    generation: AtomicU64,
 }
 
 impl<T: Clone + Send + Sync> TypedCache<T> {
@@ -111,7 +118,47 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
             data: std::sync::Mutex::new(HashMap::new()),
             ttl: Duration::from_millis(ttl_ms),
             max_size,
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// The cached value for `key`, or `load`'s answer, kept unless an entry was removed or the
+    /// cache cleared while it loaded (the answer may predate that invalidation). An `Err` from
+    /// `load` is returned and not kept, so the next call loads again.
+    pub async fn get_or_load<E, F>(&self, key: &str, load: impl FnOnce() -> F) -> Result<T, E>
+    where
+        F: std::future::Future<Output = Result<T, E>>,
+    {
+        if let Some(value) = self.get(key) {
+            return Ok(value);
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let value = load().await?;
+        self.store_if(key.to_string(), value.clone(), |current| {
+            current == generation
+        });
+        Ok(value)
+    }
+
+    /// Drops `key`, waiting for the lock if it is held.
+    pub fn remove(&self, key: &str) {
+        let mut data = self.lock();
+        data.remove(key);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Drops every entry, waiting for the lock if it is held.
+    pub fn clear(&self) {
+        let mut data = self.lock();
+        data.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Arc<T>, Instant)>> {
+        // The map stays consistent if a holder panicked: every update is a single insert or remove.
+        self.data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the cached value if present and within TTL.
@@ -134,19 +181,22 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
     /// Silently skips on lock contention or when at capacity
     /// with no expired entries to evict.
     pub fn store(&self, key: String, value: T) {
+        self.store_if(key, value, |_| true);
+    }
+
+    fn store_if(&self, key: String, value: T, generation_ok: impl FnOnce(u64) -> bool) {
         let arc = Arc::new(value); // heap allocation before the lock
         let Ok(mut data) = self.data.try_lock() else {
             return;
         };
-        if data.len() >= self.max_size {
-            let ttl = self.ttl;
-            let evict_key = data
-                .iter()
-                .find(|(_, (_, stored_at))| stored_at.elapsed() >= ttl)
-                .map(|(k, _)| k.clone())
-                .or_else(|| data.keys().next().cloned());
-            if let Some(k) = evict_key {
-                data.remove(&k);
+        if !generation_ok(self.generation.load(Ordering::Acquire)) {
+            return;
+        }
+        // Any entry makes room: an expired one already reads as a miss, so looking for one first
+        // would only hold the lock longer.
+        if data.len() >= self.max_size && !data.contains_key(&key) {
+            if let Some(evict) = data.keys().next().cloned() {
+                data.remove(&evict);
             }
         }
         data.insert(key, (arc, Instant::now()));
@@ -318,5 +368,86 @@ impl Registry {
             .map_err(|e| format!("Write lock error: {}", e))?;
         data.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod typed_cache_tests {
+    use super::TypedCache;
+
+    #[test]
+    fn a_stored_value_is_served_until_removed() {
+        let cache = TypedCache::new(60_000, 10);
+        cache.store("k".to_string(), 1);
+        assert_eq!(cache.get("k"), Some(1));
+        cache.remove("k");
+        assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn a_full_cache_takes_a_new_key_and_keeps_its_size() {
+        let cache = TypedCache::new(60_000, 2);
+        cache.store("a".to_string(), 1);
+        cache.store("b".to_string(), 2);
+        cache.store("b".to_string(), 3);
+        assert_eq!((cache.get("a"), cache.get("b")), (Some(1), Some(3)));
+        cache.store("c".to_string(), 4);
+        assert_eq!(cache.get("c"), Some(4));
+        let kept = ["a", "b"].iter().filter(|k| cache.get(k).is_some()).count();
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn clear_drops_every_entry() {
+        let cache = TypedCache::new(60_000, 10);
+        cache.store("a".to_string(), 1);
+        cache.store("b".to_string(), 2);
+        cache.clear();
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.get("b"), None);
+    }
+
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn a_loaded_value_is_kept_and_an_error_is_not() {
+        let cache = TypedCache::new(60_000, 10);
+        assert_eq!(
+            run(cache.get_or_load("k", || async { Err::<i32, _>("down") })),
+            Err("down")
+        );
+        assert_eq!(cache.get("k"), None);
+
+        assert_eq!(
+            run(cache.get_or_load("k", || async { Ok::<_, ()>(1) })),
+            Ok(1)
+        );
+        assert_eq!(
+            run(cache.get_or_load("k", || async { Ok::<_, ()>(2) })),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn a_value_loaded_across_an_invalidation_is_not_kept() {
+        let cache = TypedCache::new(60_000, 10);
+        let loaded = run(cache.get_or_load("k", || async {
+            cache.remove("k");
+            Ok::<_, ()>(1)
+        }));
+        assert_eq!(loaded, Ok(1));
+        assert_eq!(cache.get("k"), None);
+
+        let loaded = run(cache.get_or_load("k", || async {
+            cache.clear();
+            Ok::<_, ()>(2)
+        }));
+        assert_eq!(loaded, Ok(2));
+        assert_eq!(cache.get("k"), None);
     }
 }

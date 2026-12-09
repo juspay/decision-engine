@@ -5,14 +5,18 @@
 //! `gross`/`total_fee`. Everything Adyen-specific (report column names, the notification shape,
 //! the HMAC scheme, the download auth) is contained in this file.
 
-use std::sync::OnceLock;
-use std::time::Duration;
+use super::common::{
+    check_notification_size, http_client_without_redirects, lenient_string,
+    parse_notification_json, string_or_number, to_float,
+};
 
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use masking::{PeekInterface, Secret};
 use ring::hmac;
+use serde::de::{self, IgnoredAny};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cost_ingestion::connectors::csv_reader;
@@ -41,7 +45,11 @@ use crate::cost_ingestion::types::{
 /// the newer report supersedes that day cleanly.
 const FEE_RECORD_TYPES: [&str; 1] = ["Settled"];
 
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// The only notification that names a report to download.
+const REPORT_AVAILABLE: &str = "REPORT_AVAILABLE";
+
+/// Adyen serves report downloads from its own hosts (`ca-test.adyen.com`, `ca-live.adyen.com`).
+const ADYEN_DOMAIN: &str = "adyen.com";
 
 pub struct AdyenReportSource;
 
@@ -57,16 +65,6 @@ impl Default for AdyenReportSource {
     }
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(DOWNLOAD_TIMEOUT)
-            .build()
-            .expect("failed to build adyen report reqwest client")
-    })
-}
-
 #[async_trait]
 impl SettlementReportSource for AdyenReportSource {
     fn connector(&self) -> &'static str {
@@ -74,10 +72,8 @@ impl SettlementReportSource for AdyenReportSource {
     }
 
     fn peek_account(&self, raw_body: &[u8]) -> Result<String, IngestError> {
-        let item = notification_item(raw_body)?;
-        item.get("merchantAccountCode")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        notification_item(raw_body)?
+            .merchant_account_code
             .ok_or_else(|| {
                 IngestError::MalformedNotification("missing merchantAccountCode".to_string())
             })
@@ -93,47 +89,47 @@ impl SettlementReportSource for AdyenReportSource {
 
         // Adyen carries the HMAC in the body (additionalData.hmacSignature), not a header.
         let provided_sig = item
-            .get("additionalData")
-            .and_then(|a| a.get("hmacSignature"))
-            .and_then(Value::as_str)
+            .additional_data
+            .as_ref()
+            .and_then(|a| a.hmac_signature.as_deref())
             .ok_or_else(|| {
                 IngestError::MalformedNotification("missing hmacSignature".to_string())
             })?;
 
-        // NOTE: field set/ordering below follows Adyen's *standard* notification signing scheme.
-        // The exact payload for REPORT_AVAILABLE must be confirmed against Adyen docs before
-        // production (see architecture doc §7.7) — the HMAC *mechanism* here is correct.
         let payload = hmac_payload(&item);
         if !verify_hmac(&payload, provided_sig, secret.peek()) {
             return Err(IngestError::SignatureMismatch);
         }
 
-        let account = item
-            .get("merchantAccountCode")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        if item.event_code.as_deref() != Some(REPORT_AVAILABLE) {
+            return Err(IngestError::MalformedNotification(
+                "not a REPORT_AVAILABLE notification".to_string(),
+            ));
+        }
+
+        let account = item.merchant_account_code.clone().unwrap_or_default();
         // For REPORT_AVAILABLE the download URL is carried in `reason`; `pspReference` is unique.
-        let report_ref = item
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let report_ref = item.reason.clone().unwrap_or_default();
         let notification_id = item
-            .get("pspReference")
-            .and_then(Value::as_str)
+            .psp_reference
+            .clone()
             .filter(|s| !s.is_empty())
-            .unwrap_or(&report_ref)
-            .to_string();
+            .unwrap_or_else(|| report_ref.clone());
         let report_date = item
-            .get("eventDate")
-            .and_then(Value::as_str)
+            .event_date
+            .as_deref()
             .and_then(|d| d.get(0..10))
             .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
 
         if report_ref.is_empty() {
             return Err(IngestError::MalformedNotification(
                 "no report reference in notification".to_string(),
+            ));
+        }
+        // Adyen does not sign `reason`, so the report URL is held to Adyen hosts
+        if !is_adyen_report_url(&report_ref) {
+            return Err(IngestError::MalformedNotification(
+                "report URL is not an https Adyen URL".to_string(),
             ));
         }
 
@@ -155,8 +151,16 @@ impl SettlementReportSource for AdyenReportSource {
         // Report Service API key sent as `X-API-Key`. We store one string in `download_auth` and
         // disambiguate by the ':' — Basic auth is always "user:password"; an Adyen API key never
         // contains a colon, so a colon-less value is treated as the API key.
+        // The URL is held to Adyen's hosts here too, not only when the notification arrives, so a
+        // queued job can never send the merchant's report credentials anywhere else. Redirects are
+        // not followed for the same reason: `X-API-Key` would travel with them.
+        if !is_adyen_report_url(&note.report_ref) {
+            return Err(IngestError::Download(
+                "report URL is not an https Adyen URL".to_string(),
+            ));
+        }
         let auth = creds.download_auth.peek();
-        let request = http_client().get(&note.report_ref);
+        let request = http_client_without_redirects().get(&note.report_ref);
         let request = match auth.split_once(':') {
             Some((user, pass)) => request.basic_auth(user, Some(pass)),
             None => request.header("X-API-Key", auth),
@@ -284,104 +288,172 @@ impl SettlementReportSource for AdyenReportSource {
     }
 }
 
-/// Normalize an Adyen webhook body into a single `NotificationRequestItem`-shaped object,
-/// accepting both formats Adyen can post: the JSON envelope
-/// (`{"notificationItems":[{"NotificationRequestItem":{…}}]}`) and the legacy / "Test
-/// configuration" `application/x-www-form-urlencoded` post (flat `key=value` pairs, with the
-/// signature under `additionalData.hmacSignature` and amount split across `value`/`currency`).
-/// Everything downstream (`hmac_payload`, field extraction) reads this one shape.
-fn notification_item(raw_body: &[u8]) -> Result<Value, IngestError> {
-    // JSON envelope first: a form-urlencoded body isn't valid JSON, so this falls through.
-    if let Ok(v) = serde_json::from_slice::<Value>(raw_body) {
-        if let Some(item) = first_item(&v) {
-            return Ok(item.clone());
-        }
-        // Tolerate a bare NotificationRequestItem posted without the envelope.
-        if v.get("merchantAccountCode").is_some() {
-            return Ok(v);
-        }
-        return Err(IngestError::MalformedNotification(
-            "no NotificationRequestItem".to_string(),
-        ));
+/// The `NotificationRequestItem` fields this connector reads; everything else Adyen sends is
+/// skipped while parsing.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationItem {
+    #[serde(default, deserialize_with = "lenient_string")]
+    psp_reference: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    original_reference: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    merchant_account_code: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    merchant_reference: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    event_code: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    event_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    success: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    reason: Option<String>,
+    #[serde(default)]
+    amount: Option<Amount>,
+    #[serde(default)]
+    additional_data: Option<AdditionalData>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Amount {
+    /// Minor units: a JSON number in the JSON envelope, a string in the form post.
+    #[serde(default, deserialize_with = "string_or_number")]
+    value: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    currency: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AdditionalData {
+    #[serde(rename = "hmacSignature", default, deserialize_with = "lenient_string")]
+    hmac_signature: Option<String>,
+}
+
+/// Adyen's JSON envelope: `{"notificationItems":[{"NotificationRequestItem":{…}}]}`. Only the first
+/// item is read.
+#[derive(Deserialize)]
+struct Envelope {
+    #[serde(
+        rename = "notificationItems",
+        default,
+        deserialize_with = "first_entry"
+    )]
+    first: Option<EnvelopeEntry>,
+}
+
+#[derive(Deserialize)]
+struct EnvelopeEntry {
+    #[serde(rename = "NotificationRequestItem", default)]
+    item: Option<NotificationItem>,
+}
+
+/// Normalize an Adyen webhook body into a single [`NotificationItem`], accepting both formats Adyen
+/// can post: the JSON envelope and the legacy / "Test configuration"
+/// `application/x-www-form-urlencoded` post (flat `key=value` pairs, with the signature under
+/// `additionalData.hmacSignature` and amount split across `value`/`currency`). A bare
+/// `NotificationRequestItem` posted without the envelope is accepted too.
+fn notification_item(raw_body: &[u8]) -> Result<NotificationItem, IngestError> {
+    check_notification_size(raw_body)?;
+    // A JSON body is an object; a form-urlencoded one never starts with `{`.
+    if raw_body.trim_ascii_start().first() != Some(&b'{') {
+        return Ok(form_to_item(raw_body));
     }
-    Ok(form_to_item(raw_body))
+    if let Some(item) = parse_notification_json::<Envelope>(raw_body)?
+        .first
+        .and_then(|e| e.item)
+    {
+        return Ok(item);
+    }
+    let bare = parse_notification_json::<NotificationItem>(raw_body)?;
+    if bare.merchant_account_code.is_some() {
+        return Ok(bare);
+    }
+    Err(IngestError::MalformedNotification(
+        "no NotificationRequestItem".to_string(),
+    ))
 }
 
-/// First `NotificationRequestItem` in an Adyen JSON webhook envelope.
-fn first_item(v: &Value) -> Option<&Value> {
-    v.get("notificationItems")?
-        .as_array()?
-        .first()?
-        .get("NotificationRequestItem")
+/// `deserialize_with` for `notificationItems`: the first entry, with the rest skipped unread.
+fn first_entry<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<EnvelopeEntry>, D::Error> {
+    struct FirstEntry;
+
+    impl<'de> de::Visitor<'de> for FirstEntry {
+        type Value = Option<EnvelopeEntry>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of notification items")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let first = seq.next_element::<EnvelopeEntry>()?;
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(first)
+        }
+    }
+
+    deserializer.deserialize_any(FirstEntry)
 }
 
-/// Rebuild the `NotificationRequestItem` shape from Adyen's flat form-urlencoded post: `value` and
-/// `currency` fold into a nested `amount`, and dotted keys (`additionalData.hmacSignature`) become
-/// nested objects. All values stay strings — `hmac_payload`/`value_to_string` handle that.
-fn form_to_item(raw_body: &[u8]) -> Value {
-    let mut item = serde_json::Map::new();
-    let mut amount = serde_json::Map::new();
-    let mut additional = serde_json::Map::new();
+/// Build a [`NotificationItem`] from Adyen's flat form-urlencoded post: `value` and `currency` fold
+/// into `amount`, and `additionalData.hmacSignature` into `additional_data`. Other keys are ignored.
+fn form_to_item(raw_body: &[u8]) -> NotificationItem {
+    let mut item = NotificationItem::default();
+    let mut amount = Amount::default();
+    let mut additional = AdditionalData::default();
     for (k, v) in form_urlencoded::parse(raw_body) {
-        let value = Value::String(v.into_owned());
-        match k.as_ref() {
-            "value" => {
-                amount.insert("value".to_string(), value);
-            }
-            "currency" => {
-                amount.insert("currency".to_string(), value);
-            }
-            key => match key.strip_prefix("additionalData.") {
-                Some(sub) => {
-                    additional.insert(sub.to_string(), value);
-                }
-                None => {
-                    item.insert(key.to_string(), value);
-                }
-            },
-        }
+        let slot = match k.as_ref() {
+            "pspReference" => &mut item.psp_reference,
+            "originalReference" => &mut item.original_reference,
+            "merchantAccountCode" => &mut item.merchant_account_code,
+            "merchantReference" => &mut item.merchant_reference,
+            "eventCode" => &mut item.event_code,
+            "eventDate" => &mut item.event_date,
+            "success" => &mut item.success,
+            "reason" => &mut item.reason,
+            "value" => &mut amount.value,
+            "currency" => &mut amount.currency,
+            "additionalData.hmacSignature" => &mut additional.hmac_signature,
+            _ => continue,
+        };
+        *slot = Some(v.into_owned());
     }
-    if !amount.is_empty() {
-        item.insert("amount".to_string(), Value::Object(amount));
+    if amount.value.is_some() || amount.currency.is_some() {
+        item.amount = Some(amount);
     }
-    if !additional.is_empty() {
-        item.insert("additionalData".to_string(), Value::Object(additional));
+    if additional.hmac_signature.is_some() {
+        item.additional_data = Some(additional);
     }
-    Value::Object(item)
+    item
 }
 
 /// Adyen's colon-joined, backslash-escaped signing payload (standard-notification field order).
-fn hmac_payload(item: &Value) -> String {
-    let f = |key: &str| -> String {
-        item.get(key)
-            .and_then(Value::as_str)
+fn hmac_payload(item: &NotificationItem) -> String {
+    let f = |field: &Option<String>| -> String {
+        field
+            .as_deref()
             .unwrap_or_default()
             .replace('\\', "\\\\")
             .replace(':', "\\:")
     };
+    let amount = item.amount.as_ref();
     [
-        f("pspReference"),
-        f("originalReference"),
-        f("merchantAccountCode"),
-        f("merchantReference"),
-        item.pointer("/amount/value")
-            .map(value_to_string)
-            .unwrap_or_default(),
-        item.pointer("/amount/currency")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        f("eventCode"),
-        f("success"),
+        f(&item.psp_reference),
+        f(&item.original_reference),
+        f(&item.merchant_account_code),
+        f(&item.merchant_reference),
+        amount.and_then(|a| a.value.clone()).unwrap_or_default(),
+        amount.and_then(|a| a.currency.clone()).unwrap_or_default(),
+        f(&item.event_code),
+        f(&item.success),
     ]
     .join(":")
-}
-
-fn value_to_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
 }
 
 /// HMAC-SHA256 over `payload` with a hex-encoded Adyen key, base64-compared in constant time.
@@ -397,8 +469,26 @@ fn verify_hmac(payload: &str, provided_b64: &str, hex_key: &str) -> bool {
         .is_ok()
 }
 
+/// Whether `raw` is an `https` URL on an Adyen host, with no userinfo or explicit port — the only
+/// place report credentials are sent.
+fn is_adyen_report_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.host_str().is_some_and(|host| {
+            host == ADYEN_DOMAIN
+                || host
+                    .strip_suffix(ADYEN_DOMAIN)
+                    .is_some_and(|sub| sub.ends_with('.'))
+        })
+}
+
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -442,11 +532,6 @@ fn ic_bps(raw: &str) -> Option<f64> {
     arr.iter()
         .find(|e| e.get("t").and_then(Value::as_str) == Some("ic"))
         .and_then(|e| e.get("bps").and_then(Value::as_f64))
-}
-
-/// Parse a money cell; blanks/garbage become `0.0` (mirrors `par_extract.to_float`).
-fn to_float(s: &str) -> f64 {
-    s.trim().parse::<f64>().unwrap_or(0.0)
 }
 
 /// Parse Adyen's `Booking Date` (`"2026-01-16 00:00:53"`, optional timezone column) to a date.
@@ -578,6 +663,141 @@ ref2,Settled,visastandarddebit,visa,FR,EUR,100.00,0.05,0.00,0.02,0.20,\"[{\"\"t\
         );
         // no rate (trimmed export): unresolved ⇒ abstains, exactly as today.
         assert_eq!(SettledFeeRow::resolve_funding("cartebancaire", None), "");
+    }
+
+    /// A notification signed with hex key `74657374` ("test"), as Adyen would sign it.
+    fn signed_notification(event_code: &str, reason: &str) -> Vec<u8> {
+        let mut item = serde_json::json!({
+            "pspReference": "PSP1",
+            "merchantAccountCode": "Acct",
+            "eventCode": event_code,
+            "success": "true",
+            "reason": reason,
+            "amount": { "value": 0, "currency": "EUR" },
+        });
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"test");
+        let parsed: NotificationItem =
+            parse_notification_json(&serde_json::to_vec(&item).expect("item")).expect("item");
+        let sig = base64_encode(hmac::sign(&key, hmac_payload(&parsed).as_bytes()).as_ref());
+        item["additionalData"] = serde_json::json!({ "hmacSignature": sig });
+        serde_json::to_vec(&serde_json::json!({
+            "notificationItems": [{ "NotificationRequestItem": item }]
+        }))
+        .expect("notification")
+    }
+
+    fn parse(body: &[u8]) -> Result<ReportNotification, IngestError> {
+        AdyenReportSource::new().verify_and_parse_notification(
+            &HeaderMap::new(),
+            body,
+            &Secret::new("74657374".to_string()),
+        )
+    }
+
+    #[test]
+    fn a_report_notification_on_an_adyen_host_is_accepted() {
+        let url = "https://ca-test.adyen.com/reports/download/MerchantAccount/Acct/report.csv";
+        let note = parse(&signed_notification(REPORT_AVAILABLE, url)).expect("accepted");
+        assert_eq!(note.report_ref, url);
+        assert_eq!(note.notification_id, "PSP1");
+    }
+
+    #[test]
+    fn a_report_url_off_adyen_is_refused_though_signed() {
+        for url in [
+            "https://attacker.example/report.csv",
+            "https://adyen.com.attacker.example/report.csv",
+            "https://evil-adyen.com/report.csv",
+            "http://ca-test.adyen.com/report.csv",
+            "https://ca-test.adyen.com:8443/report.csv",
+            "https://user@ca-test.adyen.com/report.csv",
+            "not a url",
+        ] {
+            assert!(
+                matches!(
+                    parse(&signed_notification(REPORT_AVAILABLE, url)),
+                    Err(IngestError::MalformedNotification(_))
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_report_notifications_are_accepted() {
+        let url = "https://ca-test.adyen.com/reports/download/MerchantAccount/Acct/report.csv";
+        assert!(matches!(
+            parse(&signed_notification("AUTHORISATION", url)),
+            Err(IngestError::MalformedNotification(_))
+        ));
+    }
+
+    #[test]
+    fn a_signed_form_post_is_accepted() {
+        let url = "https://ca-test.adyen.com/reports/download/MerchantAccount/Acct/report.csv";
+        let unsigned = format!(
+            "pspReference=PSP2&merchantAccountCode=Acct&eventCode={REPORT_AVAILABLE}\
+             &success=true&reason={}&value=0&currency=EUR",
+            form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>()
+        );
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"test");
+        let payload = hmac_payload(&form_to_item(unsigned.as_bytes()));
+        let sig = base64_encode(hmac::sign(&key, payload.as_bytes()).as_ref());
+        let body = format!(
+            "{unsigned}&additionalData.hmacSignature={}",
+            form_urlencoded::byte_serialize(sig.as_bytes()).collect::<String>()
+        );
+        let note = parse(body.as_bytes()).expect("accepted");
+        assert_eq!(note.report_ref, url);
+        assert_eq!(note.notification_id, "PSP2");
+    }
+
+    #[test]
+    fn the_account_is_read_from_the_first_item_or_a_bare_item() {
+        let source = AdyenReportSource::new();
+        let envelope = serde_json::json!({
+            "live": "false",
+            "notificationItems": [
+                { "NotificationRequestItem": {
+                    "merchantAccountCode": "First",
+                    "amount": { "value": 1000, "currency": "EUR" },
+                    "additionalData": { "nested": { "deep": [1, 2, 3] } },
+                    "operations": ["CAPTURE"]
+                } },
+                { "NotificationRequestItem": { "merchantAccountCode": "Second" } }
+            ]
+        });
+        let body = serde_json::to_vec(&envelope).expect("body");
+        assert_eq!(source.peek_account(&body).expect("account"), "First");
+
+        let bare = br#"{"merchantAccountCode":"Bare","success":true}"#;
+        assert_eq!(source.peek_account(bare).expect("account"), "Bare");
+
+        assert!(matches!(
+            source.peek_account(br#"{"notificationItems":[]}"#),
+            Err(IngestError::MalformedNotification(_))
+        ));
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused_before_parsing() {
+        let source = AdyenReportSource::new();
+        let pad = "x".repeat(crate::cost_ingestion::source::MAX_NOTIFICATION_BYTES);
+        let json = format!(r#"{{"merchantAccountCode":"Acct","pad":"{pad}"}}"#);
+        let form = format!("merchantAccountCode=Acct&pad={pad}");
+        for body in [json, form] {
+            assert!(matches!(
+                source.peek_account(body.as_bytes()),
+                Err(IngestError::MalformedNotification(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn adyen_hosts() {
+        assert!(is_adyen_report_url("https://adyen.com/x"));
+        assert!(is_adyen_report_url("https://ca-live.adyen.com/x"));
+        assert!(!is_adyen_report_url("https://notadyen.com/x"));
     }
 
     #[test]

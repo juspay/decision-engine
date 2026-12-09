@@ -1,7 +1,5 @@
-#[cfg(feature = "mysql")]
-use crate::storage::schema::routing_algorithm::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::routing_algorithm::dsl;
+use crate::generics::Repository;
+use crate::storage::backend::schema::routing_algorithm::dsl;
 use crate::{
     error::ApiErrorResponse,
     euclid::{
@@ -10,34 +8,34 @@ use crate::{
         pm_filter_graph,
         types::{
             ActivateRoutingConfigRequest, AlgorithmType, Context, DeactivateRoutingConfigRequest,
-            ExperimentEndpoint, JsonifiedRoutingAlgorithm, KeyDataType, RoutingAlgorithmMapperNew,
-            RoutingBatchRequest, RoutingBatchResponse, RoutingDictionaryRecord,
-            RoutingEvaluateResponse, RoutingRequest, RoutingRule, SrDimensionConfig,
-            StaticRoutingAlgorithm, ELIGIBLE_DIMENSIONS,
+            ExperimentEndpoint, JsonifiedRoutingAlgorithm, KeyDataType, RoutingBatchRequest,
+            RoutingBatchResponse, RoutingDictionaryRecord, RoutingEvaluateResponse, RoutingRequest,
+            RoutingRule, RuleSelection, SrDimensionConfig, StaticRoutingAlgorithm,
+            ELIGIBLE_DIMENSIONS,
         },
         utils::{
             apply_default_fallback, generate_random_id, is_valid_enum_value,
             normalize_rule_value_types, validate_routing_rule,
         },
     },
-    types::service_configuration::{find_config_by_name, insert_config, update_config},
 };
 
+use crate::custom_extractors::{Json, MerchantFromPath, RequestIds, ScopedJson};
+use crate::euclid::algorithm_store;
 use crate::euclid::{
-    errors::EuclidErrors,
-    errors::ValidationErrorDetails,
-    types::{RoutingAlgorithmMapper, RoutingAlgorithmMapperUpdate},
+    errors::EuclidErrors, errors::ValidationErrorDetails, types::RoutingAlgorithmMapper,
 };
 use crate::generics::MeshError;
-use crate::{euclid::types::RoutingAlgorithm, logger, metrics};
-use axum::{extract::Path, response::IntoResponse, Json};
+use crate::redis::mem_cache::TypedCache;
+use crate::{euclid::types::RoutingAlgorithm, logger};
+use axum::response::IntoResponse;
 use diesel::{associations::HasTable, BoolExpressionMethods, ExpressionMethods};
 use error_stack::ResultExt;
+use once_cell::sync::Lazy;
 
 use crate::app::get_tenant_app_state;
 
 use crate::error::ContainerError;
-use crate::metrics::{API_LATENCY_HISTOGRAM, API_REQUEST_COUNTER, API_REQUEST_TOTAL_COUNTER};
 
 // ── Routing algorithm Redis cache ─────────────────────────────────────────────
 //
@@ -52,6 +50,65 @@ use crate::metrics::{API_LATENCY_HISTOGRAM, API_REQUEST_COUNTER, API_REQUEST_TOT
 // TTL  : cache_config.service_config_ttl (default 300s)
 
 const ROUTING_ALGO_CACHE_PREFIX: &str = "DE_routing_algo_eval:";
+
+// ── In-process copy ───────────────────────────────────────────────────────────
+//
+// Each pod keeps what it last read from the Redis entries above (or the database behind them)
+// under the same keys, for `MEMORY_TTL_MS`, so an evaluate reads no Redis.
+// Every write path drops a merchant's entries on this pod and, over the invalidation channel, on
+// every other pod; a pod that may have missed a message drops them all. The TTL bounds a lost one.
+
+const MEMORY_TTL_MS: u64 = 30_000;
+
+static ACTIVE_ALGORITHM_MEMORY: Lazy<TypedCache<CachedRoutingAlgorithm>> =
+    Lazy::new(|| TypedCache::new(MEMORY_TTL_MS, 10_000));
+
+static EXPERIMENT_SLOT_MEMORY: Lazy<TypedCache<Option<CachedRoutingAlgorithm>>> =
+    Lazy::new(|| TypedCache::new(MEMORY_TTL_MS, 10_000));
+
+/// Writes what a read loaded from the database into Redis for the other pods. Only into an empty
+/// key, so it never overwrites what an activation wrote, and only for `MEMORY_TTL_MS`: a read that
+/// raced a deactivation or update can bring the old rule back, and this bounds how long.
+async fn backfill_redis<V: serde::Serialize + std::fmt::Debug>(
+    state: &crate::app::TenantAppState,
+    key: &str,
+    value: V,
+) {
+    let ttl = (MEMORY_TTL_MS / 1000) as i64;
+    if let Err(e) = state
+        .redis_conn
+        .commands()
+        .serialize_and_set_key_if_not_exist(&key.into(), value, Some(ttl))
+        .await
+    {
+        logger::warn!(error = ?e, cache_key = %key, "Failed to back-fill the routing cache in Redis");
+    }
+}
+
+/// Drop this pod's copies of a merchant's active rules and experiments.
+pub(crate) fn evict_cached_routing_algorithms(merchant_id: &str) {
+    for algorithm_for in ALGORITHM_FOR_VALUES {
+        ACTIVE_ALGORITHM_MEMORY.remove(&routing_algo_cache_key(merchant_id, Some(algorithm_for)));
+        EXPERIMENT_SLOT_MEMORY.remove(&experiment_cache_key(merchant_id, algorithm_for));
+    }
+    ACTIVE_ALGORITHM_MEMORY.remove(&routing_algo_cache_key(merchant_id, None));
+}
+
+/// Drop this pod's copies of every merchant's active rules and experiments.
+pub(crate) fn clear_cached_routing_algorithms() {
+    ACTIVE_ALGORITHM_MEMORY.clear();
+    EXPERIMENT_SLOT_MEMORY.clear();
+}
+
+/// Drop a merchant's active rules and experiments from this pod's memory and every other pod's.
+/// Called after the Redis entries are written or deleted, so the next read finds the new state.
+async fn forget_routing_algorithms(merchant_id: &str) {
+    evict_cached_routing_algorithms(merchant_id);
+    crate::redis::invalidation::publish(crate::redis::invalidation::CacheKind::RoutingAlgorithm(
+        merchant_id.to_string(),
+    ))
+    .await;
+}
 
 /// Kept in sync with AlgorithmType (enforced by the test below).
 const ALGORITHM_FOR_VALUES: [&str; 4] = [
@@ -129,10 +186,7 @@ async fn cache_experiment_slot(
 ) {
     let key = experiment_cache_key(merchant_id, algorithm_for);
     let value = CachedExperimentSlot {
-        experiment: experiment.map(|algorithm| CachedRoutingAlgorithm {
-            id: algorithm.id.clone(),
-            algorithm_data: algorithm.algorithm_data.clone(),
-        }),
+        experiment: experiment.map(CachedRoutingAlgorithm::from),
     };
     let ttl = state.config.cache_config.service_config_ttl;
     if let Err(e) = state.redis_conn.set_key_with_ttl(&key, value, ttl).await {
@@ -158,6 +212,7 @@ async fn cache_activated_algorithm(
     } else {
         cache_routing_algorithm(state, merchant_id, algorithm).await;
     }
+    forget_routing_algorithms(merchant_id).await;
 }
 
 /// The experiment active in the experiment slot for `algorithm_for`, if any: Redis first, then the
@@ -168,48 +223,41 @@ async fn resolve_slot_experiment(
     algorithm_for: &str,
 ) -> Result<Option<RoutingAlgorithm>, ContainerError<EuclidErrors>> {
     let key = experiment_cache_key(merchant_id, algorithm_for);
-    if let Ok(cached) = state
-        .redis_conn
-        .get_key::<CachedExperimentSlot>(&key, "CachedExperimentSlot")
-        .await
-    {
-        return Ok(cached.experiment.map(|experiment| RoutingAlgorithm {
-            id: experiment.id,
-            created_by: merchant_id.to_string(),
-            name: String::new(),
-            description: String::new(),
-            metadata: None,
-            algorithm_data: experiment.algorithm_data,
-            algorithm_for: algorithm_for.to_string(),
-            created_at: time::PrimitiveDateTime::MIN,
-            modified_at: time::PrimitiveDateTime::MIN,
-        }));
-    }
-
-    let mapping = crate::generics::generic_find_one_optional::<
-        <RoutingAlgorithmMapper as HasTable>::Table,
-        _,
-        RoutingAlgorithmMapper,
-    >(
-        &state.db,
-        mapper_dsl::created_by
-            .eq(merchant_id.to_string())
-            .and(mapper_dsl::algorithm_for.eq(experiment_slot(algorithm_for))),
-    )
-    .await
-    .change_context(EuclidErrors::StorageError)?;
-    let experiment = match mapping {
-        Some(mapping) => crate::generics::generic_find_one_optional::<
-            <RoutingAlgorithm as HasTable>::Table,
-            _,
-            RoutingAlgorithm,
-        >(&state.db, dsl::id.eq(mapping.routing_algorithm_id))
-        .await
-        .change_context(EuclidErrors::StorageError)?,
-        None => None,
-    };
-    cache_experiment_slot(state, merchant_id, algorithm_for, experiment.as_ref()).await;
-    Ok(experiment)
+    let experiment = EXPERIMENT_SLOT_MEMORY
+        .get_or_load(&key, || async {
+            if let Ok(cached) = state
+                .redis_conn
+                .get_key::<CachedExperimentSlot>(&key, "CachedExperimentSlot")
+                .await
+            {
+                return Ok::<_, ContainerError<EuclidErrors>>(cached.experiment);
+            }
+            let mapping = RoutingAlgorithmMapper::find_optional(
+                &state.db,
+                mapper_dsl::created_by
+                    .eq(merchant_id.to_string())
+                    .and(mapper_dsl::algorithm_for.eq(experiment_slot(algorithm_for))),
+            )
+            .await
+            .change_context(EuclidErrors::StorageError)?;
+            let experiment = match mapping {
+                Some(mapping) => RoutingAlgorithm::find_optional(
+                    &state.db,
+                    dsl::id.eq(mapping.routing_algorithm_id),
+                )
+                .await
+                .change_context(EuclidErrors::StorageError)?,
+                None => None,
+            };
+            let experiment = experiment.as_ref().map(CachedRoutingAlgorithm::from);
+            let slot = CachedExperimentSlot {
+                experiment: experiment.clone(),
+            };
+            backfill_redis(state, &key, slot).await;
+            Ok(experiment)
+        })
+        .await?;
+    Ok(experiment.map(|experiment| experiment.into_algorithm(merchant_id, algorithm_for)))
 }
 
 /// The merchant's running payment experiment, from its experiment slot.
@@ -226,7 +274,7 @@ pub(crate) async fn active_payment_experiment(
         }
     };
     match serde_json::from_str::<StaticRoutingAlgorithm>(&algorithm.algorithm_data).ok()? {
-        StaticRoutingAlgorithm::AbTest(data) => Some((algorithm.id, data)),
+        StaticRoutingAlgorithm::AbTest(data) => Some((algorithm.id, *data)),
         _ => None,
     }
 }
@@ -267,10 +315,36 @@ async fn experiment_covering_payment(
         .then_some((experiment, data))
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedRoutingAlgorithm {
     id: String,
     algorithm_data: String,
+}
+
+impl From<&RoutingAlgorithm> for CachedRoutingAlgorithm {
+    fn from(algorithm: &RoutingAlgorithm) -> Self {
+        Self {
+            id: algorithm.id.clone(),
+            algorithm_data: algorithm.algorithm_data.clone(),
+        }
+    }
+}
+
+impl CachedRoutingAlgorithm {
+    /// The cached algorithm as routing reads it: only `id` and `algorithm_data` are kept.
+    fn into_algorithm(self, created_by: &str, algorithm_for: &str) -> RoutingAlgorithm {
+        RoutingAlgorithm {
+            id: self.id,
+            created_by: created_by.to_string(),
+            name: String::new(),
+            description: String::new(),
+            metadata: None,
+            algorithm_data: self.algorithm_data,
+            algorithm_for: algorithm_for.to_string(),
+            created_at: time::PrimitiveDateTime::MIN,
+            modified_at: time::PrimitiveDateTime::MIN,
+        }
+    }
 }
 
 fn routing_algo_cache_key(merchant_id: &str, algorithm_for: Option<&str>) -> String {
@@ -280,32 +354,17 @@ fn routing_algo_cache_key(merchant_id: &str, algorithm_for: Option<&str>) -> Str
     }
 }
 
-async fn cache_routing_algorithm_under_key(
-    state: &crate::app::TenantAppState,
-    key: String,
-    algorithm: &RoutingAlgorithm,
-) {
-    let value = CachedRoutingAlgorithm {
-        id: algorithm.id.clone(),
-        algorithm_data: algorithm.algorithm_data.clone(),
-    };
-    let ttl = state.config.cache_config.service_config_ttl;
-    if let Err(e) = state.redis_conn.set_key_with_ttl(&key, value, ttl).await {
-        logger::warn!(error = ?e, cache_key = %key, "Failed to cache routing algorithm in Redis — falling back to DB on next evaluate");
-    }
-}
-
 async fn cache_routing_algorithm(
     state: &crate::app::TenantAppState,
     merchant_id: &str,
     algorithm: &RoutingAlgorithm,
 ) {
-    cache_routing_algorithm_under_key(
-        state,
-        routing_algo_cache_key(merchant_id, Some(algorithm.algorithm_for.as_str())),
-        algorithm,
-    )
-    .await;
+    let key = routing_algo_cache_key(merchant_id, Some(algorithm.algorithm_for.as_str()));
+    let ttl = state.config.cache_config.service_config_ttl;
+    let value = CachedRoutingAlgorithm::from(algorithm);
+    if let Err(e) = state.redis_conn.set_key_with_ttl(&key, value, ttl).await {
+        logger::warn!(error = ?e, cache_key = %key, "Failed to cache routing algorithm in Redis — falling back to DB on next evaluate");
+    }
     // Drop the type-ambiguous legacy key so legacy evaluates never serve a stale entry.
     let legacy_key = routing_algo_cache_key(merchant_id, None);
     if let Err(e) = state.redis_conn.delete_key(&legacy_key).await {
@@ -328,6 +387,7 @@ async fn invalidate_routing_algorithm_cache(state: &crate::app::TenantAppState, 
             logger::warn!(error = ?e, merchant_id = %merchant_id, cache_key = %key, "Failed to invalidate routing algorithm cache");
         }
     }
+    forget_routing_algorithms(merchant_id).await;
 }
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -348,6 +408,18 @@ struct RoutingEvaluateAnalyticsDetails<'a> {
     response: &'a RoutingEvaluateResponse,
     rule_name: Option<&'a str>,
     preview_kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct RoutingBatchAnalyticsDetails<'a> {
+    request: &'a RoutingBatchRequest,
+    response: &'a RoutingBatchResponse,
+    created_by: &'a str,
+    algorithm_for: &'a Option<String>,
+    fallback_output: &'a Option<Vec<ConnectorInfo>>,
+    entry_count: usize,
+    failed_count: usize,
+    entries: &'a [Value],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,14 +534,10 @@ fn field_validation_failure(
 }
 
 pub async fn config_sr_dimensions(
-    Json(payload): Json<SrDimensionConfig>,
+    ScopedJson {
+        merchant, payload, ..
+    }: ScopedJson<SrDimensionConfig>,
 ) -> Result<Json<String>, ContainerError<EuclidErrors>> {
-    let timer = metrics::API_LATENCY_HISTOGRAM
-        .with_label_values(&["config_sr_dimensions"])
-        .start_timer();
-    metrics::API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["config_sr_dimensions"])
-        .inc();
     logger::debug!("Received SR Dimension config: {:?}", payload);
 
     // Validate dimensions against ELIGIBLE_DIMENSIONS
@@ -486,11 +554,6 @@ pub async fn config_sr_dimensions(
         .unwrap_or_default();
 
     if !invalid_dimensions.is_empty() {
-        metrics::API_REQUEST_COUNTER
-            .with_label_values(&["config_sr_dimensions", "failure"])
-            .inc();
-        timer.observe_duration();
-
         logger::error!(
             "Invalid dimensions found for merchant {}: {:?}",
             payload.merchant_id,
@@ -505,50 +568,22 @@ pub async fn config_sr_dimensions(
         .into());
     }
 
-    let mid = payload.merchant_id.clone();
-    let config = serde_json::to_string(&payload)
-        .change_context(EuclidErrors::FailedToSerializeJsonToString)?;
-    let name = format!("SR_DIMENSION_CONFIG_{}", mid);
-
-    let service_config = find_config_by_name(name.clone())
-        .await
-        .change_context(EuclidErrors::StorageError)?;
-    let result = match service_config {
-        Some(_) => {
-            logger::debug!(
-                "Updating existing SR Dimension config for merchant: {}",
-                mid
-            );
-            update_config(name, Some(config))
-                .await
-                .change_context(EuclidErrors::StorageError)
-        }
-        None => {
-            logger::debug!("Inserting new SR Dimension config for merchant: {}", mid);
-            insert_config(name, Some(config))
-                .await
-                .change_context(EuclidErrors::StorageError)
-        }
-    };
+    let result = crate::types::service_configuration::upsert::<
+        crate::types::service_configuration::SrDimensions,
+    >(&merchant, &payload)
+    .await
+    .change_context(EuclidErrors::StorageError);
 
     if let Err(_) = result {
-        metrics::API_REQUEST_COUNTER
-            .with_label_values(&["config_sr_dimensions", "failure"])
-            .inc();
-        timer.observe_duration();
         logger::error!(
             "Failed to insert or update SR Dimension config for merchant: {}",
-            mid
+            merchant
         );
         return Err(ContainerError::from(EuclidErrors::StorageError));
     }
-    metrics::API_REQUEST_COUNTER
-        .with_label_values(&["config_sr_dimensions", "success"])
-        .inc();
-    timer.observe_duration();
     logger::debug!(
         "SR Dimension configuration updated successfully for merchant: {}",
-        mid
+        merchant
     );
     Ok(Json(
         "SR Dimension configuration updated successfully".to_string(),
@@ -558,20 +593,19 @@ pub async fn config_sr_dimensions(
 /// Returns the merchant's SR dimension config (which dimensions clusters are split on). Empty
 /// `fields` when nothing is configured yet — so the dashboard can render the selector.
 pub async fn get_sr_dimensions(
-    Path(merchant_id): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<Json<SrDimensionConfig>, ContainerError<EuclidErrors>> {
-    let name = format!("SR_DIMENSION_CONFIG_{}", merchant_id);
-    let stored = find_config_by_name(name)
-        .await
-        .change_context(EuclidErrors::StorageError)?;
-    let config = stored
-        .and_then(|c| c.value)
-        .and_then(|v| serde_json::from_str::<SrDimensionConfig>(&v).ok())
-        .unwrap_or(SrDimensionConfig {
-            merchant_id,
-            ..Default::default()
-        });
-    Ok(Json(config))
+    use crate::types::service_configuration::{get, ConfigError, SrDimensions};
+    // A stored config that no longer parses is shown as unconfigured, so the selector still renders.
+    let stored = match get::<SrDimensions>(&merchant).await {
+        Ok(stored) => stored,
+        Err(error) if *error.current_context() == ConfigError::Invalid => None,
+        Err(error) => return Err(error.change_context(EuclidErrors::StorageError).into()),
+    };
+    Ok(Json(stored.unwrap_or(SrDimensionConfig {
+        merchant_id: merchant.as_str().to_string(),
+        ..Default::default()
+    })))
 }
 
 /// Hyperswitch SSO merchants route only through `/routing/hybrid`, so an experiment written from
@@ -588,43 +622,28 @@ fn scope_experiment_to_session(
 }
 
 pub async fn routing_create(
-    headers: axum::http::HeaderMap,
+    ids: RequestIds,
     session: Option<axum::Extension<crate::auth::AuthContext>>,
-    Json(payload): Json<Value>,
+    ScopedJson {
+        merchant,
+        payload: mut config,
+        ..
+    }: ScopedJson<RoutingRule>,
 ) -> Result<Json<RoutingDictionaryRecord>, ContainerError<EuclidErrors>> {
-    let timer = metrics::API_LATENCY_HISTOGRAM
-        .with_label_values(&["routing_create"])
-        .start_timer();
-    metrics::API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["routing_create"])
-        .inc();
-
     let state = get_tenant_app_state().await;
-    let request_id = headers
-        .get(crate::storage::consts::X_REQUEST_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let global_request_id = crate::analytics::global_request_id_from_headers(&headers);
-    let trace_id = crate::analytics::trace_id_from_headers(&headers);
+    let RequestIds {
+        request_id,
+        global_request_id,
+        trace_id,
+    } = ids;
 
-    // The serde message names the field that did not parse — and serde_path_to_error prefixes
-    // the JSON path to it, which matters for nested documents (volume contracts especially).
-    // Dropping either leaves the caller with a bare 400 and nothing to act on.
-    let mut config: RoutingRule =
-        serde_path_to_error::deserialize(payload.clone()).map_err(|error| {
-            error_stack::report!(EuclidErrors::InvalidRequest(format!(
-                "could not parse routing rule: {error}"
-            )))
-        })?;
+    // Preserve the typed request's secret annotations before normalization or mutation.
+    let payload = masking::masked_serialize(&config).unwrap_or(Value::Null);
 
     // Volume contracts are stored canonicalized (integer minor-unit amounts, tolerance in bps)
     // so every future consumer reads one representation.
     if let StaticRoutingAlgorithm::VolumeContract(contract_config) = &mut config.algorithm {
         if let Err(errors) = crate::euclid::volume_contract::canonicalize(contract_config) {
-            metrics::API_REQUEST_COUNTER
-                .with_label_values(&["routing_create", "failure"])
-                .inc();
-            timer.observe_duration();
             return Err(field_validation_failure(
                 "Volume contract amounts are invalid",
                 &errors,
@@ -633,7 +652,7 @@ pub async fn routing_create(
     }
     scope_experiment_to_session(&mut config.algorithm, session.as_deref());
     let create_flow_type = crate::analytics::refine_routing_create_flow_type(&config.algorithm);
-    let analytics_created_by = config.created_by.clone();
+    let analytics_created_by = merchant.as_str().to_string();
     let analytics_config_name = config.name.clone();
 
     logger::debug!("Received routing config: {:?}", config);
@@ -656,11 +675,6 @@ pub async fn routing_create(
 
                 let detailed_error = validation_result.to_error_message();
 
-                metrics::API_REQUEST_COUNTER
-                    .with_label_values(&["routing_create", "failure"])
-                    .inc();
-                timer.observe_duration();
-
                 return Err(ContainerError::new_with_status_code_and_payload(
                     EuclidErrors::FieldValidationFailed(detailed_error.clone()),
                     axum::http::StatusCode::BAD_REQUEST,
@@ -675,10 +689,6 @@ pub async fn routing_create(
         }
         Err(err) => {
             logger::error!(error = ?err, "Failed to validate routing rule configuration");
-            metrics::API_REQUEST_COUNTER
-                .with_label_values(&["routing_create", "failure"])
-                .inc();
-            timer.observe_duration();
             return Err(err);
         }
     }
@@ -692,7 +702,7 @@ pub async fn routing_create(
 
     let new_algo = RoutingAlgorithm {
         id: algorithm_id.clone(),
-        created_by: config.created_by,
+        created_by: merchant.as_str().to_string(),
         name: config.name.clone(),
         description: config.description.unwrap_or_default(),
         #[cfg(feature = "mysql")]
@@ -709,7 +719,7 @@ pub async fn routing_create(
         modified_at: timestamp,
     };
 
-    crate::generics::generic_insert(&state.db, new_algo)
+    algorithm_store::insert(&state.db, &merchant, new_algo)
         .await
         .map_err(|e| {
             logger::error!("{:?}", e);
@@ -724,26 +734,28 @@ pub async fn routing_create(
         timestamp,
     );
     logger::debug!("Response: {response:?}");
-    crate::analytics::DomainAnalyticsEvent::record_operation(
-        crate::analytics::AnalyticsFlowContext::new(
-            crate::analytics::ApiFlow::RuleBasedRouting,
-            create_flow_type,
-        ),
-        crate::analytics::AnalyticsRoute::RoutingCreate,
-        Some(analytics_created_by),
-        None,
+    crate::analytics::DomainAnalyticsEvent {
+        merchant_id: Some(analytics_created_by),
         request_id,
         global_request_id,
         trace_id,
-        Some("success".to_string()),
-        serialize_routing_create_analytics_details(&payload, &response, &analytics_config_name),
-        Some("routing_created".to_string()),
-    );
+        status: Some("success".to_string()),
+        details: serialize_routing_create_analytics_details(
+            &payload,
+            &response,
+            &analytics_config_name,
+        ),
+        event_stage: Some("routing_created".to_string()),
+        ..crate::analytics::DomainAnalyticsEvent::new(
+            crate::analytics::AnalyticsFlowContext::new(
+                crate::analytics::ApiFlow::RuleBasedRouting,
+                create_flow_type,
+            ),
+            crate::analytics::AnalyticsRoute::RoutingCreate,
+        )
+    }
+    .emit();
 
-    metrics::API_REQUEST_COUNTER
-        .with_label_values(&["routing_create", "success"])
-        .inc();
-    timer.observe_duration();
     Ok(Json(response))
 }
 
@@ -754,10 +766,7 @@ async fn fetch_algorithm_from_db_and_cache(
     merchant_id: &str,
     algorithm_for: Option<&str>,
 ) -> Result<RoutingAlgorithm, ContainerError<EuclidErrors>> {
-    #[cfg(feature = "mysql")]
-    use crate::storage::schema::routing_algorithm_mapper::dsl as db_mapper_dsl;
-    #[cfg(feature = "postgres")]
-    use crate::storage::schema_pg::routing_algorithm_mapper::dsl as db_mapper_dsl;
+    use crate::storage::backend::schema::routing_algorithm_mapper::dsl as db_mapper_dsl;
 
     // The merchant can hold one mapper row per algorithm_for slot (payment, payout, 3DS,
     // volume_commitment). Callers that omit `algorithm_for` are on the legacy payment flow and
@@ -765,11 +774,7 @@ async fn fetch_algorithm_from_db_and_cache(
     let mapper_algorithm_for = algorithm_for
         .map(str::to_string)
         .unwrap_or_else(|| AlgorithmType::Payment.to_string());
-    let mapper_result = crate::generics::generic_find_one::<
-        <RoutingAlgorithmMapper as HasTable>::Table,
-        _,
-        RoutingAlgorithmMapper,
-    >(
+    let mapper_result = RoutingAlgorithmMapper::find_one(
         &state.db,
         db_mapper_dsl::created_by
             .eq(merchant_id.to_string())
@@ -798,27 +803,24 @@ async fn fetch_algorithm_from_db_and_cache(
         }
     };
 
-    let algorithm = crate::generics::generic_find_one::<
-        <RoutingAlgorithm as HasTable>::Table,
-        _,
-        RoutingAlgorithm,
-    >(&state.db, dsl::id.eq(active_routing_algorithm_id.clone()))
-    .await
-    .inspect_err(|&e| {
-        logger::error!(
-            ?e,
-            "Failed to fetch RoutingAlgorithm for ID {:?}",
-            active_routing_algorithm_id
-        );
-    })
-    .change_context(EuclidErrors::StorageError)
-    .map_err(ContainerError::from)?;
+    let algorithm =
+        RoutingAlgorithm::find_one(&state.db, dsl::id.eq(active_routing_algorithm_id.clone()))
+            .await
+            .inspect_err(|&e| {
+                logger::error!(
+                    ?e,
+                    "Failed to fetch RoutingAlgorithm for ID {:?}",
+                    active_routing_algorithm_id
+                );
+            })
+            .change_context(EuclidErrors::StorageError)
+            .map_err(ContainerError::from)?;
 
     // Back-fill only the key shape this caller reads; never evict the legacy key here.
-    cache_routing_algorithm_under_key(
+    backfill_redis(
         state,
-        routing_algo_cache_key(merchant_id, algorithm_for),
-        &algorithm,
+        &routing_algo_cache_key(merchant_id, algorithm_for),
+        CachedRoutingAlgorithm::from(&algorithm),
     )
     .await;
     Ok(algorithm)
@@ -855,6 +857,8 @@ async fn build_no_active_algorithm_response(
         output: format_output(&output),
         evaluated_output,
         eligible_connectors,
+        selection: RuleSelection::NoActiveAlgorithm,
+        matched_rule: None,
     }
 }
 
@@ -871,21 +875,23 @@ async fn no_active_algorithm_response(
 ) -> RoutingEvaluateResponse {
     let response = build_no_active_algorithm_response(state, payload).await;
     if flows.emit_events {
-        crate::analytics::DomainAnalyticsEvent::record_rule_evaluation_preview(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                crate::analytics::FlowType::RoutingEvaluatePreview,
-            ),
-            Some(payload.created_by.clone()),
-            payload.payment_id.clone(),
-            preview_gateway(&response),
-            None,
-            Some(response.status.clone()),
-            serialize_routing_evaluate_analytics_details(payload, &response, None),
+        crate::analytics::DomainAnalyticsEvent {
+            merchant_id: Some(payload.created_by.clone()),
+            payment_id: payload.payment_id.clone(),
+            gateway: preview_gateway(&response),
+            status: Some(response.status.clone()),
+            details: serialize_routing_evaluate_analytics_details(payload, &response, None),
             request_id,
             global_request_id,
             trace_id,
-        );
+            ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
+                crate::analytics::AnalyticsFlowContext::new(
+                    crate::analytics::ApiFlow::RuleBasedRouting,
+                    crate::analytics::FlowType::RoutingEvaluatePreview,
+                ),
+            )
+        }
+        .emit();
     }
 
     response
@@ -900,35 +906,27 @@ async fn resolve_active_algorithm(
     algorithm_for: Option<&str>,
 ) -> Result<RoutingAlgorithm, ContainerError<EuclidErrors>> {
     let cache_key = routing_algo_cache_key(created_by, algorithm_for);
-
-    match state
-        .redis_conn
-        .get_key::<CachedRoutingAlgorithm>(&cache_key, "CachedRoutingAlgorithm")
-        .await
-    {
-        Ok(cached) => {
-            logger::debug!(
-                merchant_id = %created_by,
-                algorithm_id = %cached.id,
-                "routing_evaluate: cache hit"
-            );
-            Ok(RoutingAlgorithm {
-                id: cached.id,
-                created_by: created_by.to_string(),
-                name: String::new(),
-                description: String::new(),
-                metadata: None,
-                algorithm_data: cached.algorithm_data,
-                algorithm_for: String::new(),
-                created_at: time::PrimitiveDateTime::MIN,
-                modified_at: time::PrimitiveDateTime::MIN,
-            })
-        }
-        Err(_) => {
+    let cached = ACTIVE_ALGORITHM_MEMORY
+        .get_or_load(&cache_key, || async {
+            if let Ok(cached) = state
+                .redis_conn
+                .get_key::<CachedRoutingAlgorithm>(&cache_key, "CachedRoutingAlgorithm")
+                .await
+            {
+                logger::debug!(
+                    merchant_id = %created_by,
+                    algorithm_id = %cached.id,
+                    "routing_evaluate: cache hit"
+                );
+                return Ok::<_, ContainerError<EuclidErrors>>(cached);
+            }
             // Cache miss or stale entry — fetch from DB and back-fill
-            fetch_algorithm_from_db_and_cache(state, created_by, algorithm_for).await
-        }
-    }
+            let algorithm =
+                fetch_algorithm_from_db_and_cache(state, created_by, algorithm_for).await?;
+            Ok(CachedRoutingAlgorithm::from(&algorithm))
+        })
+        .await?;
+    Ok(cached.into_algorithm(created_by, ""))
 }
 
 /// Validates evaluation parameters against the global routing key config. Shared by the
@@ -999,6 +997,8 @@ async fn evaluate_algorithm_data(
 
     // Populated by the AbTest arm to tag analytics events with experiment context.
     let mut ab_evaluation: Option<AbEvaluation> = None;
+    // Set by the advanced algorithms, before the request's fallback replaces an unmatched answer.
+    let mut matched_rule: Option<String> = None;
 
     let (output, evaluated_output, rule_name): (Output, Vec<ConnectorInfo>, Option<String>) =
         match algorithm_data {
@@ -1062,6 +1062,7 @@ async fn evaluate_algorithm_data(
                     )
                 })?;
 
+                matched_rule = ir.rule_name.clone();
                 apply_default_fallback(&mut ir, payload.fallback_output.as_deref());
 
                 (ir.output, ir.evaluated_output, ir.rule_name)
@@ -1095,7 +1096,7 @@ async fn evaluate_algorithm_data(
                 );
 
                 let r = preview::evaluate_rule_arm(
-                    plan.side,
+                    &plan.side,
                     plan.projection.rule_algorithm_id.as_deref(),
                     payload,
                     &state.db,
@@ -1113,9 +1114,59 @@ async fn evaluate_algorithm_data(
                     });
                 }
                 preview_flow_type = r.flow_type;
+                matched_rule = r.matched_rule;
                 (r.output, r.evaluated_output, r.rule_name)
             }
         };
+
+    let mut selection = match rule_name.as_deref() {
+        Some("default_fallback") => RuleSelection::NoRuleMatched,
+        Some("default_selection") | None => RuleSelection::DefaultSelection,
+        Some(_) => RuleSelection::Matched,
+    };
+    let (output, evaluated_output, rule_name) = match payload
+        .fallback_output
+        .as_deref()
+        .filter(|fallback| !fallback.is_empty())
+    {
+        Some(fallback) => {
+            let routable_connectors = evaluated_output
+                .iter()
+                .filter(|connector| fallback.contains(connector))
+                .cloned()
+                .collect::<Vec<_>>();
+
+            if routable_connectors.is_empty() {
+                logger::warn!(
+                    rule_name = ?rule_name,
+                    chosen = ?evaluated_output,
+                    "routing_evaluation: answering with the fallback because no connector the rule chose is in fallback_output"
+                );
+                selection = RuleSelection::OutputNotEligible;
+                (
+                    Output::Priority(fallback.to_vec()),
+                    fallback.to_vec(),
+                    Some("default_fallback".to_string()),
+                )
+            } else if routable_connectors.len() == evaluated_output.len() {
+                (output, evaluated_output, rule_name)
+            } else {
+                logger::warn!(
+                    rule_name = ?rule_name,
+                    chosen = ?evaluated_output,
+                    routable_connectors = ?routable_connectors,
+                    "routing_evaluation: dropping connectors the rule chose that are not in fallback_output"
+                );
+                selection = RuleSelection::OutputPartiallyEligible;
+                (
+                    Output::Priority(routable_connectors.clone()),
+                    routable_connectors,
+                    Some("default_fallback".to_string()),
+                )
+            }
+        }
+        None => (output, evaluated_output, rule_name),
+    };
 
     let pm_filter_bundle = if pm_filter_graph::has_payment_method_type(parameters) {
         state.get_pm_filter_graph_bundle().await
@@ -1143,6 +1194,8 @@ async fn evaluate_algorithm_data(
         output: format_output(&output),
         evaluated_output,
         eligible_connectors,
+        selection,
+        matched_rule,
     };
 
     Ok(EvaluationOutcome {
@@ -1153,16 +1206,16 @@ async fn evaluate_algorithm_data(
     })
 }
 
-/// Attributes a real payment's rule decision to its A/B arm: the routing event the experiment
-/// results count, and the in-flight context the score update turns into an outcome event.
-/// Skipped when real-payment A/B tracking is off, the request carries no payment id, or no
-/// connector was selected.
+/// Attributes a real payment's rule decision to its A/B arm with the routing event the
+/// experiment results count; the payment's score updates supply its outcome. Skipped when
+/// real-payment A/B tracking is off, the request carries no payment id, or no connector was
+/// selected.
 async fn track_ab_rule_decision(
     payload: &RoutingRequest,
     response: &RoutingEvaluateResponse,
     ab: &AbEvaluation,
 ) {
-    use crate::decider::gatewaydecider::ab_test::{config, interceptor, outcome};
+    use crate::decider::gatewaydecider::ab_test::{config, interceptor, CostOutcome};
 
     let Some(payment_id) = payload.payment_id.as_deref().filter(|id| !id.is_empty()) else {
         return;
@@ -1183,30 +1236,20 @@ async fn track_ab_rule_decision(
         &ab.assignment,
         &ab.projection,
         Some(gateway.as_str()),
-    );
-    outcome::store_inflight(
-        payment_id,
-        &ab.assignment,
-        Some(gateway.as_str()),
-        true,
+        &CostOutcome::default(),
         amount,
     )
     .await;
 }
 
 pub async fn routing_evaluate(
-    headers: axum::http::HeaderMap,
-    Json(payload): Json<RoutingRequest>,
+    ids: RequestIds,
+    ScopedJson { payload, .. }: ScopedJson<RoutingRequest>,
 ) -> Result<Json<RoutingEvaluateResponse>, ContainerError<EuclidErrors>> {
-    let request_id = headers
-        .get(crate::storage::consts::X_REQUEST_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
     routing_evaluate_with_analytics(
-        headers,
+        ids,
         Json(payload),
         RoutingEvaluateAnalyticsFlows::routing_evaluate(),
-        request_id,
         ExperimentEndpoint::Evaluate,
         true,
     )
@@ -1218,26 +1261,18 @@ pub async fn routing_evaluate(
 /// outcome context for a real payment; `/routing/hybrid` clears it when its decider half records
 /// them instead.
 pub(crate) async fn routing_evaluate_with_analytics(
-    headers: axum::http::HeaderMap,
+    ids: RequestIds,
     Json(payload): Json<RoutingRequest>,
     flows: RoutingEvaluateAnalyticsFlows,
-    request_id: Option<String>,
     experiment_endpoint: ExperimentEndpoint,
     track_experiment_outcome: bool,
 ) -> Result<Json<RoutingEvaluateResponse>, ContainerError<EuclidErrors>> {
-    let mut timer = Some(
-        metrics::API_LATENCY_HISTOGRAM
-            .with_label_values(&[flows.metric_label])
-            .start_timer(),
-    );
-
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&[flows.metric_label])
-        .inc();
-
     let state = get_tenant_app_state().await;
-    let global_request_id = crate::analytics::global_request_id_from_headers(&headers);
-    let trace_id = crate::analytics::trace_id_from_headers(&headers);
+    let RequestIds {
+        request_id,
+        global_request_id,
+        trace_id,
+    } = ids;
     logger::debug!(
         payment_id = ?payload.payment_id,
         created_by = %payload.created_by,
@@ -1245,27 +1280,24 @@ pub(crate) async fn routing_evaluate_with_analytics(
         "Received routing evaluation request"
     );
     if flows.emit_events {
-        crate::analytics::DomainAnalyticsEvent::record_request_hit(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                crate::analytics::FlowType::RoutingEvaluateRequestHit,
-            ),
-            crate::analytics::AnalyticsRoute::RoutingEvaluate,
-            Some(payload.created_by.clone()),
-            payload.payment_id.clone(),
-            request_id.clone(),
-            global_request_id.clone(),
-            trace_id.clone(),
-            None,
-        );
+        crate::analytics::DomainAnalyticsEvent {
+            merchant_id: Some(payload.created_by.clone()),
+            payment_id: payload.payment_id.clone(),
+            request_id: request_id.clone(),
+            global_request_id: global_request_id.clone(),
+            trace_id: trace_id.clone(),
+            ..crate::analytics::DomainAnalyticsEvent::request_hit(
+                crate::analytics::AnalyticsFlowContext::new(
+                    crate::analytics::ApiFlow::RuleBasedRouting,
+                    crate::analytics::FlowType::RoutingEvaluateRequestHit,
+                ),
+                crate::analytics::AnalyticsRoute::RoutingEvaluate,
+            )
+        }
+        .emit();
     }
 
-    let update_failure_metrics = || {
-        API_REQUEST_COUNTER
-            .with_label_values(&[flows.metric_label, "failure"])
-            .inc();
-    };
-    let mut fail_preview = |err: ContainerError<EuclidErrors>, stage: &'static str| {
+    let fail_preview = |err: ContainerError<EuclidErrors>, stage: &'static str| {
         record_routing_evaluate_preview_error(
             &flows,
             &payload,
@@ -1275,10 +1307,6 @@ pub(crate) async fn routing_evaluate_with_analytics(
             global_request_id.clone(),
             trace_id.clone(),
         );
-        update_failure_metrics();
-        if let Some(timer) = timer.take() {
-            timer.observe_duration();
-        }
         Err(err)
     };
 
@@ -1322,12 +1350,6 @@ pub(crate) async fn routing_evaluate_with_analytics(
                             .as_ref()
                             .is_some_and(|fallback| !fallback.is_empty()) =>
                     {
-                        API_REQUEST_COUNTER
-                            .with_label_values(&[flows.metric_label, "success"])
-                            .inc();
-                        if let Some(timer) = timer.take() {
-                            timer.observe_duration();
-                        }
                         return Ok(Json(
                             no_active_algorithm_response(
                                 &flows,
@@ -1401,29 +1423,26 @@ pub(crate) async fn routing_evaluate_with_analytics(
                 rule_name.as_deref(),
             ),
         };
-        crate::analytics::DomainAnalyticsEvent::record_rule_evaluation_preview(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                preview_flow_type,
-            ),
-            Some(payload.created_by.clone()),
-            payload.payment_id.clone(),
-            preview_gateway(&response),
-            rule_name.clone(),
-            Some(response.status.clone()),
-            analytics_details,
+        crate::analytics::DomainAnalyticsEvent {
+            merchant_id: Some(payload.created_by.clone()),
+            payment_id: payload.payment_id.clone(),
+            gateway: preview_gateway(&response),
+            rule_name: rule_name.clone(),
+            status: Some(response.status.clone()),
+            details: analytics_details,
             request_id,
             global_request_id,
             trace_id,
-        );
+            ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
+                crate::analytics::AnalyticsFlowContext::new(
+                    crate::analytics::ApiFlow::RuleBasedRouting,
+                    preview_flow_type,
+                ),
+            )
+        }
+        .emit();
     }
 
-    API_REQUEST_COUNTER
-        .with_label_values(&[flows.metric_label, "success"])
-        .inc();
-    if let Some(timer) = timer.take() {
-        timer.observe_duration();
-    }
     Ok(Json(response))
 }
 
@@ -1440,26 +1459,15 @@ const MAX_BATCH_EVALUATIONS: usize = 50;
 /// `status: "error"` with empty outputs at its position instead, so one wallet type
 /// falling back does not take the others down with it.
 pub async fn routing_evaluate_batch(
-    headers: axum::http::HeaderMap,
-    Json(payload): Json<RoutingBatchRequest>,
+    ids: RequestIds,
+    ScopedJson { payload, .. }: ScopedJson<RoutingBatchRequest>,
 ) -> Result<Json<RoutingBatchResponse>, ContainerError<EuclidErrors>> {
-    let mut timer = Some(
-        metrics::API_LATENCY_HISTOGRAM
-            .with_label_values(&["routing_evaluate_batch"])
-            .start_timer(),
-    );
-
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["routing_evaluate_batch"])
-        .inc();
-
     let state = get_tenant_app_state().await;
-    let request_id = headers
-        .get(crate::storage::consts::X_REQUEST_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let global_request_id = crate::analytics::global_request_id_from_headers(&headers);
-    let trace_id = crate::analytics::trace_id_from_headers(&headers);
+    let RequestIds {
+        request_id,
+        global_request_id,
+        trace_id,
+    } = ids;
     // Shared across entries; carried through every log line and analytics event below.
     let batch_payment_id = uniform_payment_id(&payload.requests);
     logger::debug!(
@@ -1468,19 +1476,21 @@ pub async fn routing_evaluate_batch(
         entry_count = payload.requests.len(),
         "Received batch routing evaluation request"
     );
-    crate::analytics::DomainAnalyticsEvent::record_request_hit(
-        crate::analytics::AnalyticsFlowContext::new(
-            crate::analytics::ApiFlow::RuleBasedRouting,
-            crate::analytics::FlowType::RoutingEvaluateRequestHit,
-        ),
-        crate::analytics::AnalyticsRoute::RoutingEvaluate,
-        Some(payload.created_by.clone()),
-        batch_payment_id.clone(),
-        request_id.clone(),
-        global_request_id.clone(),
-        trace_id.clone(),
-        None,
-    );
+    crate::analytics::DomainAnalyticsEvent {
+        merchant_id: Some(payload.created_by.clone()),
+        payment_id: batch_payment_id.clone(),
+        request_id: request_id.clone(),
+        global_request_id: global_request_id.clone(),
+        trace_id: trace_id.clone(),
+        ..crate::analytics::DomainAnalyticsEvent::request_hit(
+            crate::analytics::AnalyticsFlowContext::new(
+                crate::analytics::ApiFlow::RuleBasedRouting,
+                crate::analytics::FlowType::RoutingEvaluateRequestHit,
+            ),
+            crate::analytics::AnalyticsRoute::RoutingEvaluate,
+        )
+    }
+    .emit();
 
     // One representative request for the batch: a whole-batch failure has no single entry to
     // attribute, but without it the audit records a request hit and never an outcome.
@@ -1495,7 +1505,7 @@ pub async fn routing_evaluate_batch(
             .unwrap_or_default(),
         algorithm_for: payload.algorithm_for.clone(),
     };
-    let mut fail_batch = |err: ContainerError<EuclidErrors>, stage: &'static str| {
+    let fail_batch = |err: ContainerError<EuclidErrors>, stage: &'static str| {
         record_routing_evaluate_preview_error(
             &RoutingEvaluateAnalyticsFlows::routing_evaluate(),
             &batch_error_payload,
@@ -1505,12 +1515,6 @@ pub async fn routing_evaluate_batch(
             global_request_id.clone(),
             trace_id.clone(),
         );
-        API_REQUEST_COUNTER
-            .with_label_values(&["routing_evaluate_batch", "failure"])
-            .inc();
-        if let Some(timer) = timer.take() {
-            timer.observe_duration();
-        }
         Err(err)
     };
 
@@ -1521,12 +1525,6 @@ pub async fn routing_evaluate_batch(
     // fallback; answering the empty batch with an empty result set keeps the contract
     // (`results[i]` answers `requests[i]`) and the noise out of both services' logs.
     if payload.requests.is_empty() {
-        API_REQUEST_COUNTER
-            .with_label_values(&["routing_evaluate_batch", "success"])
-            .inc();
-        if let Some(timer) = timer.take() {
-            timer.observe_duration();
-        }
         return Ok(Json(RoutingBatchResponse { results: vec![] }));
     }
     if payload.requests.len() > MAX_BATCH_EVALUATIONS {
@@ -1576,12 +1574,12 @@ pub async fn routing_evaluate_batch(
             let call_payment_id = batch_payment_id.clone();
             let mut entry_outcomes = Vec::with_capacity(payload.requests.len());
             let mut results = Vec::with_capacity(payload.requests.len());
-            for entry in payload.requests {
+            for entry in &payload.requests {
                 let entry_payload = RoutingRequest {
-                    payment_id: entry.payment_id,
+                    payment_id: entry.payment_id.clone(),
                     created_by: payload.created_by.clone(),
                     fallback_output: payload.fallback_output.clone(),
-                    parameters: entry.parameters,
+                    parameters: entry.parameters.clone(),
                     algorithm_for: payload.algorithm_for.clone(),
                 };
                 let response = build_no_active_algorithm_response(&state, &entry_payload).await;
@@ -1594,36 +1592,27 @@ pub async fn routing_evaluate_batch(
                 }));
                 results.push(response);
             }
+            let response = RoutingBatchResponse { results };
             // One preview event for the whole call: the batch is one evaluation moment,
             // and its per-entry answers live in the event's details.
-            crate::analytics::DomainAnalyticsEvent::record_rule_evaluation_preview(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::RuleBasedRouting,
-                    crate::analytics::FlowType::RoutingEvaluatePreview,
-                ),
-                Some(payload.created_by.clone()),
-                call_payment_id,
-                results.first().and_then(preview_gateway),
-                None,
-                Some("no_active_algorithm".to_string()),
-                serialize_batch_analytics_details(
-                    &payload.created_by,
-                    payload.algorithm_for.as_deref(),
-                    &payload.fallback_output,
-                    &entry_outcomes,
-                    0,
-                ),
-                request_id.clone(),
-                global_request_id.clone(),
-                trace_id.clone(),
-            );
-            API_REQUEST_COUNTER
-                .with_label_values(&["routing_evaluate_batch", "success"])
-                .inc();
-            if let Some(timer) = timer.take() {
-                timer.observe_duration();
+            crate::analytics::DomainAnalyticsEvent {
+                merchant_id: Some(payload.created_by.clone()),
+                payment_id: call_payment_id,
+                gateway: response.results.first().and_then(preview_gateway),
+                status: Some("no_active_algorithm".to_string()),
+                details: serialize_batch_analytics_details(&payload, &response, &entry_outcomes, 0),
+                request_id: request_id.clone(),
+                global_request_id: global_request_id.clone(),
+                trace_id: trace_id.clone(),
+                ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
+                    crate::analytics::AnalyticsFlowContext::new(
+                        crate::analytics::ApiFlow::RuleBasedRouting,
+                        crate::analytics::FlowType::RoutingEvaluatePreview,
+                    ),
+                )
             }
-            return Ok(Json(RoutingBatchResponse { results }));
+            .emit();
+            return Ok(Json(response));
         }
         Err(e) => return fail_batch(e, "batch_active_routing_lookup_failed"),
     };
@@ -1652,14 +1641,14 @@ pub async fn routing_evaluate_batch(
     let mut first_entry_error: Option<(ContainerError<EuclidErrors>, &'static str)> = None;
     let mut failed_entries: usize = 0;
     let mut results = Vec::with_capacity(payload.requests.len());
-    for entry in payload.requests {
+    for entry in &payload.requests {
         // Each entry is evaluated as if it were a single call sharing the batch's
         // identity; its outcome is folded into the one preview event the call records.
         let entry_payload = RoutingRequest {
-            payment_id: entry.payment_id,
+            payment_id: entry.payment_id.clone(),
             created_by: payload.created_by.clone(),
             fallback_output: payload.fallback_output.clone(),
-            parameters: entry.parameters,
+            parameters: entry.parameters.clone(),
             algorithm_for: payload.algorithm_for.clone(),
         };
 
@@ -1725,6 +1714,8 @@ pub async fn routing_evaluate_batch(
                     output: serde_json::Value::Null,
                     evaluated_output: Vec::new(),
                     eligible_connectors: Vec::new(),
+                    selection: RuleSelection::default(),
+                    matched_rule: None,
                 });
             }
         }
@@ -1744,27 +1735,30 @@ pub async fn routing_evaluate_batch(
     } else {
         ok_status
     };
-    crate::analytics::DomainAnalyticsEvent::record_rule_evaluation_preview(
-        crate::analytics::AnalyticsFlowContext::new(
-            crate::analytics::ApiFlow::RuleBasedRouting,
-            call_flow_type,
-        ),
-        Some(payload.created_by.clone()),
-        call_payment_id,
-        call_gateway,
-        call_rule_name,
-        Some(call_status),
-        serialize_batch_analytics_details(
-            &payload.created_by,
-            payload.algorithm_for.as_deref(),
-            &payload.fallback_output,
+    let response = RoutingBatchResponse { results };
+    crate::analytics::DomainAnalyticsEvent {
+        merchant_id: Some(payload.created_by.clone()),
+        payment_id: call_payment_id,
+        gateway: call_gateway,
+        rule_name: call_rule_name,
+        status: Some(call_status),
+        details: serialize_batch_analytics_details(
+            &payload,
+            &response,
             &entry_outcomes,
             failed_entries,
         ),
-        request_id.clone(),
-        global_request_id.clone(),
-        trace_id.clone(),
-    );
+        request_id: request_id.clone(),
+        global_request_id: global_request_id.clone(),
+        trace_id: trace_id.clone(),
+        ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
+            crate::analytics::AnalyticsFlowContext::new(
+                crate::analytics::ApiFlow::RuleBasedRouting,
+                call_flow_type,
+            ),
+        )
+    }
+    .emit();
     // Failed entries also surface once in error analytics, carrying the first
     // failure's error and stage; the details above name every failed entry.
     if let Some((error, stage)) = first_entry_error {
@@ -1778,13 +1772,7 @@ pub async fn routing_evaluate_batch(
             trace_id.clone(),
         );
     }
-    API_REQUEST_COUNTER
-        .with_label_values(&["routing_evaluate_batch", "success"])
-        .inc();
-    if let Some(timer) = timer.take() {
-        timer.observe_duration();
-    }
-    Ok(Json(RoutingBatchResponse { results }))
+    Ok(Json(response))
 }
 
 /// The one payment id a batch answers for, when every entry names the same one --
@@ -1797,26 +1785,23 @@ fn uniform_payment_id(requests: &[crate::euclid::types::RoutingBatchEntry]) -> O
         .then_some(first)
 }
 
-/// Call-level analytics details for a batch: the shared request fields plus one
-/// compact outcome per entry. Full request/response detail stays with the single
-/// endpoint, where one entry is the whole call -- and a compact shape keeps 50
-/// entries far under the details truncation limit.
+/// Full payloads and per-entry outcomes for one batch audit event.
 fn serialize_batch_analytics_details(
-    created_by: &str,
-    algorithm_for: Option<&str>,
-    fallback_output: &Option<Vec<ConnectorInfo>>,
+    request: &RoutingBatchRequest,
+    response: &RoutingBatchResponse,
     entries: &[Value],
     failed_count: usize,
 ) -> Option<String> {
-    serde_json::to_string(&json!({
-        "created_by": created_by,
-        "algorithm_for": algorithm_for,
-        "fallback_output": fallback_output,
-        "entry_count": entries.len(),
-        "failed_count": failed_count,
-        "entries": entries,
-    }))
-    .ok()
+    crate::analytics::serialize_details(&RoutingBatchAnalyticsDetails {
+        request,
+        response,
+        created_by: &request.created_by,
+        algorithm_for: &request.algorithm_for,
+        fallback_output: &request.fallback_output,
+        entry_count: entries.len(),
+        failed_count,
+        entries,
+    })
 }
 
 fn record_routing_evaluate_preview_error(
@@ -1854,42 +1839,39 @@ fn record_routing_evaluate_preview_error(
         .map(str::to_string)
         .unwrap_or_else(|| error.get_inner().to_string());
 
-    crate::analytics::DomainAnalyticsEvent::record_error(
-        crate::analytics::AnalyticsFlowContext::new(
-            crate::analytics::ApiFlow::RuleBasedRouting,
-            crate::analytics::FlowType::RoutingEvaluateError,
-        ),
-        crate::analytics::AnalyticsRoute::RoutingEvaluate,
-        Some(payload.created_by.clone()),
-        payload.payment_id.clone(),
+    crate::analytics::DomainAnalyticsEvent {
+        merchant_id: Some(payload.created_by.clone()),
+        payment_id: payload.payment_id.clone(),
         request_id,
         global_request_id,
         trace_id,
-        None,
-        Some("RULE_EVALUATE_PREVIEW".to_string()),
-        error_code,
-        error_message.clone(),
-        serialize_routing_evaluate_error_analytics_details(
+        routing_approach: Some("RULE_EVALUATE_PREVIEW".to_string()),
+        details: serialize_routing_evaluate_error_analytics_details(
             payload,
             &status,
             &error_message,
             &response_payload,
         ),
-        Some(event_stage.to_string()),
-        None,
-    );
+        event_stage: Some(event_stage.to_string()),
+        ..crate::analytics::DomainAnalyticsEvent::error(
+            crate::analytics::AnalyticsFlowContext::new(
+                crate::analytics::ApiFlow::RuleBasedRouting,
+                crate::analytics::FlowType::RoutingEvaluateError,
+            ),
+            crate::analytics::AnalyticsRoute::RoutingEvaluate,
+            error_code,
+            error_message.clone(),
+        )
+    }
+    .emit();
 }
 
-#[cfg(feature = "mysql")]
-use crate::storage::schema::routing_algorithm_mapper::dsl as mapper_dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::routing_algorithm_mapper::dsl as mapper_dsl;
+use crate::storage::backend::schema::routing_algorithm_mapper::dsl as mapper_dsl;
 
 /// Bump `modified_at` on activation of a volume contract — it anchors `test_minutes` cycles (see
 /// `volume_commitment::dsl::active_config`); other rule types keep it as a plain edit timestamp.
 async fn stamp_contract_activation(
-    #[cfg(feature = "mysql")] conn: &crate::storage::MysqlPoolConn,
-    #[cfg(feature = "postgres")] conn: &crate::storage::PgPoolConn,
+    conn: &crate::storage::backend::PoolConn,
     algorithm: &RoutingAlgorithm,
 ) -> Result<(), ContainerError<EuclidErrors>> {
     if algorithm.algorithm_for != AlgorithmType::VolumeCommitment.to_string() {
@@ -1941,279 +1923,283 @@ fn refresh_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) {
 }
 
 pub async fn activate_routing_rule(
-    Json(payload): Json<ActivateRoutingConfigRequest>,
+    ScopedJson {
+        merchant, payload, ..
+    }: ScopedJson<ActivateRoutingConfigRequest>,
 ) -> Result<(), ContainerError<EuclidErrors>> {
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["activate_routing_rule"])
-        .start_timer();
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["activate_routing_rule"])
-        .inc();
-
-    let update_failure_metrics = || {
-        API_REQUEST_COUNTER
-            .with_label_values(&["activate_routing_rule", "failure"])
-            .inc();
-    };
-
-    let state = get_tenant_app_state().await;
-    let conn = match state
-        .db
-        .get_conn()
-        .await
-        .map_err(|_| EuclidErrors::StorageError)
-    {
-        Ok(connection) => connection,
-        Err(e) => {
-            update_failure_metrics();
-            timer.observe_duration();
-            return Err(e.into());
-        }
-    };
-
-    // === Step 1: Find algorithm_for from RoutingAlgorithm table ===
-    // Keep the full struct so we can populate the Redis cache after a successful activate.
-    let algorithm = match crate::generics::generic_find_one::<
-        <RoutingAlgorithm as HasTable>::Table,
-        _,
-        RoutingAlgorithm,
-    >(&state.db, dsl::id.eq(payload.routing_algorithm_id.clone()))
-    .await
-    .change_context(EuclidErrors::RoutingAlgorithmNotFound(
-        payload.routing_algorithm_id.clone(),
-    )) {
-        Ok(algo) => algo,
-        Err(e) => {
-            update_failure_metrics();
-            timer.observe_duration();
-            return Err(e.into());
-        }
-    };
-    let algorithm_for = algorithm.algorithm_for.clone();
-
-    // An experiment runs in its own slot beside the active rule for its transaction type, so the
-    // rule stays active, and listed as active, while the experiment runs and after it stops.
-    let is_experiment = is_experiment_algorithm(&algorithm);
-    let slot = if is_experiment {
-        experiment_slot(&algorithm_for)
-    } else {
-        algorithm_for.clone()
-    };
-    // === Step 2: Try to find existing entry for (created_by, slot) ===
-    let maybe_existing = crate::generics::generic_find_one::<
-        <RoutingAlgorithmMapper as HasTable>::Table,
-        _,
-        RoutingAlgorithmMapper,
-    >(
-        &state.db,
-        mapper_dsl::created_by
-            .eq(payload.created_by.clone())
-            .and(mapper_dsl::algorithm_for.eq(slot.clone())),
-    )
-    .await
-    .ok();
-
-    if let Some(existing) = maybe_existing {
-        if existing.routing_algorithm_id != payload.routing_algorithm_id {
-            // === Step 3a: Update routing_algorithm_id in place ===
-            let predicate = mapper_dsl::created_by
-                .eq(payload.created_by.clone())
-                .and(mapper_dsl::algorithm_for.eq(slot.clone()));
-
-            let values = RoutingAlgorithmMapperUpdate {
-                routing_algorithm_id: payload.routing_algorithm_id.clone(),
-                algorithm_for: slot.clone(),
-            };
-
-            match crate::generics::generic_update_if_present::<
-                <RoutingAlgorithmMapper as HasTable>::Table,
-                RoutingAlgorithmMapperUpdate,
-                _,
-            >(&conn, predicate, values)
+    let run = async {
+        let state = get_tenant_app_state().await;
+        let conn = state
+            .db
+            .get_conn()
             .await
-            .change_context(EuclidErrors::StorageError)
-            {
-                Ok(_) => {
-                    if let Err(e) = stamp_contract_activation(&conn, &algorithm).await {
-                        update_failure_metrics();
-                        timer.observe_duration();
-                        return Err(e);
-                    }
-                    cache_activated_algorithm(
-                        &state,
-                        &payload.created_by,
-                        &algorithm,
-                        is_experiment,
-                    )
-                    .await;
-                    // The old document's plan must not steer for the new one.
-                    clear_volume_commitment_plan(&algorithm.algorithm_for, &payload.created_by)
-                        .await;
-                    refresh_volume_commitment_plan(&algorithm.algorithm_for, &payload.created_by);
-                    API_REQUEST_COUNTER
-                        .with_label_values(&["activate_routing_rule", "success"])
-                        .inc();
-                    timer.observe_duration();
-                    return Ok(());
-                }
-                Err(e) => {
-                    update_failure_metrics();
-                    timer.observe_duration();
-                    return Err(e.into());
-                }
-            }
-        }
-        // Already active with the same algorithm — refresh the cache TTL
-        cache_activated_algorithm(&state, &payload.created_by, &algorithm, is_experiment).await;
-        refresh_volume_commitment_plan(&algorithm.algorithm_for, &payload.created_by);
-        API_REQUEST_COUNTER
-            .with_label_values(&["activate_routing_rule", "success"])
-            .inc();
-        timer.observe_duration();
-        return Ok(());
-    }
+            .map_err(|_| EuclidErrors::StorageError)?;
 
-    // === Step 3b: Insert new if not present ===
-    let merchant_id_for_cache = payload.created_by.clone();
-    let mapper_entry =
-        RoutingAlgorithmMapperNew::new(payload.created_by, payload.routing_algorithm_id, slot);
+        // Only the merchant's own algorithm can be activated; another merchant's id reads as
+        // not-found.
+        let algorithm = algorithm_store::find(&state.db, &merchant, &payload.routing_algorithm_id)
+            .await
+            .change_context(EuclidErrors::RoutingAlgorithmNotFound(
+                payload.routing_algorithm_id.clone(),
+            ))?;
 
-    match crate::generics::generic_insert(&state.db, mapper_entry)
-        .await
-        .change_context(EuclidErrors::StorageError)
-    {
-        Ok(_) => {
-            if let Err(e) = stamp_contract_activation(&conn, &algorithm).await {
-                update_failure_metrics();
-                timer.observe_duration();
-                return Err(e);
+        // An experiment runs in its own slot beside the active rule for its transaction type, so
+        // the rule stays active, and listed as active, while the experiment runs and after it
+        // stops.
+        let is_experiment = is_experiment_algorithm(&algorithm);
+        let slot = if is_experiment {
+            experiment_slot(&algorithm.algorithm_for)
+        } else {
+            algorithm.algorithm_for.clone()
+        };
+
+        let occupant = algorithm_store::find_slot(&state.db, &merchant, &slot)
+            .await
+            .change_context(EuclidErrors::StorageError)?;
+        // Activating an experiment again resumes it: its guardrail counts, and its stopped
+        // variants, carry on as they were.
+        let changed = match occupant {
+            // Already active with the same algorithm: only the cache TTL is refreshed.
+            Some(mapping) if mapping.routing_algorithm_id == algorithm.id => false,
+            Some(_) => {
+                algorithm_store::repoint_slot(&state.db, &merchant, &slot, &algorithm)
+                    .await
+                    .change_context(EuclidErrors::StorageError)?;
+                true
             }
-            cache_activated_algorithm(&state, &merchant_id_for_cache, &algorithm, is_experiment)
-                .await;
-            clear_volume_commitment_plan(&algorithm.algorithm_for, &merchant_id_for_cache).await;
-            refresh_volume_commitment_plan(&algorithm.algorithm_for, &merchant_id_for_cache);
-            API_REQUEST_COUNTER
-                .with_label_values(&["activate_routing_rule", "success"])
-                .inc();
-            timer.observe_duration();
-            Ok(())
+            None => {
+                algorithm_store::occupy_slot(&state.db, &merchant, &slot, &algorithm)
+                    .await
+                    .change_context(EuclidErrors::StorageError)?;
+                true
+            }
+        };
+
+        if changed {
+            stamp_contract_activation(&conn, &algorithm).await?;
         }
-        Err(e) => {
-            update_failure_metrics();
-            timer.observe_duration();
-            Err(e.into())
+        cache_activated_algorithm(&state, merchant.as_str(), &algorithm, is_experiment).await;
+        if changed {
+            // The old document's plan must not steer for the new one.
+            clear_volume_commitment_plan(&algorithm.algorithm_for, merchant.as_str()).await;
         }
-    }
+        refresh_volume_commitment_plan(&algorithm.algorithm_for, merchant.as_str());
+        Ok::<_, ContainerError<EuclidErrors>>(())
+    };
+
+    let outcome = run.await;
+    outcome
 }
 
 pub async fn deactivate_routing_rule(
-    Json(payload): Json<DeactivateRoutingConfigRequest>,
+    ScopedJson {
+        merchant, payload, ..
+    }: ScopedJson<DeactivateRoutingConfigRequest>,
 ) -> Result<(), ContainerError<EuclidErrors>> {
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["deactivate_routing_rule"])
-        .start_timer();
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["deactivate_routing_rule"])
-        .inc();
+    let run = async {
+        let state = get_tenant_app_state().await;
+        let algorithm = algorithm_store::find(&state.db, &merchant, &payload.routing_algorithm_id)
+            .await
+            .change_context(EuclidErrors::RoutingAlgorithmNotFound(
+                payload.routing_algorithm_id.clone(),
+            ))?;
 
-    let update_failure_metrics = || {
-        API_REQUEST_COUNTER
-            .with_label_values(&["deactivate_routing_rule", "failure"])
-            .inc();
+        // Either slot: a rule is active in its transaction type's slot, an experiment in the
+        // experiment slot beside it. Idempotent: an algorithm that is not active succeeds.
+        let Some(mapping) = algorithm_store::find_activation(&state.db, &merchant, &algorithm.id)
+            .await
+            .change_context(EuclidErrors::StorageError)?
+        else {
+            logger::debug!(
+                "No active mapping found for routing algorithm {} and merchant {} - already deactivated",
+                algorithm.id,
+                merchant
+            );
+            return Ok(());
+        };
+
+        algorithm_store::vacate(&state.db, &merchant, &mapping)
+            .await
+            .change_context(EuclidErrors::StorageError)?;
+        logger::debug!(
+            "Deactivated routing algorithm {} for merchant {}",
+            algorithm.id,
+            merchant
+        );
+        invalidate_routing_algorithm_cache(&state, merchant.as_str()).await;
+        clear_volume_commitment_plan(&algorithm.algorithm_for, merchant.as_str()).await;
+        Ok::<_, ContainerError<EuclidErrors>>(())
     };
+
+    let outcome = run.await;
+    outcome
+}
+
+fn utc_now() -> time::PrimitiveDateTime {
+    let now = time::OffsetDateTime::now_utc();
+    time::PrimitiveDateTime::new(now.date(), now.time())
+}
+
+/// Stop the variant that breached its guardrail. Its payments are routed by the live setup from then
+/// on, untracked, while the experiment's other variants keep running. When it was the last running variant the
+/// whole experiment stops instead; the regular routing rule remains active either way.
+pub(crate) async fn stop_breached_payment_experiment(
+    merchant_id: &str,
+    experiment_id: &str,
+    variant_id: &str,
+) -> Result<(), String> {
+    use crate::decider::gatewaydecider::ab_test::arms;
 
     let state = get_tenant_app_state().await;
-    let conn = match state
-        .db
-        .get_conn()
+    // Internal work, since the guardrail only names experiments that routed this merchant's payments.
+    let merchant = crate::auth::AuthorizedMerchant::internal(merchant_id);
+    let payment = AlgorithmType::Payment.to_string();
+    let slot = experiment_slot(&payment);
+
+    let occupant = algorithm_store::find_slot(&state.db, &merchant, &slot)
         .await
-        .map_err(|_| EuclidErrors::StorageError)
+        .map_err(|e| format!("{e:?}"))?;
+    if occupant
+        .as_ref()
+        .is_none_or(|mapping| mapping.routing_algorithm_id != experiment_id)
     {
-        Ok(connection) => connection,
-        Err(e) => {
-            update_failure_metrics();
-            timer.observe_duration();
-            return Err(e.into());
-        }
-    };
+        // The experiment is no longer running, so the variant gets no traffic either.
+        return stop_whole_experiment(
+            &state,
+            &merchant,
+            experiment_id,
+            &format!("variant {variant_id} breached its guardrail"),
+        )
+        .await;
+    }
 
-    // === Step 1: Find algorithm_for from RoutingAlgorithm table ===
-    let algorithm_for = match crate::generics::generic_find_one::<
-        <RoutingAlgorithm as HasTable>::Table,
-        _,
-        RoutingAlgorithm,
-    >(&state.db, dsl::id.eq(payload.routing_algorithm_id.clone()))
-    .await
-    .change_context(EuclidErrors::RoutingAlgorithmNotFound(
-        payload.routing_algorithm_id.clone(),
-    )) {
-        Ok(algorithm) => algorithm.algorithm_for,
-        Err(e) => {
-            update_failure_metrics();
-            timer.observe_duration();
-            return Err(e.into());
-        }
+    let algorithm = algorithm_store::find(&state.db, &merchant, experiment_id)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let StaticRoutingAlgorithm::AbTest(mut data) =
+        serde_json::from_str::<StaticRoutingAlgorithm>(&algorithm.algorithm_data)
+            .map_err(|e| e.to_string())?
+    else {
+        return Err("the experiment slot holds an algorithm that is not an experiment".into());
     };
+    let running = arms::running_variant_ids(&data);
+    if !running.iter().any(|id| id == variant_id) {
+        // Already stopped by an earlier attempt or another instance. That attempt may have saved
+        // the definition but failed to drop the cached slot, so drop it again before finishing.
+        drop_cached_experiment(&state, merchant_id).await?;
+        return Ok(());
+    }
+    if running.len() == 1 {
+        return stop_whole_experiment(
+            &state,
+            &merchant,
+            experiment_id,
+            &format!("variant {variant_id} breached its guardrail"),
+        )
+        .await;
+    }
 
-    // === Step 2: Find the active mapping for (created_by, routing_algorithm_id) ===
-    // Either slot: a rule is active in its transaction type's slot, an experiment in the
-    // experiment slot beside it.
-    let existing_mapping = crate::generics::generic_find_one::<
-        <RoutingAlgorithmMapper as HasTable>::Table,
-        _,
-        RoutingAlgorithmMapper,
-    >(
+    // Several variants are running, so `variants` is set: the single-variant format has one.
+    let Some(variant) = data
+        .variants
+        .as_mut()
+        .and_then(|variants| variants.iter_mut().find(|v| v.id == variant_id))
+    else {
+        return Err(format!("variant {variant_id} is not in the experiment"));
+    };
+    variant.stopped = true;
+    let updated =
+        serde_json::to_string(&StaticRoutingAlgorithm::AbTest(data)).map_err(|e| e.to_string())?;
+    let replaced = algorithm_store::replace_definition_if_unchanged(
         &state.db,
-        mapper_dsl::created_by
-            .eq(payload.created_by.clone())
-            .and(mapper_dsl::routing_algorithm_id.eq(payload.routing_algorithm_id.clone())),
+        &merchant,
+        experiment_id,
+        &algorithm.algorithm_data,
+        updated,
+        utc_now(),
     )
     .await
-    .ok();
-
-    // === Step 3: Delete the mapping if found (idempotent - return success if not found) ===
-    if let Some(mapping) = existing_mapping {
-        let predicate = mapper_dsl::id.eq(mapping.id);
-
-        match crate::generics::generic_delete::<<RoutingAlgorithmMapper as HasTable>::Table, _>(
-            &conn, predicate,
-        )
-        .await
-        .change_context(EuclidErrors::StorageError)
-        {
-            Ok(_) => {
-                logger::debug!(
-                    "Deactivated routing algorithm {} for merchant {}",
-                    payload.routing_algorithm_id,
-                    payload.created_by
-                );
-                invalidate_routing_algorithm_cache(&state, &payload.created_by).await;
-                clear_volume_commitment_plan(&algorithm_for, &payload.created_by).await;
-                API_REQUEST_COUNTER
-                    .with_label_values(&["deactivate_routing_rule", "success"])
-                    .inc();
-                timer.observe_duration();
-                Ok(())
-            }
-            Err(e) => {
-                update_failure_metrics();
-                timer.observe_duration();
-                Err(e.into())
-            }
-        }
-    } else {
-        // Idempotent: if the mapping doesn't exist, return success
-        logger::debug!(
-            "No active mapping found for routing algorithm {} and merchant {} - already deactivated",
-            payload.routing_algorithm_id,
-            payload.created_by
-        );
-        API_REQUEST_COUNTER
-            .with_label_values(&["deactivate_routing_rule", "success"])
-            .inc();
-        timer.observe_duration();
-        Ok(())
+    .map_err(|e| format!("{e:?}"))?;
+    if !replaced {
+        // Another writer, such as a stop for a different variant, changed the definition after it
+        // was read. Later feedback retries against the new definition.
+        return Err("the experiment changed while stopping the variant".into());
     }
+    // Drop the cached slot so every instance reads the updated definition on its next payment.
+    drop_cached_experiment(&state, merchant_id).await?;
+    logger::warn!(merchant_id = %merchant_id, experiment_id = %experiment_id,
+        variant_id = %variant_id, "A/B variant stopped after guardrail breach");
+    Ok(())
+}
+
+/// Drop the merchant's cached payment experiment slot, so the next read loads it from the
+/// database. Fails when Redis is unavailable, leaving the stop to be retried on later feedback.
+async fn drop_cached_experiment(
+    state: &crate::app::TenantAppState,
+    merchant_id: &str,
+) -> Result<(), String> {
+    let key = experiment_cache_key(merchant_id, &AlgorithmType::Payment.to_string());
+    let deleted = state
+        .redis_conn
+        .delete_key(&key)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"));
+    forget_routing_algorithms(merchant_id).await;
+    deleted
+}
+
+/// Stop the experiment whose last running variant breached its guardrail.
+/// The conditional delete cannot remove a replacement experiment activated in the meantime.
+async fn stop_whole_experiment(
+    state: &crate::app::TenantAppState,
+    merchant: &crate::auth::AuthorizedMerchant,
+    experiment_id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let merchant_id = merchant.as_str();
+    let payment = AlgorithmType::Payment.to_string();
+    let slot = experiment_slot(&payment);
+    let deleted = algorithm_store::vacate_slot_holding(&state.db, merchant, &slot, experiment_id)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    if !deleted {
+        // A previous attempt may have deleted the mapping but failed to update Redis. Retry the
+        // cache write only when the slot is empty, never hiding a replacement experiment.
+        let active = algorithm_store::find_slot(&state.db, merchant, &slot)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        if active.is_some() {
+            return Ok(());
+        }
+    }
+    // Drop the cached slot rather than publishing an empty one. A concurrent activation may have
+    // just installed a replacement experiment, and writing "none" here would hide it until the
+    // entry expired. Dropping the key only costs the next read a database lookup, which back-fills
+    // whatever is actually active. Retry on later feedback if Redis is unavailable.
+    drop_cached_experiment(state, merchant_id).await?;
+    logger::warn!(merchant_id = %merchant_id, experiment_id = %experiment_id,
+        reason = %reason, "A/B experiment stopped");
+    Ok(())
+}
+
+/// End the experiment that reached its sample target, or its routing cap, so the active rule
+/// routes every payment again. The conditional delete cannot remove a replacement experiment
+/// activated in the meantime.
+pub(crate) async fn complete_payment_experiment(
+    merchant_id: &str,
+    experiment_id: &str,
+) -> Result<(), String> {
+    let state = get_tenant_app_state().await;
+    // Internal work, since the guardrail only names experiments that routed this merchant's payments.
+    let merchant = crate::auth::AuthorizedMerchant::internal(merchant_id);
+    stop_whole_experiment(
+        &state,
+        &merchant,
+        experiment_id,
+        "reached its sample target",
+    )
+    .await
 }
 
 /// Guard for the edit/delete flows: reject the operation if this algorithm is the merchant's
@@ -2221,21 +2207,12 @@ pub async fn deactivate_routing_rule(
 /// collected results, so the caller must Stop (deactivate) it first.
 async fn ensure_routing_algorithm_inactive(
     state: &crate::app::TenantAppState,
-    created_by: &str,
+    merchant: &crate::auth::AuthorizedMerchant,
     routing_algorithm_id: &str,
 ) -> Result<(), ContainerError<EuclidErrors>> {
-    let active = crate::generics::generic_find_one_optional::<
-        <RoutingAlgorithmMapper as HasTable>::Table,
-        _,
-        RoutingAlgorithmMapper,
-    >(
-        &state.db,
-        mapper_dsl::created_by
-            .eq(created_by.to_string())
-            .and(mapper_dsl::routing_algorithm_id.eq(routing_algorithm_id.to_string())),
-    )
-    .await
-    .change_context(EuclidErrors::StorageError)?;
+    let active = algorithm_store::find_activation(&state.db, merchant, routing_algorithm_id)
+        .await
+        .change_context(EuclidErrors::StorageError)?;
 
     if active.is_some() {
         return Err(EuclidErrors::InvalidRequest(
@@ -2247,7 +2224,8 @@ async fn ensure_routing_algorithm_inactive(
 }
 
 /// Whether an edit changes how an experiment routes payments. The sample target and guardrail only
-/// affect how its results are judged, so changing only those is not a routing change.
+/// affect how its results are judged and when it ends, so changing only those is not a routing
+/// change.
 fn changes_experiment_routing(
     existing: &StaticRoutingAlgorithm,
     updated: &StaticRoutingAlgorithm,
@@ -2255,11 +2233,22 @@ fn changes_experiment_routing(
     let routing_setup = |algorithm: &StaticRoutingAlgorithm| {
         match algorithm {
             StaticRoutingAlgorithm::AbTest(data) => serde_json::to_value(
-                StaticRoutingAlgorithm::AbTest(crate::euclid::types::ABTestData {
+                StaticRoutingAlgorithm::AbTest(Box::new(crate::euclid::types::ABTestData {
                     min_sample_size: 0,
                     guardrail_threshold_pp: 0.0,
-                    ..data.clone()
-                }),
+                    // Display names and guardrail stops don't change how a payment is assigned.
+                    variants: data.variants.as_ref().map(|variants| {
+                        variants
+                            .iter()
+                            .map(|variant| crate::euclid::types::ExperimentVariant {
+                                name: None,
+                                stopped: false,
+                                ..variant.clone()
+                            })
+                            .collect()
+                    }),
+                    ..(**data).clone()
+                })),
             ),
             other => serde_json::to_value(other),
         }
@@ -2307,52 +2296,27 @@ async fn ensure_experiment_has_no_recorded_payments(
 /// A/B Testing dashboard's Edit action. Keeps the same id so history/links remain valid.
 pub async fn update_routing_rule(
     session: Option<axum::Extension<crate::auth::AuthContext>>,
-    Json(mut payload): Json<crate::euclid::types::UpdateRoutingConfigRequest>,
+    ScopedJson {
+        merchant,
+        mut payload,
+        ..
+    }: ScopedJson<crate::euclid::types::UpdateRoutingConfigRequest>,
 ) -> Result<Json<RoutingDictionaryRecord>, ContainerError<EuclidErrors>> {
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["update_routing_rule"])
-        .start_timer();
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["update_routing_rule"])
-        .inc();
-    let fail = || {
-        API_REQUEST_COUNTER
-            .with_label_values(&["update_routing_rule", "failure"])
-            .inc();
-    };
+    let fail = || {};
 
     let run = async {
         let state = get_tenant_app_state().await;
-        let conn = state
-            .db
-            .get_conn()
-            .await
-            .map_err(|_| EuclidErrors::StorageError)?;
 
         // Only inactive experiments can be edited.
-        ensure_routing_algorithm_inactive(
-            &state,
-            &payload.created_by,
-            &payload.routing_algorithm_id,
-        )
-        .await?;
+        ensure_routing_algorithm_inactive(&state, &merchant, &payload.routing_algorithm_id).await?;
 
-        // Load the existing row (also verifies ownership) so we can preserve created_at/algorithm_for.
-        let existing = crate::generics::generic_find_one::<
-            <RoutingAlgorithm as HasTable>::Table,
-            _,
-            RoutingAlgorithm,
-        >(&state.db, dsl::id.eq(payload.routing_algorithm_id.clone()))
-        .await
-        .change_context(EuclidErrors::RoutingAlgorithmNotFound(
-            payload.routing_algorithm_id.clone(),
-        ))?;
-
-        if existing.created_by != payload.created_by {
-            return Err(ContainerError::from(EuclidErrors::InvalidRequest(
-                "Routing algorithm does not belong to this merchant".to_string(),
-            )));
-        }
+        // Load the merchant's row so we can preserve created_at/algorithm_for. Another merchant's
+        // id reads as not-found.
+        let existing = algorithm_store::find(&state.db, &merchant, &payload.routing_algorithm_id)
+            .await
+            .change_context(EuclidErrors::RoutingAlgorithmNotFound(
+                payload.routing_algorithm_id.clone(),
+            ))?;
 
         if let Some(routing_config) = state.config.routing_config.as_ref() {
             normalize_rule_value_types(&mut payload.algorithm, routing_config);
@@ -2370,7 +2334,7 @@ pub async fn update_routing_rule(
                 && changes_experiment_routing(&existing_algorithm, &algorithm)
             {
                 ensure_experiment_has_no_recorded_payments(
-                    &payload.created_by,
+                    merchant.as_str(),
                     &payload.routing_algorithm_id,
                 )
                 .await?;
@@ -2393,7 +2357,7 @@ pub async fn update_routing_rule(
             rule_id: Some(payload.routing_algorithm_id.clone()),
             name: payload.name.clone(),
             description: Some(payload.description.clone()),
-            created_by: payload.created_by.clone(),
+            created_by: merchant.as_str().to_string(),
             algorithm,
             algorithm_for,
             metadata: None,
@@ -2411,20 +2375,19 @@ pub async fn update_routing_rule(
         let algorithm_data = serde_json::to_string(&rule_for_validation.algorithm)
             .change_context(EuclidErrors::FailedToSerializeJsonToString)?;
 
-        crate::generics::generic_update::<<RoutingAlgorithm as HasTable>::Table, _, _>(
-            &conn,
-            dsl::id.eq(payload.routing_algorithm_id.clone()),
-            (
-                dsl::name.eq(payload.name.clone()),
-                dsl::description.eq(payload.description.clone()),
-                dsl::algorithm_data.eq(algorithm_data),
-                dsl::modified_at.eq(timestamp),
-            ),
+        algorithm_store::update_definition(
+            &state.db,
+            &merchant,
+            &existing.id,
+            &payload.name,
+            &payload.description,
+            algorithm_data,
+            timestamp,
         )
         .await
         .change_context(EuclidErrors::StorageError)?;
 
-        invalidate_routing_algorithm_cache(&state, &payload.created_by).await;
+        invalidate_routing_algorithm_cache(&state, merchant.as_str()).await;
 
         Ok(RoutingDictionaryRecord::new(
             payload.routing_algorithm_id.clone(),
@@ -2436,16 +2399,9 @@ pub async fn update_routing_rule(
     };
 
     match run.await {
-        Ok(record) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["update_routing_rule", "success"])
-                .inc();
-            timer.observe_duration();
-            Ok(Json(record))
-        }
+        Ok(record) => Ok(Json(record)),
         Err(e) => {
             fail();
-            timer.observe_duration();
             Err(e)
         }
     }
@@ -2454,170 +2410,66 @@ pub async fn update_routing_rule(
 /// Delete an existing inactive routing algorithm. Used by the A/B Testing dashboard's Delete
 /// action. Removes the `routing_algorithm` row (results already collected remain in analytics).
 pub async fn delete_routing_rule(
-    Json(payload): Json<crate::euclid::types::DeleteRoutingConfigRequest>,
+    ScopedJson {
+        merchant, payload, ..
+    }: ScopedJson<crate::euclid::types::DeleteRoutingConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ContainerError<EuclidErrors>> {
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["delete_routing_rule"])
-        .start_timer();
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["delete_routing_rule"])
-        .inc();
-    let fail = || {
-        API_REQUEST_COUNTER
-            .with_label_values(&["delete_routing_rule", "failure"])
-            .inc();
-    };
+    let fail = || {};
 
     let run = async {
         let state = get_tenant_app_state().await;
-        let conn = state
-            .db
-            .get_conn()
-            .await
-            .map_err(|_| EuclidErrors::StorageError)?;
 
         // Only inactive experiments can be deleted.
-        ensure_routing_algorithm_inactive(
-            &state,
-            &payload.created_by,
-            &payload.routing_algorithm_id,
-        )
-        .await?;
+        ensure_routing_algorithm_inactive(&state, &merchant, &payload.routing_algorithm_id).await?;
 
-        crate::generics::generic_delete::<<RoutingAlgorithm as HasTable>::Table, _>(
-            &conn,
-            dsl::id.eq(payload.routing_algorithm_id.clone()),
-        )
-        .await
-        .change_context(EuclidErrors::StorageError)?;
+        algorithm_store::delete(&state.db, &merchant, &payload.routing_algorithm_id)
+            .await
+            .change_context(EuclidErrors::StorageError)?;
 
-        invalidate_routing_algorithm_cache(&state, &payload.created_by).await;
+        invalidate_routing_algorithm_cache(&state, merchant.as_str()).await;
         Ok(())
     };
 
     match run.await {
-        Ok(()) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["delete_routing_rule", "success"])
-                .inc();
-            timer.observe_duration();
-            Ok(Json(serde_json::json!({
-                "status": "deleted",
-                "routing_algorithm_id": payload.routing_algorithm_id,
-            })))
-        }
+        Ok(()) => Ok(Json(serde_json::json!({
+            "status": "deleted",
+            "routing_algorithm_id": payload.routing_algorithm_id,
+        }))),
         Err(e) => {
             fail();
-            timer.observe_duration();
             Err(e)
         }
     }
 }
 
 pub async fn list_all_routing_algorithm_id(
-    Path(created_by): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<Json<Vec<JsonifiedRoutingAlgorithm>>, ContainerError<EuclidErrors>> {
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["list_all_routing_algorithm_id"])
-        .start_timer();
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["list_all_routing_algorithm_id"])
-        .inc();
-
     let state = get_tenant_app_state().await;
+    let outcome = algorithm_store::list(&state.db, &merchant)
+        .await
+        .change_context(EuclidErrors::StorageError);
 
-    match crate::generics::generic_find_all::<
-        <RoutingAlgorithm as HasTable>::Table,
-        _,
-        RoutingAlgorithm,
-    >(&state.db, dsl::created_by.eq(created_by))
-    .await
-    .change_context(EuclidErrors::StorageError)
-    {
-        Ok(algorithms) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["list_all_routing_algorithm_id", "success"])
-                .inc();
-            timer.observe_duration();
-            Ok(Json(algorithms.into_iter().map(Into::into).collect()))
-        }
-        Err(e) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["list_all_routing_algorithm_id", "failure"])
-                .inc();
-            timer.observe_duration();
-            Err(e.into())
-        }
-    }
+    Ok(Json(outcome?.into_iter().map(Into::into).collect()))
 }
 
 #[axum::debug_handler]
 pub async fn list_active_routing_algorithm(
-    Path(created_by): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<Json<Vec<JsonifiedRoutingAlgorithm>>, ContainerError<EuclidErrors>> {
-    let timer = metrics::API_LATENCY_HISTOGRAM
-        .with_label_values(&["list_active_routing_algorithm"])
-        .start_timer();
-    metrics::API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["list_active_routing_algorithm"])
-        .inc();
-
-    let update_failure_metrics = || {
-        API_REQUEST_COUNTER
-            .with_label_values(&["list_active_routing_algorithm", "failure"])
-            .inc();
-    };
-
     let state = get_tenant_app_state().await;
+    let outcome = algorithm_store::list_active(&state.db, &merchant)
+        .await
+        .change_context(EuclidErrors::ActiveRoutingAlgorithmNotFound(
+            merchant.as_str().to_string(),
+        ));
 
-    let active_mappings = match crate::generics::generic_find_all::<
-        <RoutingAlgorithmMapper as HasTable>::Table,
-        _,
-        RoutingAlgorithmMapper,
-    >(&state.db, mapper_dsl::created_by.eq(created_by.clone()))
-    .await
-    .change_context(EuclidErrors::ActiveRoutingAlgorithmNotFound(
-        created_by.clone(),
-    )) {
-        Ok(mappings) => mappings,
-        Err(e) => {
-            update_failure_metrics();
-            timer.observe_duration();
-            return Err(e.into());
-        }
-    };
-
-    let ids: Vec<String> = active_mappings
-        .into_iter()
-        .map(|m| m.routing_algorithm_id)
-        .collect();
-
-    let routing_algorithms = match crate::generics::generic_find_all::<
-        <RoutingAlgorithm as HasTable>::Table,
-        _,
-        RoutingAlgorithm,
-    >(&state.db, dsl::id.eq_any(ids))
-    .await
-    .change_context(EuclidErrors::StorageError)
-    {
-        Ok(algos) => algos,
-        Err(e) => {
-            update_failure_metrics();
-            timer.observe_duration();
-            return Err(e.into());
-        }
-    };
-    let result = routing_algorithms
-        .into_iter()
-        .map(JsonifiedRoutingAlgorithm::from)
-        .collect();
-
-    API_REQUEST_COUNTER
-        .with_label_values(&["list_active_routing_algorithm", "success"])
-        .inc();
-    timer.observe_duration();
-
-    Ok(Json(result))
+    Ok(Json(
+        outcome?
+            .into_iter()
+            .map(JsonifiedRoutingAlgorithm::from)
+            .collect(),
+    ))
 }
 
 fn format_output(output: &Output) -> Value {
@@ -2761,13 +2613,6 @@ pub(crate) fn extract_connectors_for_eligibility(output: &Output) -> Vec<Connect
 /// This allows the dashboard to dynamically fetch valid routing keys
 pub async fn get_routing_config(
 ) -> Result<Json<crate::euclid::types::TomlConfig>, ContainerError<EuclidErrors>> {
-    let timer = metrics::API_LATENCY_HISTOGRAM
-        .with_label_values(&["get_routing_config"])
-        .start_timer();
-    metrics::API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["get_routing_config"])
-        .inc();
-
     let tenant_state = get_tenant_app_state().await;
 
     // Clone the routing config to return it
@@ -2776,11 +2621,6 @@ pub async fn get_routing_config(
         .routing_config
         .clone()
         .ok_or(EuclidErrors::GlobalRoutingConfigsUnavailable)?;
-
-    metrics::API_REQUEST_COUNTER
-        .with_label_values(&["get_routing_config", "success"])
-        .inc();
-    timer.observe_duration();
 
     logger::info!("Successfully served routing config");
 
@@ -2843,6 +2683,41 @@ mod experiment_edit_tests {
         assert!(changes_experiment_routing(
             &existing,
             &experiment(10, 1000, 3.0, "routing_b")
+        ));
+    }
+
+    fn multi_variant(
+        names: [&str; 2],
+        stopped: [bool; 2],
+        second_rule: &str,
+    ) -> StaticRoutingAlgorithm {
+        serde_json::from_value(serde_json::json!({
+            "type": "ab_test",
+            "data": {
+                "control": { "rule_algorithm_id": "routing_a" },
+                "variants": [
+                    { "id": "b", "name": names[0], "split_pct": 10,
+                      "rule_algorithm_id": "routing_b", "stopped": stopped[0] },
+                    { "id": "c", "name": names[1], "split_pct": 10,
+                      "rule_algorithm_id": second_rule, "stopped": stopped[1] }
+                ],
+                "min_sample_size": 1000,
+                "guardrail_threshold_pp": 3.0
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn variant_names_and_guardrail_stops_are_not_routing_changes() {
+        let existing = multi_variant(["B", "C"], [false, true], "routing_c");
+        assert!(!changes_experiment_routing(
+            &existing,
+            &multi_variant(["Rules B", "Rules C"], [false, false], "routing_c"),
+        ));
+        assert!(changes_experiment_routing(
+            &existing,
+            &multi_variant(["B", "C"], [false, true], "routing_d"),
         ));
     }
 }

@@ -14,7 +14,7 @@ import { useAuthStore } from '../../store/authStore'
 import { useCanEditRouting } from '../../store/authStore'
 import { releaseAdmits, useFeatureReleased, type ReleasedFeature } from '../../lib/featureReleases'
 import { apiPost, fetcher } from '../../lib/api'
-import { PAYMENT_METHOD_TYPES, PAYMENT_METHODS } from '../../lib/constants'
+import { useDynamicRoutingConfig } from '../../hooks/useDynamicRoutingConfig'
 import {
   Plus,
   Trash2,
@@ -85,52 +85,54 @@ async function enableAutopilotSrDimensions(merchantId: string): Promise<void> {
 // Optional cluster dimensions — empty string normalizes to null so the decider treats them as
 // "any" (a stored "" would never match a real value).
 const optionalDim = z.preprocess(
-  (v) => (v === '' || v === null || v === undefined ? null : v),
+  (v: string | null | undefined) => (v === '' || v === null || v === undefined ? null : v),
   z.string().nullable()
 )
 
 const subLevelSchema = z.object({
-  paymentMethodType: z.string().min(1),
+  // The method is the category (card), its type the specific method (credit).
   paymentMethod: z.string().min(1),
+  paymentMethodType: optionalDim,
   cardNetwork: optionalDim,
   currency: optionalDim,
   country: optionalDim,
   authType: optionalDim,
   // Provenance passthrough: "autopilot" for auto-calibrated rows, null for human-authored.
   source: optionalDim,
-  bucketSize: z.coerce.number().int().positive(),
+  bucketSize: z.coerce.number<number | string>().int().positive(),
   hedgingPercent: z.preprocess(
-    (v) => (v === '' || v === null ? null : Number(v)),
+    (v: number | string | null) => (v === '' || v === null ? null : Number(v)),
     z.number().nullable()
   ),
   latencyThreshold: z.preprocess(
-    (v) => (v === '' || v === null ? null : Number(v)),
+    (v: number | string | null) => (v === '' || v === null ? null : Number(v)),
     z.number().nullable()
   ),
 })
 
 const srFormSchema = z.object({
-  defaultBucketSize: z.coerce.number().int().positive(),
+  defaultBucketSize: z.coerce.number<number | string>().int().positive(),
   defaultSuccessRate: z.preprocess(
-    (v) => (v === '' || v === null ? null : Number(v)),
+    (v: number | string | null) => (v === '' || v === null ? null : Number(v)),
     z.number().min(0).max(1).nullable()
   ),
   defaultLatencyThreshold: z.preprocess(
-    (v) => (v === '' || v === null ? null : Number(v)),
+    (v: number | string | null) => (v === '' || v === null ? null : Number(v)),
     z.number().nullable()
   ),
   defaultHedgingPercent: z.preprocess(
-    (v) => (v === '' || v === null ? null : Number(v)),
+    (v: number | string | null) => (v === '' || v === null ? null : Number(v)),
     z.number().nullable()
   ),
   margin: z.preprocess(
-    (v) => (v === '' || v === null ? null : Number(v)),
+    (v: number | string | null) => (v === '' || v === null ? null : Number(v)),
     z.number().min(0).max(100).nullable()
   ),
   subLevelInputConfig: z.array(subLevelSchema),
 })
 
-type SRForm = z.infer<typeof srFormSchema>
+type SRFormInput = z.input<typeof srFormSchema>
+type SRForm = z.output<typeof srFormSchema>
 
 interface SRConfigResponse {
   merchant_id: string
@@ -144,7 +146,7 @@ interface SRConfigResponse {
       defaultHedgingPercent: number | null
       margin: number | null
       subLevelInputConfig: {
-        paymentMethodType: string
+        paymentMethodType?: string | null
         paymentMethod: string
         cardNetwork?: string | null
         currency?: string | null
@@ -156,7 +158,7 @@ interface SRConfigResponse {
         latencyThreshold: number | null
       }[] | null
     }
-  }
+  } | null
 }
 
 interface EliminationConfigResponse {
@@ -168,7 +170,7 @@ interface EliminationConfigResponse {
       threshold: number
       txnLatency: { gatewayLatency: number | null } | null
     }
-  }
+  } | null
 }
 
 type SRTab = 'autopilot' | 'manual' | 'flags' | 'cost' | 'volume'
@@ -208,12 +210,17 @@ export function SRRoutingPage() {
   const selectedMerchantId = useMerchantStore((state) => state.merchantId)
   const authMerchantId = useAuthStore((state) => state.user?.merchantId || '')
   const merchantId = selectedMerchantId || authMerchantId
+  // Payment methods (`card`) and each method's types (`credit`), from the routing keys the backend
+  // generates from its payment method vocabulary.
+  const { getKeyValues } = useDynamicRoutingConfig()
   // When Autopilot is on, its calibration job owns bucket size + hedging % on the Auto-badged
   // sub-level rows and overwrites human edits there on the next cycle — so those two fields are
   // locked in the UI to match. Manual rows, defaults, and latency are never touched, so they stay
   // editable. (See sr_auto_calibration.rs — it skips non-autopilot rows and never sets defaults.)
   const features = useMerchantFeatures(merchantId ?? undefined)
   const autopilotOn = features.isEnabled('autopilot')
+  // Latency thresholds stay editable but apply only while the latency-threshold flag is on.
+  const latencyOn = features.isEnabled('latency-threshold')
   // Volume Contracts is gated by the release roster (featureReleases.ts). A shared
   // ?tab=volume link opened outside the audience falls back to Autopilot like any unknown tab.
   const volumeContractsBeta = useFeatureReleased('volume-contracts')
@@ -281,7 +288,7 @@ export function SRRoutingPage() {
     reset,
     watch,
     formState: { errors },
-  } = useForm<SRForm>({
+  } = useForm<SRFormInput, unknown, SRForm>({
     resolver: zodResolver(srFormSchema),
     defaultValues: {
       defaultBucketSize: 200,
@@ -299,8 +306,9 @@ export function SRRoutingPage() {
       const d = existing.config.data
       // Normalize so the optional dimension fields are always present (controlled inputs).
       const subLevelRows = (d.subLevelInputConfig ?? []).map((r) => ({
-        paymentMethodType: r.paymentMethodType,
-        paymentMethod: r.paymentMethod,
+        // Stored as codes (CARD, CREDIT); the dropdowns use lower-case names.
+        paymentMethod: r.paymentMethod?.toLowerCase() ?? '',
+        paymentMethodType: r.paymentMethodType?.toLowerCase() ?? null,
         cardNetwork: r.cardNetwork ?? null,
         currency: r.currency ?? null,
         country: r.country ?? null,
@@ -329,7 +337,7 @@ export function SRRoutingPage() {
 
   function addSubLevelOverride() {
     setShowSubLevelOverrides(true)
-    append({ paymentMethodType: 'card', paymentMethod: 'credit', cardNetwork: null, currency: null, country: null, authType: null, source: null, bucketSize: 20, hedgingPercent: null, latencyThreshold: null })
+    append({ paymentMethod: 'card', paymentMethodType: 'credit', cardNetwork: null, currency: null, country: null, authType: null, source: null, bucketSize: 20, hedgingPercent: null, latencyThreshold: null })
   }
 
   function removeSubLevelOverride(index: number) {
@@ -353,7 +361,7 @@ export function SRRoutingPage() {
     setSaving(true); setSaveError(null); setSaveSuccess(false)
     try {
       if (!existing) await ensureMerchantExists()
-      const endpoint = existing ? '/rule/update' : '/rule/create'
+      const endpoint = existing?.config ? '/rule/update' : '/rule/create'
       await apiPost(endpoint, {
         merchant_id: merchantId,
         config: {
@@ -406,7 +414,7 @@ export function SRRoutingPage() {
       <div className="space-y-4">
       <PageHeading
         title="Multi Objective Routing"
-        description="Dynamic gateway scoring based on real-time success rates."
+        description="Dynamic connector scoring based on real-time success rates."
       />
 
       {!merchantId && (
@@ -480,7 +488,7 @@ export function SRRoutingPage() {
                     />
                     {errors.defaultBucketSize && <p className="text-[13px] text-red-600 leading-[18px]">{errors.defaultBucketSize.message}</p>}
                     <p className={type.hint}>
-                      Recent payments per gateway score. Lower adapts faster, higher stays steadier.
+                      Recent payments per connector score. Lower adapts faster, higher stays steadier.
                     </p>
                   </label>
 
@@ -493,7 +501,7 @@ export function SRRoutingPage() {
                       className={configInputClass}
                     />
                     <p className={type.hint}>
-                      Traffic share sent to non-top gateways to keep their scores fresh. Needs Explore-exploit on.
+                      Traffic share sent to non-top connectors to keep their scores fresh. Needs Explore-exploit on.
                     </p>
                   </label>
 
@@ -503,10 +511,13 @@ export function SRRoutingPage() {
                       type="number"
                       {...register('defaultLatencyThreshold')}
                       placeholder="300"
-                      className={configInputClass}
+                      readOnly={!latencyOn}
+                      className={`${configInputClass} ${latencyOn ? '' : 'opacity-60'}`}
                     />
                     <p className={type.hint}>
-                      Timeouts inside this window count as outages, outside it as slow performance.
+                      {latencyOn
+                        ? 'A payment still pending after this long counts as a failure for its connector.'
+                        : 'Not applied: turn on Latency threshold under Feature Flags.'}
                     </p>
                   </label>
                 </CardBody>
@@ -529,28 +540,27 @@ export function SRRoutingPage() {
                         <thead>
                           <tr className="text-left text-[12px] font-medium text-slate-500 dark:text-[#8d96aa] border-b border-slate-200 dark:border-[#1c1c24] bg-slate-50 dark:bg-[#0a0a0f] leading-4">
                             <th className="px-4 py-2">Source</th>
-                            <th className="px-4 py-2">Method Type</th>
-                            <th className="px-4 py-2">Method</th>
+                            <th className="px-4 py-2">Payment Method</th>
+                            <th className="px-4 py-2">Payment Method Type</th>
                             <th className="px-4 py-2">Card Network</th>
                             <th className="px-4 py-2">Currency</th>
                             <th className="px-4 py-2">Country</th>
                             <th className="px-4 py-2">Auth Type</th>
                             <th className="px-4 py-2">Bucket Size</th>
                             <th className="px-4 py-2">Hedging %</th>
-                            <th className="px-4 py-2">Latency Threshold (s)</th>
+                            <th className="px-4 py-2" title={latencyOn ? undefined : 'Not applied: turn on Latency threshold under Feature Flags.'}>Latency Threshold (s){latencyOn ? '' : ' · off'}</th>
                             <th className="px-4 py-2" />
                           </tr>
                         </thead>
                         <tbody>
                           {fields.map((field, idx) => {
-                            const methodType = watchedRows?.[idx]?.paymentMethodType || ''
                             const method = watchedRows?.[idx]?.paymentMethod || ''
-                            // PAYMENT_METHODS is keyed lowercase; match case-insensitively. Always
-                            // include the stored value as an option so auto-calibrated rows (which
-                            // use the casing live txns send, e.g. "CARD"/"CREDIT") still display.
-                            const baseMethodOptions = PAYMENT_METHODS[methodType.toLowerCase()] || ['credit', 'debit']
-                            const typeOptions = optionsWithValue(PAYMENT_METHOD_TYPES, methodType)
-                            const methodOptions = optionsWithValue(baseMethodOptions, method)
+                            const methodType = watchedRows?.[idx]?.paymentMethodType || ''
+                            // The method's own types come from its routing key (`card` lists credit,
+                            // debit). The stored value is always an option, so a row saved before the
+                            // routing keys loaded still displays.
+                            const methodOptions = optionsWithValue(getKeyValues('payment_method'), method)
+                            const typeOptions = optionsWithValue(getKeyValues(method), methodType)
                             // An Auto row is fully owned by the calibration job while Autopilot is on
                             // (it re-tunes bucket/hedging and matches its own rows by the dimension
                             // keys), so the whole row is locked. Locked cells render as plain text —
@@ -578,18 +588,6 @@ export function SRRoutingPage() {
                                       input that round-trips the value on save. */}
                                   {autopilotOwned ? (
                                     <>
-                                      <input type="hidden" {...register(`subLevelInputConfig.${idx}.paymentMethodType`)} />
-                                      <span className={lockedTextCls} title={lockedTitle}>{methodType || '—'}</span>
-                                    </>
-                                  ) : (
-                                    <select {...register(`subLevelInputConfig.${idx}.paymentMethodType`)} className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg pl-2 pr-7 py-1 text-sm min-w-[6rem] focus:outline-none focus:border-brand-500">
-                                      {typeOptions.map((t) => <option key={t} value={t}>{t}</option>)}
-                                    </select>
-                                  )}
-                                </td>
-                                <td className="px-4 py-2">
-                                  {autopilotOwned ? (
-                                    <>
                                       <input type="hidden" {...register(`subLevelInputConfig.${idx}.paymentMethod`)} />
                                       <span className={lockedTextCls} title={lockedTitle}>{method || '—'}</span>
                                     </>
@@ -599,13 +597,26 @@ export function SRRoutingPage() {
                                     </select>
                                   )}
                                 </td>
+                                <td className="px-4 py-2">
+                                  {autopilotOwned ? (
+                                    <>
+                                      <input type="hidden" {...register(`subLevelInputConfig.${idx}.paymentMethodType`)} />
+                                      <span className={lockedTextCls} title={lockedTitle}>{methodType || 'Any'}</span>
+                                    </>
+                                  ) : (
+                                    <select {...register(`subLevelInputConfig.${idx}.paymentMethodType`)} className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg pl-2 pr-7 py-1 text-sm min-w-[6rem] focus:outline-none focus:border-brand-500">
+                                      <option value="">Any</option>
+                                      {typeOptions.map((t) => <option key={t} value={t}>{t}</option>)}
+                                    </select>
+                                  )}
+                                </td>
                                 <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.cardNetwork`)} /><span className={lockedTextCls} title={lockedTitle}>{dimText(row?.cardNetwork)}</span></>) : (<input type="text" {...register(`subLevelInputConfig.${idx}.cardNetwork`)} placeholder="Any" className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-24 focus:outline-none focus:border-brand-500" />)}</td>
                                 <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.currency`)} /><span className={lockedTextCls} title={lockedTitle}>{dimText(row?.currency)}</span></>) : (<input type="text" {...register(`subLevelInputConfig.${idx}.currency`)} placeholder="Any" className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-20 focus:outline-none focus:border-brand-500" />)}</td>
                                 <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.country`)} /><span className={lockedTextCls} title={lockedTitle}>{dimText(row?.country)}</span></>) : (<input type="text" {...register(`subLevelInputConfig.${idx}.country`)} placeholder="Any" className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-20 focus:outline-none focus:border-brand-500" />)}</td>
                                 <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.authType`)} /><span className={lockedTextCls} title={lockedTitle}>{dimText(row?.authType)}</span></>) : (<input type="text" {...register(`subLevelInputConfig.${idx}.authType`)} placeholder="Any" className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-24 focus:outline-none focus:border-brand-500" />)}</td>
                                 <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.bucketSize`)} /><span className={lockedTextCls} title={lockedTitle}>{numText(row?.bucketSize)}</span></>) : (<input type="number" {...register(`subLevelInputConfig.${idx}.bucketSize`)} className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-20 focus:outline-none focus:border-brand-500" />)}</td>
                                 <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.hedgingPercent`)} /><span className={lockedTextCls} title={lockedTitle}>{numText(row?.hedgingPercent)}</span></>) : (<input type="number" step="0.1" {...register(`subLevelInputConfig.${idx}.hedgingPercent`)} placeholder="—" className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-20 focus:outline-none focus:border-brand-500" />)}</td>
-                                <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.latencyThreshold`)} /><span className={lockedTextCls} title={lockedTitle}>{numText(row?.latencyThreshold)}</span></>) : (<input type="number" {...register(`subLevelInputConfig.${idx}.latencyThreshold`)} placeholder="—" className="border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-24 focus:outline-none focus:border-brand-500" />)}</td>
+                                <td className="px-4 py-2">{autopilotOwned ? (<><input type="hidden" {...register(`subLevelInputConfig.${idx}.latencyThreshold`)} /><span className={lockedTextCls} title={lockedTitle}>{numText(row?.latencyThreshold)}</span></>) : (<input type="number" {...register(`subLevelInputConfig.${idx}.latencyThreshold`)} placeholder="—" readOnly={!latencyOn} className={`${latencyOn ? '' : 'opacity-60 '}border border-slate-200 dark:border-[#222226] bg-transparent rounded-lg px-2 py-1 w-24 focus:outline-none focus:border-brand-500`} />)}</td>
                                 <td className="px-4 py-2">{autopilotOwned ? (<span className="text-slate-500 dark:text-slate-400" title="Managed by Autopilot — turn Autopilot off to remove"><Trash2 size={14} /></span>) : (<button type="button" onClick={() => removeSubLevelOverride(idx)} className="text-slate-500 hover:text-red-600"><Trash2 size={14} /></button>)}</td>
                               </tr>
                             )
@@ -749,7 +760,7 @@ function SrRoutingMasterToggle({ features }: { features: ReturnType<typeof useMe
             ? 'border-emerald-200 bg-emerald-50 dark:border-emerald-500/30 dark:bg-emerald-500/10'
             : 'border-amber-200 bg-amber-50 dark:border-amber-500/30 dark:bg-amber-500/10'
       }`}
-      title={error ?? (on ? 'Scoring eligible gateways on every payment.' : 'Gateway scoring is paused for this merchant.')}
+      title={error ?? (on ? 'Scoring eligible connectors on every payment.' : 'Connector scoring is paused for this merchant.')}
     >
       <span id="sr-routing-switch-label" className="whitespace-nowrap text-sm font-medium text-slate-800 dark:text-white">Auth Rate routing</span>
       {error && (
@@ -894,25 +905,32 @@ const SR_FEATURES: { feature: KnownFeature; title: string; description: string; 
     feature: 'elimination',
     title: 'Elimination (pause PSPs with low auth rate)',
     description:
-      'Stop routing to a gateway once its recent authorization rate falls below the elimination threshold, and let it back in when it recovers. Set the threshold itself under Manual → Elimination.',
+      'Stop routing to a connector once its recent authorization rate falls below the elimination threshold, and let it back in when it recovers. Set the threshold itself under Manual → Elimination.',
   },
   {
     feature: 'gsm-scoring-filter',
     title: 'GSM scoring filter',
     description:
-      'Skip gateway penalization for failures classified by GSM as user or issuer-originated. Keeps gateway scores accurate by excluding faults that are not the gateway\'s responsibility.',
+      'Skip connector penalization for failures classified by GSM as user or issuer-originated. Keeps connector scores accurate by excluding faults that are not the connector\'s responsibility.',
   },
   {
     feature: 'explore-exploit-srv3',
     title: 'Explore-exploit on SRv3 (Card)',
     description:
-      'Keeps all gateway ratings fresh by regularly sending a small share of payments to every gateway — not just the top performer. This ensures the system can quickly detect when a backup gateway becomes better than the current top, and reroute accordingly. The Hedging % setting controls how large this share is.',
+      'Keeps all connector ratings fresh by regularly sending a small share of payments to every connector — not just the top performer. This ensures the system can quickly detect when a backup connector becomes better than the current top, and reroute accordingly. The Hedging % setting controls how large this share is.',
+  },
+  {
+    // Gates the SR config latency threshold and the elimination connector latency threshold.
+    feature: 'latency-threshold',
+    title: 'Latency threshold',
+    description:
+      'Let latency affect connector scores: a payment still pending after the SR config\'s Latency threshold (s) counts as a failure, and an update whose connector call took longer than the Connector latency threshold (ms) is not scored. Off, latency never affects scores and both thresholds are ignored.',
   },
   {
     feature: 'sr-scores-from-rule-routing',
     title: 'Learn from rule-routed payments',
     description:
-      'Hybrid routing payments decided by a routing rule, without SR (Auth Rate routing is off, or their A/B arm has no SR layer), also update gateway scores. Keeps scores warm for when SR routes them. Scores then reflect the rule\'s gateway mix, not only payments SR routed.',
+      'Hybrid routing payments decided by a routing rule, without SR (Auth Rate routing is off, or their A/B arm has no SR layer), also update connector scores. Keeps scores warm for when SR routes them. Scores then reflect the rule\'s connector mix, not only payments SR routed.',
   },
   {
     feature: 'ab-test-real-payments',
@@ -1139,6 +1157,8 @@ function SRFeatureFlags({ merchantId }: { merchantId: string | null }) {
 function EliminationConfig({ merchantId }: { merchantId: string | null }) {
   // Read-only sessions still see everything; the controls that would change it are inert.
   const canEditRouting = useCanEditRouting()
+  // The connector latency threshold applies only while the latency-threshold flag is on.
+  const latencyOn = useMerchantFeatures(merchantId ?? undefined).isEnabled('latency-threshold')
   const [threshold, setThreshold] = useState<string>('')
   const [gatewayLatency, setGatewayLatency] = useState<string>('')
   const [saving, setSaving] = useState(false)
@@ -1170,7 +1190,7 @@ function EliminationConfig({ merchantId }: { merchantId: string | null }) {
     }
     setSaving(true); setSaveError(null); setSaveSuccess(false)
     try {
-      const endpoint = existing ? '/rule/update' : '/rule/create'
+      const endpoint = existing?.config ? '/rule/update' : '/rule/create'
       const parsedLatency = gatewayLatency !== '' ? parseFloat(gatewayLatency) : null
       await apiPost(endpoint, {
         merchant_id: merchantId,
@@ -1246,7 +1266,7 @@ function EliminationConfig({ merchantId }: { merchantId: string | null }) {
         <CardHeader>
           <h2 className={type.heading}>Elimination</h2>
           <p className={`mt-1 ${type.subheading} max-w-[68ch]`}>
-            Each gateway carries a health score that decays on consecutive failures and recovers on
+            Each connector carries a health score that decays on consecutive failures and recovers on
             successes. Below the threshold, it drops out of routing until it recovers.
           </p>
         </CardHeader>
@@ -1261,20 +1281,23 @@ function EliminationConfig({ merchantId }: { merchantId: string | null }) {
               className={configInputClass}
             />
             <p className={type.hint}>
-              Health score from 0 to 1, not success rate. Lower tolerates more failures before dropping a gateway.
+              Health score from 0 to 1, not success rate. Lower tolerates more failures before dropping a connector.
             </p>
           </label>
           <label className="space-y-1.5">
-            <span className={type.label}>Gateway latency threshold (ms)</span>
+            <span className={type.label}>Connector latency threshold (ms)</span>
             <input
               type="number"
               value={gatewayLatency}
               onChange={e => setGatewayLatency(e.target.value)}
               placeholder="5000"
-              className={configInputClass}
+              readOnly={!latencyOn}
+              className={`${configInputClass} ${latencyOn ? '' : 'opacity-60'}`}
             />
             <p className={type.hint}>
-              Gateways slower than this are eliminated too. Leave blank to disable.
+              {latencyOn
+                ? 'An update whose connector call took longer than this does not change scores. Leave blank to disable.'
+                : 'Not applied: turn on Latency threshold under Feature Flags.'}
             </p>
           </label>
         </CardBody>

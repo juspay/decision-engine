@@ -12,6 +12,10 @@ otel_exporter_otlp_timeout = 10000 # milliseconds per export request (exporter d
 [server]
 host = "127.0.0.1"
 port = 8080
+shutdown_drain_delay = 5 # seconds serving with readiness down after SIGTERM/SIGINT
+shutdown_timeout = 20    # seconds in-flight requests get to finish once the listener closes
+# Local runs only. Real deployments pin it false by env and supply both secrets.
+allow_placeholder_secrets = true
 
 [limit]
 request_count = 1
@@ -70,15 +74,16 @@ min_volume = 20
 host = "127.0.0.1"
 port = 6379
 pool_size = 5
-reconnect_max_attempts = 5
-reconnect_delay = 5
+reconnect_max_attempts = 0 # 0 = keep retrying; startup still fails fast
+reconnect_delay = 500     # milliseconds between attempts
 use_legacy_version = false
 stream_read_count = 1
 auto_pipeline = true
 disable_auto_backpressure = false
 max_in_flight_commands = 5000
 default_command_timeout = 30
-unresponsive_timeout = 10
+unresponsive_timeout = 2         # seconds a connection may go silent before it is replaced
+unresponsive_check_interval = 1  # seconds between those checks
 max_feed_count = 200
 
 [cache]
@@ -88,15 +93,35 @@ max_capacity = 5000
 [cache_config]
 service_config_redis_prefix = "DE_service_config_"
 service_config_ttl = 300    # 5 minutes
+invalidation_channel = "decision_engine_invalidate" # Redis pub/sub channel for cross-pod cache invalidation
 
 [compression_filepath]
 zstd_compression_filepath = "/tmp/extra-paths/redis-zstd-dictionaries/sbx"
 
-[card_info_service]
-base_url = "https://integ.hyperswitch.io/api/cards"
+[hyperswitch_service]
+# Hyperswitch root URL for the cards-info ({base_url}/cards/{bin}) and GSM ({base_url}/gsm/get) lookups.
+base_url = "https://integ.hyperswitch.io/api"
 api_key = "hyperswitch_api_key"
 timeout_ms = 2000
 tenant_id = "public"
+
+[scoring_data]
+# How long /decide keeps a payment's scoring context in Redis, in seconds: how late its
+# /update-gateway-score can arrive and still update scores. A merchant's own TTL, set with
+# PUT /admin/merchant-account/:merchant_id/scoring-data-ttl, replaces the default; neither can
+# go past the max, which bounds the Redis shared with other services.
+default_ttl_secs = 1800   # 30 minutes
+max_ttl_secs = 259200     # 3 days
+# Once /update-gateway-score reports a payment succeeded, its context and success lock are cut to
+# this, in seconds: no retry follows a success, and an outcome arriving out of order still scores
+# within it. 0 keeps them for their full TTL. The legacy /update-score keeps the full TTL.
+after_success_ttl_secs = 900   # 15 minutes
+
+[ab_test]
+# How long an A/B experiment's guardrail keys in Redis (its routed payments and outcome counts)
+# are kept after their last write, in seconds. Each routed payment and outcome
+# resets it, so a running experiment keeps its keys; they go 30 days after it stops getting traffic.
+guardrail_keys_ttl_secs = 2592000   # 30 days
 
 [cost_ingestion]
 # Drain webhook-enqueued jobs in this process. Off by default so only a dedicated ingest
@@ -106,7 +131,6 @@ worker_enabled = true
 # pointing this at it; keep the old key listed so existing credentials still decrypt.
 creds_encryption_current = "v1"
 # Poll pull-based connectors' reporting APIs for ready reports and enqueue them. Connector-agnostic.
-# Enabled in dev to exercise the pull path locally (mock, local stub, or real).
 report_poll_enabled = false
 # Short interval so a locally-configured pull source is picked up quickly during testing.
 report_poll_interval_secs = 30
@@ -115,6 +139,14 @@ report_poll_interval_secs = 30
 # `chase_report.csv`) and is filed under `acc_<connector>` automatically.
 aws_bucket = ""
 aws_region = ""
+# Cap on a single uploaded or sampled report, in bytes.
+max_upload_bytes = 209715200
+
+[cost_ingestion.connector]
+checkout_production_api_base_url = "https://api.checkout.com"
+checkout_sandbox_api_base_url = "https://api.sandbox.checkout.com"
+chase_token_url = "https://idag2.jpmorganchase.com/adfs/oauth2/token"
+chase_reports_url = "https://api.reports.jpmorgan.com/api/v1/reports"
 
 [cost_ingestion.creds_encryption_keys]
 # key-id = AES-256 key (hex, 64 chars). Dev-only placeholder; per environment generate with
@@ -430,25 +462,20 @@ tiers = [
 public = { schema = "public" }
 
 [routing_config.keys]
+# payment_method, payment_method_type and one key per payment method (card, wallet, upi...) are
+# generated from the code's payment method vocabulary (src/types/payment_instrument.rs).
 amount = { type = "integer", min = 0 }
 authentication_type = { type = "enum", values = "three_ds, no_three_ds" }
-bank_debit = { type = "enum", values = "ach, sepa, sepa_guarenteed_debit, eft_debit_order, bacs, becs" }
-bank_redirect = { type = "enum", values = "giropay, ideal, sofort, eft, eps, bancontact_card, blik, local_bank_redirect, online_banking_thailand, online_banking_czech_republic, online_banking_finland, online_banking_fpx, online_banking_poland, online_banking_slovakia, przelewy24, trustly, bizum, interac, open_banking_uk, open_banking_pis, open_banking" }
-bank_transfer = { type = "enum", values = "ach, sepa, sepa_bank_transfer, bacs, multibanco, pix, pse, permata_bank_transfer, bca_bank_transfer, bni_va, bri_va, cimb_va, danamon_va, mandiri_va, local_bank_transfer, instant_bank_transfer, pix_key, pix_emv, pix_qr, pix_automatico_push, pix_automatico_qr, payshap, payshap_proxy, instant_bank_transfer_finland, instant_bank_transfer_poland, indonesian_bank_transfer" }
 billing_country = { type = "enum", values = "Afghanistan, AlandIslands, Albania, Algeria, AmericanSamoa, Andorra, Angola, Anguilla, Antarctica, AntiguaAndBarbuda, Argentina, Armenia, Aruba, Australia, Austria, Azerbaijan, Bahamas, Bahrain, Bangladesh, Barbados, Belarus, Belgium, Belize, Benin, Bermuda, Bhutan, BoliviaPlurinationalState, BonaireSintEustatiusAndSaba, BosniaAndHerzegovina, Botswana, BouvetIsland, Brazil, BritishIndianOceanTerritory, BruneiDarussalam, Bulgaria, BurkinaFaso, Burundi, CaboVerde, Cambodia, Cameroon, Canada, CaymanIslands, CentralAfricanRepublic, Chad, Chile, China, ChristmasIsland, CocosKeelingIslands, Colombia, Comoros, Congo, CongoDemocraticRepublic, CookIslands, CostaRica, CotedIvoire, Croatia, Cuba, Curacao, Cyprus, Czechia, Denmark, Djibouti, Dominica, DominicanRepublic, Ecuador, Egypt, ElSalvador, EquatorialGuinea, Eritrea, Estonia, Ethiopia, FalklandIslandsMalvinas, FaroeIslands, Fiji, Finland, France, FrenchGuiana, FrenchPolynesia, FrenchSouthernTerritories, Gabon, Gambia, Georgia, Germany, Ghana, Gibraltar, Greece, Greenland, Grenada, Guadeloupe, Guam, Guatemala, Guernsey, Guinea, GuineaBissau, Guyana, Haiti, HeardIslandAndMcDonaldIslands, HolySee, Honduras, HongKong, Hungary, Iceland, India, Indonesia, IranIslamicRepublic, Iraq, Ireland, IsleOfMan, Israel, Italy, Jamaica, Japan, Jersey, Jordan, Kazakhstan, Kenya, Kiribati, KoreaDemocraticPeoplesRepublic, KoreaRepublic, Kuwait, Kyrgyzstan, LaoPeoplesDemocraticRepublic, Latvia, Lebanon, Lesotho, Liberia, Libya, Liechtenstein, Lithuania, Luxembourg, Macao, MacedoniaTheFormerYugoslavRepublic, Madagascar, Malawi, Malaysia, Maldives, Mali, Malta, MarshallIslands, Martinique, Mauritania, Mauritius, Mayotte, Mexico, MicronesiaFederatedStates, MoldovaRepublic, Monaco, Mongolia, Montenegro, Montserrat, Morocco, Mozambique, Myanmar, Namibia, Nauru, Nepal, Netherlands, NewCaledonia, NewZealand, Nicaragua, Niger, Nigeria, Niue, NorfolkIsland, NorthernMarianaIslands, Norway, Oman, Pakistan, Palau, PalestineState, Panama, PapuaNewGuinea, Paraguay, Peru, Philippines, Pitcairn, Poland, Portugal, PuertoRico, Qatar, Reunion, Romania, RussianFederation, Rwanda, SaintBarthelemy, SaintHelenaAscensionAndTristandaCunha, SaintKittsAndNevis, SaintLucia, SaintMartinFrenchpart, SaintPierreAndMiquelon, SaintVincentAndTheGrenadines, Samoa, SanMarino, SaoTomeAndPrincipe, SaudiArabia, Senegal, Serbia, Seychelles, SierraLeone, Singapore, SintMaartenDutchpart, Slovakia, Slovenia, SolomonIslands, Somalia, SouthAfrica, SouthGeorgiaAndTheSouthSandwichIslands, SouthSudan, Spain, SriLanka, Sudan, Suriname, SvalbardAndJanMayen, Swaziland, Sweden, Switzerland, SyrianArabRepublic, TaiwanProvinceOfChina, Tajikistan, TanzaniaUnitedRepublic, Thailand, TimorLeste, Togo, Tokelau, Tonga, TrinidadAndTobago, Tunisia, Turkey, Turkmenistan, TurksAndCaicosIslands, Tuvalu, Uganda, Ukraine, UnitedArabEmirates, UnitedKingdomOfGreatBritainAndNorthernIreland, UnitedStatesOfAmerica, UnitedStatesMinorOutlyingIslands, Uruguay, Uzbekistan, Vanuatu, VenezuelaBolivarianRepublic, Vietnam, VirginIslandsBritish, VirginIslandsUS, WallisAndFutuna, WesternSahara, Yemen, Zambia, Zimbabwe" }
 business_country = { type = "enum", values = "Afghanistan, AlandIslands, Albania, Algeria, AmericanSamoa, Andorra, Angola, Anguilla, Antarctica, AntiguaAndBarbuda, Argentina, Armenia, Aruba, Australia, Austria, Azerbaijan, Bahamas, Bahrain, Bangladesh, Barbados, Belarus, Belgium, Belize, Benin, Bermuda, Bhutan, BoliviaPlurinationalState, BonaireSintEustatiusAndSaba, BosniaAndHerzegovina, Botswana, BouvetIsland, Brazil, BritishIndianOceanTerritory, BruneiDarussalam, Bulgaria, BurkinaFaso, Burundi, CaboVerde, Cambodia, Cameroon, Canada, CaymanIslands, CentralAfricanRepublic, Chad, Chile, China, ChristmasIsland, CocosKeelingIslands, Colombia, Comoros, Congo, CongoDemocraticRepublic, CookIslands, CostaRica, CotedIvoire, Croatia, Cuba, Curacao, Cyprus, Czechia, Denmark, Djibouti, Dominica, DominicanRepublic, Ecuador, Egypt, ElSalvador, EquatorialGuinea, Eritrea, Estonia, Ethiopia, FalklandIslandsMalvinas, FaroeIslands, Fiji, Finland, France, FrenchGuiana, FrenchPolynesia, FrenchSouthernTerritories, Gabon, Gambia, Georgia, Germany, Ghana, Gibraltar, Greece, Greenland, Grenada, Guadeloupe, Guam, Guatemala, Guernsey, Guinea, GuineaBissau, Guyana, Haiti, HeardIslandAndMcDonaldIslands, HolySee, Honduras, HongKong, Hungary, Iceland, India, Indonesia, IranIslamicRepublic, Iraq, Ireland, IsleOfMan, Israel, Italy, Jamaica, Japan, Jersey, Jordan, Kazakhstan, Kenya, Kiribati, KoreaDemocraticPeoplesRepublic, KoreaRepublic, Kuwait, Kyrgyzstan, LaoPeoplesDemocraticRepublic, Latvia, Lebanon, Lesotho, Liberia, Libya, Liechtenstein, Lithuania, Luxembourg, Macao, MacedoniaTheFormerYugoslavRepublic, Madagascar, Malawi, Malaysia, Maldives, Mali, Malta, MarshallIslands, Martinique, Mauritania, Mauritius, Mayotte, Mexico, MicronesiaFederatedStates, MoldovaRepublic, Monaco, Mongolia, Montenegro, Montserrat, Morocco, Mozambique, Myanmar, Namibia, Nauru, Nepal, Netherlands, NewCaledonia, NewZealand, Nicaragua, Niger, Nigeria, Niue, NorfolkIsland, NorthernMarianaIslands, Norway, Oman, Pakistan, Palau, PalestineState, Panama, PapuaNewGuinea, Paraguay, Peru, Philippines, Pitcairn, Poland, Portugal, PuertoRico, Qatar, Reunion, Romania, RussianFederation, Rwanda, SaintBarthelemy, SaintHelenaAscensionAndTristandaCunha, SaintKittsAndNevis, SaintLucia, SaintMartinFrenchpart, SaintPierreAndMiquelon, SaintVincentAndTheGrenadines, Samoa, SanMarino, SaoTomeAndPrincipe, SaudiArabia, Senegal, Serbia, Seychelles, SierraLeone, Singapore, SintMaartenDutchpart, Slovakia, Slovenia, SolomonIslands, Somalia, SouthAfrica, SouthGeorgiaAndTheSouthSandwichIslands, SouthSudan, Spain, SriLanka, Sudan, Suriname, SvalbardAndJanMayen, Swaziland, Sweden, Switzerland, SyrianArabRepublic, TaiwanProvinceOfChina, Tajikistan, TanzaniaUnitedRepublic, Thailand, TimorLeste, Togo, Tokelau, Tonga, TrinidadAndTobago, Tunisia, Turkey, Turkmenistan, TurksAndCaicosIslands, Tuvalu, Uganda, Ukraine, UnitedArabEmirates, UnitedKingdomOfGreatBritainAndNorthernIreland, UnitedStatesOfAmerica, UnitedStatesMinorOutlyingIslands, Uruguay, Uzbekistan, Vanuatu, VenezuelaBolivarianRepublic, Vietnam, VirginIslandsBritish, VirginIslandsUS, WallisAndFutuna, WesternSahara, Yemen, Zambia, Zimbabwe" }
 business_label = { type = "str_value" }
 capture_method = { type = "enum", values = "automatic, manual, manual_multiple, scheduled, sequential_automatic" }
-card = { type = "enum", values = "debit, credit, card" }
 card_bin = { type = "str_value", exact_length = 6, regex = "^[0-9]{6}$" }
 card_discovery = { type = "enum", values = "manual, saved_card, click_to_pay" }
 card_network = { type = "enum", values = "visa, VISA, Visa, visaCard, mastercard, MASTERCARD, MasterCard, masterCard, mastercardCard, master_card, Master_card, Master_Card, Master Card, Mastercard, american_express, AMERICANEXPRESS, AmericanExpress, americanExpress, americanExpressCard, amex, AMEX, Amex, jcb, JCB, Jcb, diners_club, DINERSCLUB, DinersClub, dinersClub, dinersClubCard, discover, DISCOVER, Discover, discoverCard, cartes_bancaires, CARTESBANCAIRES, CartesBancaires, cartesBancaires, union_pay, UNIONPAY, UnionPay, unionPay, interac, INTERAC, Interac, rupay, RUPAY, RuPay, ruPay, maestro, MAESTRO, Maestro, star, STAR, Star, pulse, PULSE, Pulse, accel, ACCEL, Accel, nyce, NYCE, Nyce, prop, PROP, Prop, private_label, PRIVATE LABEL, PrivateLabel, dinacard, DINACARD, Dinacard" }
-card_redirect = { type = "enum", values = "knet, benefit, momo_atm, card_redirect" }
 card_type = { type = "enum", values = "debit, credit, card" }
-crypto = { type = "enum", values = "crypto_currency" }
 currency = { type = "enum", values = "AED, AFN, ALL, AMD, ANG, AOA, ARS, AUD, AWG, AZN, BAM, BBD, BDT, BGN, BHD, BIF, BMD, BND, BOB, BRL, BSD, BTN, BWP, BYN, BZD, CAD, CDF, CHF, CLF, CLP, CNY, COP, CRC, CUC, CUP, CVE, CZK, DJF, DKK, DOP, DZD, EGP, ERN, ETB, EUR, FJD, FKP, GBP, GEL, GHS, GIP, GMD, GNF, GTQ, GYD, HKD, HNL, HRK, HTG, HUF, IDR, ILS, INR, IQD, IRR, ISK, JMD, JOD, JPY, KES, KGS, KHR, KMF, KPW, KRW, KWD, KYD, KZT, LAK, LBP, LKR, LRD, LSL, LYD, MAD, MDL, MGA, MKD, MMK, MNT, MOP, MRU, MUR, MVR, MWK, MXN, MYR, MZN, NAD, NGN, NIO, NOK, NPR, NZD, OMR, PAB, PEN, PGK, PHP, PKR, PLN, PYG, QAR, RON, RSD, RUB, RWF, SAR, SBD, SCR, SDG, SEK, SGD, SHP, SLE, SLL, SOS, SRD, SSP, STD, STN, SVC, SYP, SZL, THB, TJS, TMT, TND, TOP, TRY, TTD, TWD, TZS, UAH, UGX, USD, UYU, UZS, VES, VND, VUV, WST, XAF, XCD, XOF, XPF, YER, ZAR, ZMW, ZWL" }
 extended_card_bin = { type = "str_value", exact_length = 8, regex = "^[0-9]{8}$" }
-gift_card = { type = "enum", values = "givex, pay_safe_card, bhn_card_network" }
 issuer_country = { type = "enum", values = "Afghanistan, AlandIslands, Albania, Algeria, AmericanSamoa, Andorra, Angola, Anguilla, Antarctica, AntiguaAndBarbuda, Argentina, Armenia, Aruba, Australia, Austria, Azerbaijan, Bahamas, Bahrain, Bangladesh, Barbados, Belarus, Belgium, Belize, Benin, Bermuda, Bhutan, BoliviaPlurinationalState, BonaireSintEustatiusAndSaba, BosniaAndHerzegovina, Botswana, BouvetIsland, Brazil, BritishIndianOceanTerritory, BruneiDarussalam, Bulgaria, BurkinaFaso, Burundi, CaboVerde, Cambodia, Cameroon, Canada, CaymanIslands, CentralAfricanRepublic, Chad, Chile, China, ChristmasIsland, CocosKeelingIslands, Colombia, Comoros, Congo, CongoDemocraticRepublic, CookIslands, CostaRica, CotedIvoire, Croatia, Cuba, Curacao, Cyprus, Czechia, Denmark, Djibouti, Dominica, DominicanRepublic, Ecuador, Egypt, ElSalvador, EquatorialGuinea, Eritrea, Estonia, Ethiopia, FalklandIslandsMalvinas, FaroeIslands, Fiji, Finland, France, FrenchGuiana, FrenchPolynesia, FrenchSouthernTerritories, Gabon, Gambia, Georgia, Germany, Ghana, Gibraltar, Greece, Greenland, Grenada, Guadeloupe, Guam, Guatemala, Guernsey, Guinea, GuineaBissau, Guyana, Haiti, HeardIslandAndMcDonaldIslands, HolySee, Honduras, HongKong, Hungary, Iceland, India, Indonesia, IranIslamicRepublic, Iraq, Ireland, IsleOfMan, Israel, Italy, Jamaica, Japan, Jersey, Jordan, Kazakhstan, Kenya, Kiribati, KoreaDemocraticPeoplesRepublic, KoreaRepublic, Kuwait, Kyrgyzstan, LaoPeoplesDemocraticRepublic, Latvia, Lebanon, Lesotho, Liberia, Libya, Liechtenstein, Lithuania, Luxembourg, Macao, MacedoniaTheFormerYugoslavRepublic, Madagascar, Malawi, Malaysia, Maldives, Mali, Malta, MarshallIslands, Martinique, Mauritania, Mauritius, Mayotte, Mexico, MicronesiaFederatedStates, MoldovaRepublic, Monaco, Mongolia, Montenegro, Montserrat, Morocco, Mozambique, Myanmar, Namibia, Nauru, Nepal, Netherlands, NewCaledonia, NewZealand, Nicaragua, Niger, Nigeria, Niue, NorfolkIsland, NorthernMarianaIslands, Norway, Oman, Pakistan, Palau, PalestineState, Panama, PapuaNewGuinea, Paraguay, Peru, Philippines, Pitcairn, Poland, Portugal, PuertoRico, Qatar, Reunion, Romania, RussianFederation, Rwanda, SaintBarthelemy, SaintHelenaAscensionAndTristandaCunha, SaintKittsAndNevis, SaintLucia, SaintMartinFrenchpart, SaintPierreAndMiquelon, SaintVincentAndTheGrenadines, Samoa, SanMarino, SaoTomeAndPrincipe, SaudiArabia, Senegal, Serbia, Seychelles, SierraLeone, Singapore, SintMaartenDutchpart, Slovakia, Slovenia, SolomonIslands, Somalia, SouthAfrica, SouthGeorgiaAndTheSouthSandwichIslands, SouthSudan, Spain, SriLanka, Sudan, Suriname, SvalbardAndJanMayen, Swaziland, Sweden, Switzerland, SyrianArabRepublic, TaiwanProvinceOfChina, Tajikistan, TanzaniaUnitedRepublic, Thailand, TimorLeste, Togo, Tokelau, Tonga, TrinidadAndTobago, Tunisia, Turkey, Turkmenistan, TurksAndCaicosIslands, Tuvalu, Uganda, Ukraine, UnitedArabEmirates, UnitedKingdomOfGreatBritainAndNorthernIreland, UnitedStatesOfAmerica, UnitedStatesMinorOutlyingIslands, Uruguay, Uzbekistan, Vanuatu, VenezuelaBolivarianRepublic, Vietnam, VirginIslandsBritish, VirginIslandsUS, WallisAndFutuna, WesternSahara, Yemen, Zambia, Zimbabwe" }
 issuer_name = { type = "str_value", min_length = 1 }
 mandate_acceptance_type = { type = "enum", values = "online, offline" }
@@ -457,22 +484,11 @@ customer_device_display_size = { type = "enum", values = "size320x568, size375x6
 customer_device_platform = { type = "enum", values = "web, android, ios" }
 customer_device_type = { type = "enum", values = "mobile, tablet, desktop, gaming_console" }
 metadata = { type = "udf" }
-mobile_payment = { type = "enum", values = "direct_carrier_billing" }
-network_token = { type = "enum", values = "network_token" }
-open_banking = { type = "enum", values = "open_banking_pis" }
-pay_later = { type = "enum", values = "affirm, alma, afterpay_clearpay, klarna, pay_bright, atome, walley, flexiti, breadpay, payjustnow" }
-payment_method = { type = "enum", values = "card, card_redirect, pay_later, wallet, bank_redirect, bank_transfer, crypto, bank_debit, reward, real_time_payment, upi, voucher, gift_card, open_banking, mobile_payment, network_token" }
 payment_amount = { type = "integer", min = 0 }
-payment_method_type = { type = "enum", values = "ach, affirm, afterpay_clearpay, alfamart, ali_pay, ali_pay_hk, alma, amazon_pay, apple_pay, atome, bacs, bancontact_card, becs, benefit, bizum, blik, boleto, bca_bank_transfer, bni_va, bri_va, card, card_redirect, cimb_va, classic_reward, credit, crypto_currency, cashapp, dana, danamon_va, debit, duit_now, efecty, eft, eps, fps, evoucher, giropay, givex, google_pay, go_pay, gcash, ideal, interac, indomaret, klarna, kakao_pay, local_bank_redirect, mandiri_va, knet, mb_way, mobile_pay, momo, momo_atm, multibanco, online_banking_thailand, online_banking_czech_republic, online_banking_finland, online_banking_fpx, online_banking_poland, online_banking_slovakia, oxxo, pago_efectivo, permata_bank_transfer, open_banking_uk, pay_bright, paypal, paze, pix, pay_safe_card, przelewy24, prompt_pay, pse, red_compra, red_pagos, samsung_pay, sepa, sepa_bank_transfer, sofort, swish, touch_n_go, trustly, twint, upi_collect, upi_intent, vipps, viet_qr, venmo, walley, we_chat_pay, seven_eleven, lawson, mini_stop, family_mart, seicomart, pay_easy, local_bank_transfer, mifinity, open_banking_pis, direct_carrier_billing, instant_bank_transfer, paysera, bluecode, breadpay, bhn_card_network, eft_debit_order, flexiti, payjustnow, pix_key, pix_emv, pix_qr, pix_automatico_qr, pix_automatico_push, qris, sepa_guarenteed_debit, skrill, upi_qr, instant_bank_transfer_finland, instant_bank_transfer_poland, revolut_pay, indonesian_bank_transfer, open_banking, network_token, payshap, payshap_proxy" }
 payment_type = { type = "enum", values = "normal, new_mandate, update_mandate, setup_mandate, recurring_mandate, non_mandate, ppt_mandate" }
-real_time_payment = { type = "enum", values = "fps, duit_now, prompt_pay, viet_qr, qris" }
-reward = { type = "enum", values = "evoucher, classic_reward" }
 setup_future_usage = { type = "enum", values = "on_session, off_session" }
 surcharge_amount = { type = "integer", min = 0 }
 transaction_initiator = { type = "enum", values = "customer, merchant" }
-upi = { type = "enum", values = "upi_collect, upi_intent, upi_qr" }
-voucher = { type = "enum", values = "boleto, efecty, pago_efectivo, red_compra, red_pagos, indomaret, alfamart, oxxo, seven_eleven, lawson, mini_stop, family_mart, seicomart, pay_easy" }
-wallet = { type = "enum", values = "amazon_pay, apple_pay, google_pay, paypal, ali_pay, ali_pay_hk, dana, mb_way, mobile_pay, samsung_pay, twint, vipps, touch_n_go, swish, we_chat_pay, go_pay, gcash, momo, kakao_pay, cashapp, mifinity, paze, bluecode, skrill, paysera, venmo, revolut_pay" }
 
 [debit_routing_config]
 fraud_check_fee = 1.0
@@ -1104,12 +1120,25 @@ email_verification_enabled = false
 signup_requires_admin_secret = false
 # Local default keeps logout immediate; raise it to skip the denylist read per request.
 jwt_revocation_cache_ttl_ms = 0
-super_admin_emails = ["test@gmail.com"]
+# Super admins can enter and change any merchant, and this file is also the Helm chart's config, so
+# the roster ships empty. Set it per deployment (e2e injects one via
+# DECISION_ENGINE__USER_AUTH__SUPER_ADMIN_EMAILS).
+super_admin_emails = []
+
+# Two-factor authentication (TOTP authenticator apps) for dashboard password logins.
+#   off      — no enrolment and no challenge
+#   required — every login completes 2FA; users who have not enrolled first re-verify their email
+#              (a link that continues setup) and then enrol before they get a session
+# "required" needs an email backend (active_email_client) and a secret_key: a hex-encoded
+# 32-byte key (`openssl rand -hex 32`) that seals TOTP secrets and keys the recovery-code digests.
+# Keep it stable — changing it invalidates every enrolment. Can be KMS-encrypted like other secrets.
+[user_auth.two_factor_auth]
+mode = "off"
+issuer_name = "Juspay Decision Engine"
+secret_key = ""
 
 [admin_secret]
 secret = "test_admin"
-
-api_key_auth_enabled = true
 
 [email]
 sender_email = "noreply@example.com"
@@ -1131,3 +1160,5 @@ tls = "none"
 
 [gsm]
 source = "bundled"
+# true (SaaS): call Hyperswitch's GSM API via [hyperswitch_service]; false: use rules from `source`.
+hyperswitch_lookup = false

@@ -1,9 +1,10 @@
+use crate::analytics::payload::{masked_payload, omitted_payload};
+use crate::custom_extractors::{RequestIds, ScopedJson, ScopedJsonRejection};
 use crate::decider::gatewaydecider::types::{ErrorResponse, UnifiedError};
 use crate::feedback::gateway_scoring_service::{
     check_and_update_gateway_score, invalid_request_error,
 };
 use crate::logger;
-use crate::metrics::{API_LATENCY_HISTOGRAM, API_REQUEST_COUNTER, API_REQUEST_TOTAL_COUNTER};
 use crate::redis::feature::{
     check_redis_comp_merchant_flag, is_feature_enabled, RedisCompressionConfig,
     RedisCompressionConfigCombined,
@@ -16,8 +17,9 @@ use cpu_time::ProcessTime;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
-struct UpdateScoreRequest {
+#[derive(Debug, Serialize, Deserialize, PartialEq, Clone, crate::auth::MerchantScoped)]
+pub struct UpdateScoreRequest {
+    #[merchant]
     txn_detail: SafeTxnDetail,
     txn_card_info: SafeTxnCardInfo,
     log_message: String,
@@ -40,26 +42,19 @@ struct UpdateScoreValidationFailureDetail<'a> {
 
 #[axum::debug_handler]
 pub async fn update_score(
-    req: axum::http::Request<axum::body::Body>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    request: Result<ScopedJson<UpdateScoreRequest>, ScopedJsonRejection>,
 ) -> Result<&'static str, ErrorResponse> {
     // Extract headers and URI
     let cpu_start = ProcessTime::now();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["update_score"])
-        .start_timer();
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["update_score"])
-        .inc();
 
-    let headers = req.headers().clone();
     // let req_headers = serde_json::to_string(&headers).unwrap_or("{}".to_string());
-    let original_url = req.uri().to_string();
-    let x_request_id = headers
-        .get(crate::storage::consts::X_REQUEST_ID)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown");
-    let global_request_id = crate::analytics::global_request_id_from_headers(&headers);
-    let trace_id = crate::analytics::trace_id_from_headers(&headers);
+    let original_url = uri.to_string();
+    let ids = RequestIds::from_headers(&headers);
+    let x_request_id = ids.request_id.as_deref().unwrap_or("unknown");
+    let global_request_id = ids.global_request_id.clone();
+    let trace_id = ids.trace_id.clone();
     let start_time = std::time::Instant::now();
     let request_time = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -70,14 +65,13 @@ pub async fn update_score(
         .unwrap_or("")
         .to_string();
     tracing::Span::current().record("is_audit_trail_log", "true");
-    // Buffer the body into memory
-    let body_bytes = match crate::routes::body::read_request_body(req.into_body()).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["update_score", "failure"])
-                .inc();
-            timer.observe_duration();
+    let update_score_request = match request {
+        Ok(ScopedJson { payload, .. }) => Ok(payload),
+        Err(ScopedJsonRejection::Parse { error, .. }) => Err(error),
+        Err(ScopedJsonRejection::Scope(violation)) => {
+            return Err(violation.into());
+        }
+        Err(ScopedJsonRejection::Read(e)) => {
             let analytics_stage = e.analytics_stage().to_string();
             let error_response = e.into_error_response();
 
@@ -85,28 +79,25 @@ pub async fn update_score(
             let latency = start_time.elapsed().as_millis() as u64;
             let cpu_time = cpu_start.elapsed().as_millis() as u64;
 
-            crate::analytics::DomainAnalyticsEvent::record_error(
-                crate::analytics::AnalyticsFlowContext::new(
-                    crate::analytics::ApiFlow::DynamicRouting,
-                    crate::analytics::FlowType::UpdateScoreLegacyError,
-                ),
-                crate::analytics::AnalyticsRoute::UpdateScore,
-                None,
-                None,
-                None,
-                global_request_id.clone(),
-                trace_id.clone(),
-                None,
-                None,
-                error_response.error_code.clone(),
-                error_response.error_message.clone(),
-                crate::analytics::serialize_details(&UpdateScoreReadFailureDetail {
+            crate::analytics::DomainAnalyticsEvent {
+                global_request_id: global_request_id.clone(),
+                trace_id: trace_id.clone(),
+                details: crate::analytics::serialize_details(&UpdateScoreReadFailureDetail {
                     request_id: x_request_id,
                     query_params: &query_params,
                 }),
-                Some(analytics_stage),
-                None,
-            );
+                event_stage: Some(analytics_stage),
+                ..crate::analytics::DomainAnalyticsEvent::error(
+                    crate::analytics::AnalyticsFlowContext::new(
+                        crate::analytics::ApiFlow::DynamicRouting,
+                        crate::analytics::FlowType::UpdateScoreLegacyError,
+                    ),
+                    crate::analytics::AnalyticsRoute::UpdateScore,
+                    error_response.error_code.clone(),
+                    error_response.error_message.clone(),
+                )
+            }
+            .emit();
 
             logger::error!(
                 url = original_url,
@@ -117,14 +108,14 @@ pub async fn update_score(
                 latency = latency.to_string(),
                 request_cputime = cpu_time.to_string(),
                 x_request_id = x_request_id,
-                env = std::env::var("APP_ENV").unwrap_or_else(|_| "development".to_string()),
+                env = crate::logger::env::app_env(),
                 action = "POST",
                 error_code = error_response.error_code.clone(),
                 error_message = error_response.error_message.clone(),
                 developer_message = error_response.error_info.developer_message.clone(),
                 user_message = error_response.error_info.user_message.clone(),
-                req_body = "Failed to parse body",
-                req_headers = format!("{:?}", headers),
+                req_body = omitted_payload().to_string(),
+                req_headers = format!("{:?}", masking::Secret::<_>::new(&headers)),
                 level = "Error",
                 category = "INCOMING_API",
                 "Error occurred while parsing request"
@@ -134,11 +125,6 @@ pub async fn update_score(
         }
     };
 
-    // Convert the body to a string for logging
-    let req_body = String::from_utf8_lossy(&body_bytes).to_string();
-
-    // Deserialize the body into the expected type
-    let update_score_request: Result<UpdateScoreRequest, _> = serde_json::from_slice(&body_bytes);
     match update_score_request {
         Ok(payload) => {
             let merchant_id = payload.txn_detail.merchantId.clone();
@@ -165,28 +151,28 @@ pub async fn update_score(
                 let latency = start_time.elapsed().as_millis() as u64;
                 let cpu_time = cpu_start.elapsed().as_millis() as u64;
 
-                crate::analytics::DomainAnalyticsEvent::record_error(
-                    crate::analytics::AnalyticsFlowContext::new(
-                        crate::analytics::ApiFlow::DynamicRouting,
-                        crate::analytics::FlowType::UpdateScoreLegacyError,
+                crate::analytics::DomainAnalyticsEvent {
+                    merchant_id: Some(merchant_id_txt.clone()),
+                    global_request_id: global_request_id.clone(),
+                    trace_id: trace_id.clone(),
+                    details: crate::analytics::serialize_details(
+                        &UpdateScoreValidationFailureDetail {
+                            request_id: x_request_id,
+                            reason: "gateway_missing",
+                        },
                     ),
-                    crate::analytics::AnalyticsRoute::UpdateScore,
-                    Some(merchant_id_txt.clone()),
-                    None,
-                    None,
-                    global_request_id.clone(),
-                    trace_id.clone(),
-                    None,
-                    None,
-                    error_response.error_code.clone(),
-                    error_response.error_message.clone(),
-                    crate::analytics::serialize_details(&UpdateScoreValidationFailureDetail {
-                        request_id: x_request_id,
-                        reason: "gateway_missing",
-                    }),
-                    Some("validation_failed".to_string()),
-                    None,
-                );
+                    event_stage: Some("validation_failed".to_string()),
+                    ..crate::analytics::DomainAnalyticsEvent::error(
+                        crate::analytics::AnalyticsFlowContext::new(
+                            crate::analytics::ApiFlow::DynamicRouting,
+                            crate::analytics::FlowType::UpdateScoreLegacyError,
+                        ),
+                        crate::analytics::AnalyticsRoute::UpdateScore,
+                        error_response.error_code.clone(),
+                        error_response.error_message.clone(),
+                    )
+                }
+                .emit();
 
                 logger::error!(
                     url = original_url,
@@ -197,22 +183,18 @@ pub async fn update_score(
                     request_time = request_time,
                     query_params = query_params,
                     x_request_id = x_request_id,
-                    env = std::env::var("APP_ENV").unwrap_or_else(|_| "development".to_string()),
+                    env = crate::logger::env::app_env(),
                     action = "POST",
                     error_code = error_response.error_code,
                     error_message = error_response.error_message,
                     developer_message = error_response.error_info.developer_message,
                     user_message = error_response.error_info.user_message,
-                    req_body = req_body,
-                    req_headers = format!("{:?}", headers),
+                    req_body = masked_payload(&payload).to_string(),
+                    req_headers = format!("{:?}", masking::Secret::<_>::new(&headers)),
                     category = "INCOMING_API",
                     "Gateway field is empty"
                 );
 
-                API_REQUEST_COUNTER
-                    .with_label_values(&["update_score", "failure"])
-                    .inc();
-                timer.observe_duration();
                 return Err(error_response);
             }
 
@@ -236,7 +218,7 @@ pub async fn update_score(
             let gateway_reference_id = payload.gateway_reference_id.clone();
             let txn_latency = payload.txn_latency.clone();
 
-            jemalloc_ctl::epoch::advance().unwrap();
+            let _ = jemalloc_ctl::epoch::advance();
             let allocated_before = jemalloc_ctl::stats::allocated::read().unwrap_or(0);
 
             let redis_comp_config: Option<HashMap<String, RedisCompressionConfig>> =
@@ -267,10 +249,12 @@ pub async fn update_score(
                     crate::analytics::FlowType::UpdateScoreLegacyScoreSnapshot,
                 ),
                 redis_comp_config_final,
+                None,
+                None,
             )
             .await;
 
-            jemalloc_ctl::epoch::advance().unwrap();
+            let _ = jemalloc_ctl::epoch::advance();
             let allocated_after = jemalloc_ctl::stats::allocated::read().unwrap_or(0);
             let bytes_allocated = allocated_after.saturating_sub(allocated_before);
 
@@ -287,18 +271,14 @@ pub async fn update_score(
                 bytes_allocated = bytes_allocated.to_string(),
                 x_request_id = x_request_id,
                 request_time = request_time,
-                env = std::env::var("APP_ENV").unwrap_or_else(|_| "development".to_string()),
+                env = crate::logger::env::app_env(),
                 action = "POST",
-                req_body = format!("{:?}", payload.clone()),
+                req_body = masked_payload(&payload).to_string(),
                 category = "INCOMING_API",
-                req_headers = format!("{:?}", headers),
+                req_headers = format!("{:?}", masking::Secret::<_>::new(&headers)),
                 "Successfully updated score"
             );
 
-            API_REQUEST_COUNTER
-                .with_label_values(&["update_score", "success"])
-                .inc();
-            timer.observe_duration();
             Ok("Success")
         }
         Err(e) => {
@@ -312,7 +292,7 @@ pub async fn update_score(
                 error_info: UnifiedError {
                     code: "INVALID_INPUT".to_string(),
                     user_message: "Invalid request params. Please verify your input.".to_string(),
-                    developer_message: e.to_string(),
+                    developer_message: crate::custom_extractors::json_rejection_message(&e),
                 },
                 priority_logic_output: None,
                 is_dynamic_mga_enabled: false,
@@ -330,23 +310,22 @@ pub async fn update_score(
                 request_cputime = cpu_time.to_string(),
                 query_params = query_params,
                 x_request_id = x_request_id,
-                env = std::env::var("APP_ENV").unwrap_or_else(|_| "development".to_string()),
+                env = crate::logger::env::app_env(),
                 action = "POST",
                 error_code = error_response.error_code,
                 error_message = error_response.error_message,
                 developer_message = error_response.error_info.developer_message,
                 user_message = error_response.error_info.user_message,
-                req_body = req_body,
-                req_headers = format!("{:?}", headers),
+                req_body = omitted_payload().to_string(),
+                req_headers = format!("{:?}", masking::Secret::<_>::new(&headers)),
                 category = "INCOMING_API",
                 "Error occurred while parsing request payload"
             );
 
-            API_REQUEST_COUNTER
-                .with_label_values(&["update_score", "failure"])
-                .inc();
-            timer.observe_duration();
             Err(error_response)
         }
     }
 }
+
+// These requests name no payment.
+crate::impl_api_event_payload!(UpdateScoreRequest);

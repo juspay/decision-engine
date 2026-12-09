@@ -27,7 +27,7 @@ import {
 import { CHART_TOOLTIP_ITEM_STYLE, CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from '../../lib/chartStyles'
 import { BlockedCommitment, DecideGatewayResponse, GatewayConnector, MultiObjectiveInfo, PaymentAuditEvent, PaymentAuditResponse, RankedPsp, RoutingEvent, RoutingEventType, UpdateScoreResponse } from '../../types/api'
 import { ROUTING_APPROACH_COLORS } from '../../lib/constants'
-import { SIMULATION_ENDPOINTS, SimulationEndpoint, HybridRoutingResponse, decisionFromHybrid, hybridRuleParameters } from '../../features/routing/simulator/hybrid'
+import { RULE_DECIDED_APPROACH, SIMULATION_ENDPOINTS, SimulationEndpoint, decideSimulatedPayment, savedSimulationEndpoint, simulatedDecisionFromDecideGateway, smartRetryGateway } from '../../features/routing/simulator/decide'
 import { useDynamicRoutingConfig } from '../../hooks/useDynamicRoutingConfig'
 import { useDebitRoutingFlag } from '../../hooks/useDebitRoutingFlag'
 import {
@@ -39,6 +39,7 @@ import {
 } from '../../hooks/useCostRouting'
 import { describeRoutingEvent, useRoutingEvents } from '../../hooks/useRoutingEvents'
 import { FEATURE_FLAGS } from '../../lib/featureFlags'
+import { overlayInsetClass } from '../../lib/embedMode'
 import { Play, Pause, RefreshCw, ChevronDown, ChevronUp, Code, Plus, Trash2, PieChart as PieChartIcon, X, Network, Settings, ArrowRightLeft, Target, TrendingDown, Flag, SlidersHorizontal } from 'lucide-react'
 
 import { PageHeading } from '../ui/PageHeading'
@@ -89,26 +90,26 @@ const MULTI_OBJECTIVE_CARD_BRANDS = ['VISA', 'MASTERCARD'] as const
 // falling back to the seed table.
 const MULTI_OBJECTIVE_CLUSTER_VARIANTS: Array<{
   label: string
-  paymentMethod: 'CREDIT' | 'DEBIT'
+  paymentMethodType: 'CREDIT' | 'DEBIT'
   cardSwitchProvider: 'VISA' | 'MASTERCARD' | 'AMEX'
   cardProgram: 'STANDARD' | 'PREMIUM' | 'COMMERCIAL'
   // Raw issuer country a BIN lookup would supply (ISO-2, e.g. 'US', 'FR', 'AU'). The engine buckets
   // it to a pricing region for the coarse fallback and uses the raw value for the fine predictor.
   cardIssuerCountry: string
 }> = [
-  { label: 'US debit', paymentMethod: 'DEBIT',  cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD',   cardIssuerCountry: 'US'   },
-  { label: 'US standard credit', paymentMethod: 'CREDIT', cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD',   cardIssuerCountry: 'US'   },
-  { label: 'US premium credit', paymentMethod: 'CREDIT', cardSwitchProvider: 'VISA',       cardProgram: 'PREMIUM',    cardIssuerCountry: 'US'   },
-  { label: 'US corporate',       paymentMethod: 'CREDIT', cardSwitchProvider: 'MASTERCARD', cardProgram: 'COMMERCIAL', cardIssuerCountry: 'US'   },
-  { label: 'Amex US consumer',   paymentMethod: 'CREDIT', cardSwitchProvider: 'AMEX',       cardProgram: 'PREMIUM',    cardIssuerCountry: 'US'   },
+  { label: 'US debit', paymentMethodType: 'DEBIT',  cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD',   cardIssuerCountry: 'US'   },
+  { label: 'US standard credit', paymentMethodType: 'CREDIT', cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD',   cardIssuerCountry: 'US'   },
+  { label: 'US premium credit', paymentMethodType: 'CREDIT', cardSwitchProvider: 'VISA',       cardProgram: 'PREMIUM',    cardIssuerCountry: 'US'   },
+  { label: 'US corporate',       paymentMethodType: 'CREDIT', cardSwitchProvider: 'MASTERCARD', cardProgram: 'COMMERCIAL', cardIssuerCountry: 'US'   },
+  { label: 'Amex US consumer',   paymentMethodType: 'CREDIT', cardSwitchProvider: 'AMEX',       cardProgram: 'PREMIUM',    cardIssuerCountry: 'US'   },
   // EU / AU scenarios carry a *raw* issuer country (as a BIN lookup would supply), so the in-house
   // category predictor resolves the specific fitted cluster. Pair the EU cards with EUR and the AU
   // card with AUD to land on in-house models.
-  { label: 'FR debit (Visa)',        paymentMethod: 'DEBIT',  cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD', cardIssuerCountry: 'FR' },
-  { label: 'IT debit (Mastercard)',  paymentMethod: 'DEBIT',  cardSwitchProvider: 'MASTERCARD', cardProgram: 'STANDARD', cardIssuerCountry: 'IT' },
-  { label: 'FR credit (Visa)',       paymentMethod: 'CREDIT', cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD', cardIssuerCountry: 'FR' },
-  { label: 'IT credit (Mastercard)', paymentMethod: 'CREDIT', cardSwitchProvider: 'MASTERCARD', cardProgram: 'STANDARD', cardIssuerCountry: 'IT' },
-  { label: 'AU debit (Visa)',        paymentMethod: 'DEBIT',  cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD', cardIssuerCountry: 'AU' },
+  { label: 'FR debit (Visa)',        paymentMethodType: 'DEBIT',  cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD', cardIssuerCountry: 'FR' },
+  { label: 'IT debit (Mastercard)',  paymentMethodType: 'DEBIT',  cardSwitchProvider: 'MASTERCARD', cardProgram: 'STANDARD', cardIssuerCountry: 'IT' },
+  { label: 'FR credit (Visa)',       paymentMethodType: 'CREDIT', cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD', cardIssuerCountry: 'FR' },
+  { label: 'IT credit (Mastercard)', paymentMethodType: 'CREDIT', cardSwitchProvider: 'MASTERCARD', cardProgram: 'STANDARD', cardIssuerCountry: 'IT' },
+  { label: 'AU debit (Visa)',        paymentMethodType: 'DEBIT',  cardSwitchProvider: 'VISA',       cardProgram: 'STANDARD', cardIssuerCountry: 'AU' },
 ]
 
 // Scenario the simulator opens on. 'US debit' is the headline Adyen-wins-on-cost case, so it's the
@@ -121,7 +122,7 @@ const DEFAULT_MULTI_OBJ_SCENARIO: number | 'ALL' =
 // (jaywan, mada, …) and an optional representative ticket.
 type MoClusterVariant = {
   label: string
-  paymentMethod: 'CREDIT' | 'DEBIT'
+  paymentMethodType: 'CREDIT' | 'DEBIT'
   cardSwitchProvider: string
   cardProgram: string
   cardIssuerCountry?: string
@@ -241,7 +242,7 @@ function seedRowsToVariants(
       'Scenario'
     out.push({
       label,
-      paymentMethod: (r.payment_method_type ?? '').toUpperCase() === 'DEBIT' ? 'DEBIT' : 'CREDIT',
+      paymentMethodType: (r.payment_method_type ?? '').toUpperCase() === 'DEBIT' ? 'DEBIT' : 'CREDIT',
       cardSwitchProvider: (r.card_network ?? '').toUpperCase() || 'VISA',
       cardProgram: (r.card_type ?? '').toUpperCase() || 'STANDARD',
       cardIssuerCountry: issuerCountryFor(r, ccy, clusters),
@@ -410,8 +411,6 @@ interface RuleEvaluateResponse {
   evaluated_output?: GatewayConnector[]
   eligible_connectors?: GatewayConnector[]
 }
-
-const RULE_DECIDED_APPROACH = 'RULE_OUTPUT'
 
 /**
  * Label and badge for a routing approach — one source for both the cell and the filter.
@@ -810,9 +809,7 @@ function loadExplorerState(scopeKey: string): ExplorerPersistedState {
         ...defaults.simulationConfig,
         ...(parsed.simulationConfig || {}),
         totalPayments: SIMULATION_TOTAL_PAYMENTS,
-        endpoint: SIMULATION_ENDPOINTS.some(e => e.value === parsed.simulationConfig?.endpoint)
-          ? parsed.simulationConfig!.endpoint
-          : defaults.simulationConfig.endpoint,
+        endpoint: savedSimulationEndpoint(parsed.simulationConfig?.endpoint) ?? defaults.simulationConfig.endpoint,
       },
       gatewaySimConfigs: parsed.gatewaySimConfigs || defaults.gatewaySimConfigs,
       errorInfo: { ...defaults.errorInfo, ...(parsed.errorInfo || {}) },
@@ -917,7 +914,7 @@ function summaryBadgeVariant(status?: string | null): 'blue' | 'green' | 'purple
 }
 
 function phaseBadgeVariant(phase: string): 'blue' | 'green' | 'purple' | 'red' | 'orange' | 'gray' {
-  if (phase === 'Decide Gateway') return 'blue'
+  if (phase === 'Auth Rate') return 'blue'
   if (phase === 'Rule Evaluate') return 'purple'
   if (phase === 'Decision') return 'purple'
   if (phase === 'Update Gateway') return 'green'
@@ -972,12 +969,14 @@ function buildInspectorModel(event: PaymentAuditEvent | null) {
 
   const details = isRecord(event.details_json) ? event.details_json : {}
   const explicitResponse =
+    details.api_response ??
     details.response ??
     details.response_payload ??
     details.result ??
     details.output ??
     null
   const requestPayload =
+    details.api_request ??
     details.request ??
     details.request_payload ??
     details.input ??
@@ -1021,7 +1020,7 @@ function buildInspectorModel(event: PaymentAuditEvent | null) {
     ...(event.merchant_id ? [{ label: 'Merchant', value: event.merchant_id }] : []),
     ...(event.payment_id ? [{ label: 'Payment ID', value: event.payment_id }] : []),
     ...(event.request_id ? [{ label: 'Request ID', value: event.request_id }] : []),
-    ...(event.gateway ? [{ label: 'Gateway', value: event.gateway }] : []),
+    ...(event.gateway ? [{ label: 'Connector', value: event.gateway }] : []),
     ...(event.status ? [{ label: 'Status', value: humanizeAuditValue(event.status) }] : []),
   ]
 
@@ -1100,7 +1099,7 @@ function setupPromptForTab(tab: TabType, detail?: string): SetupPromptState {
 
   return {
     title: 'Configure auth-rate routing first',
-    body: 'Auth-rate simulation needs success-rate routing configured before it can run gateway decisions.',
+    body: 'Auth-rate simulation needs success-rate routing configured before it can run connector decisions.',
     detail,
     configurePath: '/routing/sr',
   }
@@ -2138,7 +2137,6 @@ export function DecisionSimulatorPage() {
     if (!info.error_code) return undefined
     const rule = resolveGsmRule(gateway, info.error_code)
     return {
-      connector: gateway,
       ...(rule?.flow && { flow: rule.flow }),
       ...(rule?.subFlow && { subFlow: rule.subFlow }),
       errorCode: info.error_code,
@@ -2158,7 +2156,6 @@ export function DecisionSimulatorPage() {
     const resolved = resolveSimErrorInfo(gateway, retryable ? 'retry' : 'do_default', getGwSimConfig(gateway).penalized)
     if (resolved?.errorCode) {
       return {
-        connector: gateway,
         ...(resolved.flow && { flow: resolved.flow }),
         ...(resolved.subFlow && { subFlow: resolved.subFlow }),
         errorCode: resolved.errorCode,
@@ -2173,7 +2170,6 @@ export function DecisionSimulatorPage() {
     if (!info.error_code) return undefined
     const rule = resolveGsmRule(gateway, info.error_code)
     return {
-      connector: gateway,
       ...(rule?.flow && { flow: rule.flow }),
       ...(rule?.subFlow && { subFlow: rule.subFlow }),
       errorCode: info.error_code,
@@ -2275,8 +2271,8 @@ export function DecisionSimulatorPage() {
           amount: parseFloat(form.amount) || 1000,
           currency: form.currency,
           paymentType: 'ORDER_PAYMENT',
-          paymentMethodType: form.payment_method_type,
-          paymentMethod: form.payment_method,
+          paymentMethod: form.payment_method_type,
+          paymentMethodType: form.payment_method,
           authType: form.auth_type,
           cardBrand: form.card_brand,
           cardSwitchProvider: form.card_brand,
@@ -2300,15 +2296,9 @@ export function DecisionSimulatorPage() {
         ...(singleRunOutcome === 'FAILURE' && { errorInfo: buildErrorInfo(res.decided_gateway) }),
       })
 
-      // Smart retry: if the failure is retryable and we have a fallback, attempt the next gateway
-      if (
-        smartRetryEnabled &&
-        gsmScoringFilterEnabled &&
-        singleRunOutcome === 'FAILURE' &&
-        scoreRes.gsm_info?.decision === 'retry' &&
-        res.fallback_gateways.length > 0
-      ) {
-        const retryGateway = res.fallback_gateways[0]
+      // Smart retry: a retryable failure is retried on DE's best remaining connector (retryConnectors is best SR first).
+      const retryGateway = smartRetryGateway(scoreRes.gsm_info)
+      if (smartRetryEnabled && gsmScoringFilterEnabled && singleRunOutcome === 'FAILURE' && retryGateway) {
         await apiPost('/update-gateway-score', {
           merchantId: effectiveMerchantId,
           gateway: retryGateway,
@@ -2353,7 +2343,7 @@ export function DecisionSimulatorPage() {
     if (!debitRoutingFlag.isEnabled) return openSetupPrompt('debit', 'Debit routing is disabled.')
 
     const gateways = debitForm.eligible_gateways.split(',').map(s => s.trim()).filter(Boolean)
-    if (gateways.length === 0) return setError('Add at least one eligible gateway')
+    if (gateways.length === 0) return setError('Add at least one eligible connector')
 
     setLoading(true)
     setError(null)
@@ -2369,8 +2359,8 @@ export function DecisionSimulatorPage() {
           amount: parseFloat(debitForm.amount) || 1000,
           currency: debitForm.currency,
           paymentType: 'ORDER_PAYMENT',
-          paymentMethodType: 'CARD',
-          paymentMethod: 'DEBIT',
+          paymentMethod: 'CARD',
+          paymentMethodType: 'DEBIT',
           authType: debitForm.auth_type,
           metadata: buildDebitRoutingMetadata(),
         },
@@ -2411,7 +2401,7 @@ export function DecisionSimulatorPage() {
       routingEvents.refresh()
       setError(null)
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Failed to flush gateway scores')
+      setError(e instanceof Error ? e.message : 'Failed to flush connector scores')
     } finally {
       setIsHardRefreshing(false)
     }
@@ -2517,8 +2507,9 @@ export function DecisionSimulatorPage() {
             ? activeVars[i % activeVars.length]
             : (activeVars[scenarioSel] ?? activeVars[0]))
         : null
-      const paymentMethodType = isMultiObjective ? 'CARD' : form.payment_method_type
-      const paymentMethod = variant ? variant.paymentMethod : form.payment_method
+      // The method is the category (CARD), its type the specific method (CREDIT).
+      const paymentMethod = isMultiObjective ? 'CARD' : form.payment_method_type
+      const paymentMethodType = variant ? variant.paymentMethodType : form.payment_method
       const cardBrand = variant ? variant.cardSwitchProvider : form.card_brand
       const cardProgram = variant ? variant.cardProgram : form.card_program
       const cardIssuerCountry = variant ? variant.cardIssuerCountry : undefined
@@ -2543,7 +2534,7 @@ export function DecisionSimulatorPage() {
           authType: form.auth_type,
           cardBrand,
           cardSwitchProvider: cardBrand,
-          cardType: paymentMethod,
+          cardType: paymentMethodType,
           cardProgram,
           ...(cardIssuerCountry && { cardIssuerCountry }),
           channel: moChannel,
@@ -2554,26 +2545,24 @@ export function DecisionSimulatorPage() {
         eliminationEnabled: eliminationEnabled,
       }
 
-      const decideRes = endpoint === 'hybrid_routing'
-        ? decisionFromHybrid(await apiPost<HybridRoutingResponse>('/routing/hybrid', {
-          static_routing_request: {
-            created_by: effectiveMerchantId,
-            payment_id: paymentId,
-            parameters: hybridRuleParameters(routingKeysConfig, {
-              payment_method: paymentMethodType,
-              payment_method_type: paymentMethod,
-              card_network: cardBrand,
-              currency: formRef.current.currency,
-              authentication_type: form.auth_type,
-              amount,
-            }),
-            fallback_output: gateways.map(gateway_name => ({ gateway_name, gateway_id: null })),
-          },
-          dynamic_routing_request: decideRequest,
-        }))
-        : await apiPost<DecideGatewayResponse>('/decide-gateway', decideRequest)
+      const decision = endpoint === 'decide'
+        ? await decideSimulatedPayment({
+          merchantId: effectiveMerchantId,
+          paymentId,
+          amount,
+          currency: formRef.current.currency,
+          paymentMethod,
+          paymentMethodType,
+          authType: form.auth_type,
+          cardNetwork: cardBrand,
+          cardProgram,
+          cardIssuerCountry,
+          gateways,
+          eliminationEnabled,
+        })
+        : simulatedDecisionFromDecideGateway(await apiPost<DecideGatewayResponse>('/decide-gateway', decideRequest))
 
-      const decidedGateway = decideRes.decided_gateway
+      const { decidedGateway, fallbackGateways } = decision
 
       const isSuccess = drawSuccess(decidedGateway)
       const failureMode = getGwFailureMode(decidedGateway)
@@ -2585,10 +2574,10 @@ export function DecisionSimulatorPage() {
       const retryable =
         smartRetryEnabledRef.current &&
         outcome === 'FAILURE' &&
-        decideRes.fallback_gateways.length > 0 &&
+        fallbackGateways.length > 0 &&
         Math.random() < SIM_RETRYABLE_FAILURE_SHARE
 
-      await apiPost<UpdateScoreResponse>('/update-gateway-score', {
+      const scoreRes = await apiPost<UpdateScoreResponse>('/update-gateway-score', {
         merchantId: effectiveMerchantId,
         gateway: decidedGateway,
         gatewayReferenceId: null,
@@ -2601,8 +2590,10 @@ export function DecisionSimulatorPage() {
       let retryGateway: string | undefined
       let retryStatus: TransactionOutcome | undefined
 
-      if (retryable) {
-        retryGateway = decideRes.fallback_gateways[0]
+      // A retryable failure is retried on DE's best remaining connector (retryConnectors is best SR first).
+      const retryTarget = smartRetryGateway(scoreRes.gsm_info)
+      if (retryable && retryTarget) {
+        retryGateway = retryTarget
         const retrySuccess = drawSuccess(retryGateway)
         const retryFailureMode = getGwFailureMode(retryGateway)
         retryStatus = retrySuccess ? 'CHARGED' : (retryFailureMode === 'timeout' ? 'PENDING_VBV' : 'FAILURE')
@@ -2618,32 +2609,20 @@ export function DecisionSimulatorPage() {
         })
       }
 
-      const mo = decideRes.multi_objective_info ?? null
+      const { fallbackGateways: _fallbacks, ...decisionFields } = decision
       return {
+        ...decisionFields,
         paymentId,
-        decidedGateway,
         status: outcome,
         timestamp: new Date().toISOString(),
-        routingApproach: decideRes.routing_approach ?? null,
-        gatewayPriorityMap: decideRes.gateway_priority_map ?? null,
         retryGateway,
         retryStatus,
-        costSavedBps: mo?.costSavedBps ?? null,
-        costWon: mo?.outcome === 'COST_WON',
-        authWon: mo?.outcome === 'AUTH_WON',
-        headAuthRate: mo?.ranked?.find((r) => r.isSrHead)?.authRate ?? null,
-        chosenAuthRate: mo?.ranked?.find((r) => r.isChosen)?.authRate ?? null,
-        margin: mo?.margin ?? null,
-        evGapTop2: mo?.evGapTop2 ?? null,
         amount,
         currency: formRef.current.currency,
         cardNetwork: cardBrand,
         cardProgram,
         cardIssuerRegion: cardIssuerCountry,
         cardScenario: variant?.label,
-        steerOutcome: decideRes.volume_steer_info?.outcome ?? null,
-        steerSrHead: decideRes.volume_steer_info?.srHead ?? null,
-        steerBlocked: decideRes.volume_steer_info?.blocked ?? null,
       }
     }
 
@@ -3340,8 +3319,8 @@ export function DecisionSimulatorPage() {
     }
   }, [deferredSimulationResults])
 
-  // Each decision comes from cost, the static rule, or SR. On a hybrid run the rule answers
-  // whenever the dynamic half doesn't, and those were being counted as SR-based.
+  // Each decision comes from cost, the static rule, or SR. On a /decide run the rule answers
+  // whenever SR doesn't run; those decisions count as rule-based, not SR-based.
   const multiObjectiveStats = useMemo(() => {
     let costWon = 0
     let costSuccess = 0
@@ -3366,7 +3345,7 @@ export function DecisionSimulatorPage() {
         if (r.status === 'CHARGED') costSuccess++
         else costFailure++
       } else if (r.routingApproach === RULE_DECIDED_APPROACH) {
-        // On hybrid, the static rule produced the answer and SR never scored this payment.
+        // On /decide, the static rule produced the answer and SR never scored this payment.
         ruleBased++
         if (r.status === 'CHARGED') ruleSuccess++
         else ruleFailure++
@@ -3685,7 +3664,7 @@ export function DecisionSimulatorPage() {
           onClick={() => setHardRefreshConfirmOpen(true)}
           disabled={isSimulating || !effectiveMerchantId || isHardRefreshing}
           title="Hard refresh — flush this merchant's SR scores from Redis so the next run starts fresh. Use sparingly."
-          aria-label="Hard refresh gateway scores"
+          aria-label="Hard refresh connector scores"
           className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-600 disabled:pointer-events-none disabled:opacity-40 dark:text-slate-400 dark:hover:bg-white/5 dark:hover:text-slate-300"
         >
           <RefreshCw size={14} className={isHardRefreshing ? 'animate-spin' : ''} />
@@ -3952,7 +3931,7 @@ export function DecisionSimulatorPage() {
             {showMoreInputs && (
               <div className="flex w-[170px] flex-col gap-1.5">
                 <SurfaceLabel>
-                  <span title="API each transaction is routed through. Hybrid routing also evaluates the active routing rule on the payment's attributes, and returns the rule output when Auth Rate routing doesn't run. Applies on the next run.">Endpoint</span>
+                  <span title="API each transaction is routed through. Decide also evaluates the active routing rule on the payment's attributes, and returns the rule output when Auth Rate routing doesn't run. Applies on the next run.">Endpoint</span>
                 </SurfaceLabel>
                 <select
                   value={simulationConfig.endpoint}
@@ -3973,7 +3952,7 @@ export function DecisionSimulatorPage() {
               return (
                 <div className="flex w-[62px] flex-col gap-1.5">
                   <SurfaceLabel>
-                    <span title={`Transactions kept in flight at once (1–${MAX_SIMULATION_TPS}). Higher = more decide+feedback round-trips per second, so gateway scores move faster. Applies on the next run.`}>TPS</span>
+                    <span title={`Transactions kept in flight at once (1–${MAX_SIMULATION_TPS}). Higher = more decide+feedback round-trips per second, so connector scores move faster. Applies on the next run.`}>TPS</span>
                   </SurfaceLabel>
                   <input
                     type="number"
@@ -4058,6 +4037,9 @@ export function DecisionSimulatorPage() {
                 spacer had, but without carrying 22px of dead space above the buttons once the cluster
                 wraps onto a line of its own (where the spacer aligned it with nothing). */}
             <div className="flex flex-wrap items-center gap-3 self-end lg:ml-auto">
+                <span className="text-xs text-slate-500 dark:text-slate-400" title="Routing endpoint used for each simulated payment; change it under More">
+                  {SIMULATION_ENDPOINTS.find(e => e.value === simulationConfig.endpoint)?.label}
+                </span>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -4514,7 +4496,7 @@ export function DecisionSimulatorPage() {
                     })()}
                     {Object.keys(gatewayStats).length === 1 && eligibleGatewaysParsed.length > 1 && (
                       <p className="text-[11px] text-slate-500 pt-1 mx-auto max-w-[57ch] leading-4">
-                        SR routing concentrates traffic on the highest-scoring gateway. Run with a "Gateway Down" scenario to see score drop and traffic shift to the next gateway.
+                        SR routing concentrates traffic on the highest-scoring connector. Run with a "Connector Down" scenario to see score drop and traffic shift to the next connector.
                       </p>
                     )}
                   </CardBody>
@@ -4649,7 +4631,7 @@ export function DecisionSimulatorPage() {
 
                 {/* Fallback Gateways */}
                 <div className="space-y-2">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#78849a] leading-4">Fallback Gateways</p>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#78849a] leading-4">Fallback Connectors</p>
                   <div className="space-y-1.5">
                     {fallbackConnectors.map((connector, idx) => (
                       <div key={idx} className="group flex items-center gap-0 rounded-xl border border-slate-200 dark:border-[#1e2330] bg-white dark:bg-[#0c0f17] overflow-hidden transition-shadow hover:shadow-sm">
@@ -4657,14 +4639,14 @@ export function DecisionSimulatorPage() {
                           {idx + 1}
                         </span>
                         <input
-                          placeholder="gateway name"
+                          placeholder="connector name"
                           value={connector.gateway_name}
                           onChange={e => updateFallbackConnector(idx, 'gateway_name', e.target.value)}
                           className="flex-1 min-w-0 bg-transparent px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-[#c8d0de] focus:outline-none"
                         />
                         <span className="shrink-0 border-x border-slate-100 dark:border-[#1e2330] bg-slate-50 dark:bg-[#10131c] px-2 py-2.5 text-[11px] font-bold text-slate-500 dark:text-[#3a4258] select-none leading-4">/</span>
                         <input
-                          placeholder="gateway id (optional)"
+                          placeholder="connector id (optional)"
                           value={connector.gateway_id || ''}
                           onChange={e => updateFallbackConnector(idx, 'gateway_id', e.target.value)}
                           className="flex-1 min-w-0 bg-transparent px-3 py-2.5 text-sm text-slate-500 dark:text-[#8090a8] focus:outline-none"
@@ -4682,7 +4664,7 @@ export function DecisionSimulatorPage() {
                     onClick={addFallbackConnector}
                     className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-brand-600 hover:bg-brand-50 dark:hover:bg-brand-500/10 transition-colors"
                   >
-                    <Plus size={12} /> Add Gateway
+                    <Plus size={12} /> Add Connector
                   </button>
                 </div>
               </>
@@ -4750,7 +4732,7 @@ export function DecisionSimulatorPage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Eligible Gateways (comma-separated)</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Eligible Connectors (comma-separated)</label>
                   <input
                     value={debitForm.eligible_gateways}
                     onChange={e => setDebitField('eligible_gateways', e.target.value)}
@@ -4905,7 +4887,7 @@ export function DecisionSimulatorPage() {
                         <option value="FAILURE">Failure (FAILURE)</option>
                       </select>
                       <p className="mt-1 text-xs text-slate-500 max-w-[57ch]">
-                        After deciding the gateway, single test will post feedback with this outcome so the payment appears in Decision Audit.
+                        After deciding the connector, single test will post feedback with this outcome so the payment appears in Decision Audit.
                       </p>
                     </div>
                     {singleRunOutcome === 'FAILURE' && <ErrorInfoFields info={errorInfo} onChange={setErrorField} rules={gsmRules} />}
@@ -4940,7 +4922,7 @@ export function DecisionSimulatorPage() {
                       className="rounded border-slate-300 dark:border-slate-600 disabled:cursor-not-allowed"
                     />
                     <span className="text-xs text-slate-600 dark:text-slate-400">
-                      Smart retry — on GSM <code className="text-[11px] leading-4">retry</code> decision, attempt next fallback gateway
+                      Smart retry — on GSM <code className="text-[11px] leading-4">retry</code> decision, attempt next fallback connector
                       {!gsmScoringFilterEnabled && <span className="ml-1 text-amber-700">(enable GSM scoring filter first)</span>}
                     </span>
                   </label>
@@ -5034,7 +5016,7 @@ export function DecisionSimulatorPage() {
                           </span>
                         </p>
                       </div>
-                      {(simulationConfig.endpoint === 'hybrid_routing' || multiObjectiveStats.ruleBased > 0) && (
+                      {(simulationConfig.endpoint === 'decide' || multiObjectiveStats.ruleBased > 0) && (
                         <div className="flex min-w-0 flex-col gap-1.5">
                           <StatLabel label="Rule-based decisions" />
                           <p className="py-1.5 text-lg font-semibold leading-snug tabular-nums text-sky-700 dark:text-sky-400">
@@ -5209,7 +5191,7 @@ export function DecisionSimulatorPage() {
                     <div>
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-[#8f9bb0]">
                         <span>Observed percentage split</span>
-                        <span>{sortedVolumeDistribution.length} gateways</span>
+                        <span>{sortedVolumeDistribution.length} connectors</span>
                       </div>
                       <div className="mt-2 flex h-2.5 overflow-hidden rounded-full bg-slate-100 dark:bg-[#1d2633]">
                         {sortedVolumeDistribution.map((item) => (
@@ -5260,7 +5242,7 @@ export function DecisionSimulatorPage() {
                           <tr>
                             <th className="w-16 px-4 py-2 text-left">#</th>
                             <th className="px-4 py-2 text-left">payment_id</th>
-                            <th className="px-4 py-2 text-left">gateway</th>
+                            <th className="px-4 py-2 text-left">connector</th>
                             <th className="w-24 px-4 py-2 text-right">trace</th>
                           </tr>
                         </thead>
@@ -5427,7 +5409,7 @@ export function DecisionSimulatorPage() {
                 <Card className="lg:shrink-0">
                   <CardHeader className="flex flex-row items-start justify-between gap-3">
                     <div>
-                      <h3 className="text-[14px] font-semibold text-slate-500 dark:text-slate-400 leading-5">Gateway Selection Summary</h3>
+                      <h3 className="text-[14px] font-semibold text-slate-500 dark:text-slate-400 leading-5">Connector Selection Summary</h3>
                       {/* <p className="text-[13px] text-slate-500 dark:text-slate-400 mt-0.5 leading-[18px]">Overall success rate &amp; routed share across the run</p> */}
                     </div>
                     <span className="text-[13px] tabular-nums flex items-center gap-1.5 shrink-0 leading-[18px]">
@@ -5483,7 +5465,7 @@ export function DecisionSimulatorPage() {
                     <div className="py-12 text-center">
                       <p className="text-sm text-slate-500 dark:text-slate-400">No events yet</p>
                       <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 mx-auto max-w-[57ch]">
-                        Start a simulation — leader changes and auth-band crossings appear here as gateway scores shift.
+                        Start a simulation — leader changes and auth-band crossings appear here as connector scores shift.
                       </p>
                     </div>
                   ) : routingEvents.isUnavailable ? (
@@ -5607,8 +5589,8 @@ export function DecisionSimulatorPage() {
                     decideParams={{
                       amount: form.amount,
                       currency: form.currency,
-                      paymentMethodType: form.payment_method_type,
-                      paymentMethod: form.payment_method,
+                      paymentMethod: form.payment_method_type,
+                      paymentMethodType: form.payment_method,
                       authType: form.auth_type,
                       cardBrand: form.card_brand,
                       rankingAlgorithm: 'SR_BASED_ROUTING',
@@ -5626,7 +5608,7 @@ export function DecisionSimulatorPage() {
                   <CardBody>
                     <div className="flex items-start justify-between mb-3">
                       <div>
-                        <p className="text-xs text-slate-500 uppercase tracking-wide mb-1">Decided Gateway</p>
+                        <p className="text-xs text-slate-500 uppercase tracking-wide mb-1">Decided Connector</p>
                         <p className="text-3xl font-bold text-slate-900">{result.decided_gateway}</p>
                       </div>
                       <div className="text-right space-y-2">
@@ -5695,7 +5677,7 @@ export function DecisionSimulatorPage() {
                   <Card>
                     <CardHeader>
                       <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-medium text-slate-800">Gateway Scores</h3>
+                        <h3 className="text-sm font-medium text-slate-800">Connector Scores</h3>
                         <Button size="sm" variant="ghost" onClick={run} className="text-xs">
                           <RefreshCw size={12} /> Refresh
                         </Button>
@@ -5789,7 +5771,7 @@ export function DecisionSimulatorPage() {
               <Card>
                 <CardBody className="py-16 text-center">
                   <Play size={32} className="text-gray-500 mx-auto mb-3" />
-                  <p className="text-slate-500 text-sm mx-auto max-w-[57ch]">Fill in the parameters and click "Run Single Transaction" to decide a gateway, post feedback, and inspect the audit trail.</p>
+                  <p className="text-slate-500 text-sm mx-auto max-w-[57ch]">Fill in the parameters and click "Run Single Transaction" to decide a connector, post feedback, and inspect the audit trail.</p>
                 </CardBody>
               </Card>
             )
@@ -5838,13 +5820,13 @@ export function DecisionSimulatorPage() {
                       <th className="text-left px-3 py-2">Amount</th>
                       <th className="text-left px-3 py-2 whitespace-nowrap w-20">Network</th>
                       <th className="text-left px-3 py-2 whitespace-nowrap ">Program</th>
-                      <th className="text-left px-3 py-2 whitespace-nowrap">Gateway</th>
+                      <th className="text-left px-3 py-2 whitespace-nowrap">Connector</th>
                       <th className="text-right px-3 py-2 whitespace-nowrap w-20">SR Score</th>
                       <th className="text-right px-3 py-2 whitespace-nowrap w-20" title="Expected-value gap between the top-two EV-ranked PSPs (% of ticket) — the decision's margin of victory. Small values mean it was a close call.">EV Δ (top 2)</th>
                       <th className="text-left px-3 py-2">Routing</th>
                       <th className="text-left px-3 py-2">Outcome</th>
                       <th className="text-right px-3 py-2 whitespace-nowrap">Cost Savings</th>
-                      {smartRetryEnabled && <th className="text-left px-3 py-2 whitespace-nowrap">Retry Gateway</th>}
+                      {smartRetryEnabled && <th className="text-left px-3 py-2 whitespace-nowrap">Retry Connector</th>}
                       {smartRetryEnabled && <th className="text-left px-3 py-2">Retry Outcome</th>}
                     </tr>
                     {(() => {
@@ -6000,7 +5982,7 @@ export function DecisionSimulatorPage() {
       )}
 
       {setupPrompt && (
-        <div className="fixed bottom-0 left-0 right-0 top-[76px] z-[140] flex items-center justify-center p-4">
+        <div className={`fixed ${overlayInsetClass(false)} z-[140] flex items-center justify-center p-4`}>
           <button
             type="button"
             aria-label="Close setup prompt"
@@ -6063,7 +6045,7 @@ export function DecisionSimulatorPage() {
       )}
 
       {selectedAuditPaymentId && (
-        <div className="fixed bottom-0 left-64 right-0 top-[76px] z-[130] p-8">
+        <div className={`fixed ${overlayInsetClass()} z-[130] p-8`}>
           <button
             type="button"
             aria-label="Close payment audit"
@@ -6158,7 +6140,7 @@ export function DecisionSimulatorPage() {
                                     </p>
                                   </div>
                                   <Badge variant={badgeVariantForEvent(event)}>
-                                    {humanizeAuditValue(event.status) || eventTypeLabel(event.flow_type)}
+                                    {humanizeAuditValue(event.status) || eventTypeLabel(event)}
                                   </Badge>
                                 </div>
                                 <div className="mt-3 flex flex-wrap gap-2">
@@ -6175,7 +6157,7 @@ export function DecisionSimulatorPage() {
                   ) : (
                     <EmptyAuditState
                       title="No audit trail captured yet"
-                      body="Run a simulated payment and gateway update first, then reopen the row once the audit payload is available."
+                      body="Run a simulated payment and connector update first, then reopen the row once the audit payload is available."
                     />
                   )}
                 </div>
@@ -6291,7 +6273,7 @@ export function DecisionSimulatorPage() {
       )}
 
       {selectedPreviewPaymentId && (
-        <div className="fixed bottom-0 left-64 right-0 top-[76px] z-[130] p-8">
+        <div className={`fixed ${overlayInsetClass()} z-[130] p-8`}>
           <button
             type="button"
             aria-label="Close decision trace"
@@ -6391,7 +6373,7 @@ export function DecisionSimulatorPage() {
                                     </p>
                                   </div>
                                   <Badge variant={badgeVariantForEvent(event)}>
-                                    {humanizeAuditValue(event.status) || eventTypeLabel(event.flow_type)}
+                                    {humanizeAuditValue(event.status) || eventTypeLabel(event)}
                                   </Badge>
                                 </div>
                                 <div className="mt-3 flex flex-wrap gap-2">

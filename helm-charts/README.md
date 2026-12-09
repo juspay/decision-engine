@@ -8,9 +8,13 @@ This chart bootstraps a [Decision Engine](https://github.com/juspay/decision-eng
 
 ## Prerequisites
 
-- Kubernetes 1.19+
+- Kubernetes 1.23+
 - Helm 3.2.0+
 - PV provisioner support in the underlying infrastructure (if persistence is needed)
+
+## Required Secrets
+
+The chart's config ships placeholder values for the admin secret and the JWT signing key, and the deployment refuses to start on them. Set `DECISION_ENGINE__ADMIN_SECRET__SECRET` and `DECISION_ENGINE__USER_AUTH__JWT_SECRET` through `extraEnvVars` before installing.
 
 ## Installing the Chart
 
@@ -183,12 +187,21 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 | Name                | Description                                                                           | Value           |
 |---------------------|---------------------------------------------------------------------------------------|-----------------|
 | `replicaCount`      | Number of Decision Engine replicas                                                    | `1`             |
+| `terminationGracePeriodSeconds` | Seconds Kubernetes waits after SIGTERM before SIGKILL; must exceed the app's drain delay + shutdown timeout + 5s | `35` |
+| `resources` | Decision Engine container resources; the HPA needs `requests.cpu` (and `requests.memory` for the memory target) | `requests: {cpu: 400m, memory: 400Mi}` |
+| `autoscaling.enabled` | Create an HPA for the Decision Engine deployment; the HPA then owns the replica count and `replicaCount` is ignored | `false` |
+| `autoscaling.minReplicas` | HPA minimum replicas | `2` |
+| `autoscaling.maxReplicas` | HPA maximum replicas | `4` |
+| `autoscaling.targetCPUUtilizationPercentage` | Average CPU utilization (of requests) the HPA scales to | `80` |
+| `autoscaling.targetMemoryUtilizationPercentage` | Average memory utilization the HPA scales to; unset means CPU only | unset |
 | `image.repository`  | Decision Engine image repository                                                      | `ghcr.io/juspay/decision-engine/postgres` |
 | `image.version`         | Decision Engine image tag. Also the git tag the migration Job pulls migrations from, so keep it on a released `vX.Y.Z` | `v1.4.35`       |
 | `image.pullPolicy`  | Decision Engine image pull policy                                                     | `Always`        |
 | `imagePullSecrets`  | Image pull secrets                                                                    | `[]`            |
 | `nameOverride`      | Override the name of the chart                                                        | `""`            |
 | `fullnameOverride`  | Override the full name of the application                                             | `""`            |
+| `securityContext`   | Container security context for decision-engine, groovy-runner and the migration jobs (non-root, no privilege escalation, all capabilities dropped) | see `values.yaml` |
+| `initContainers.securityContext` | Security context for the busybox wait-for init containers (runs as `nobody`) | see `values.yaml` |
 
 ### Decision Engine Configuration
 
@@ -216,6 +229,8 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 | `decisionEngine.apiClient.clientIdleTimeout` | API client idle timeout                                  | `90`            |
 | `decisionEngine.apiClient.poolMaxIdlePerHost` | API client pool max idle per host                       | `10`            |
 | `decisionEngine.apiClient.identity`        | API client identity                                        | `""`            |
+| `decisionEngine.server.allowPlaceholderSecrets` | Let the app boot on the shipped placeholder admin and JWT secrets. Local runs only | `false` |
+| `decisionEngine.securityContext`           | Overrides `securityContext` key by key for this container (an explicit `false` wins) | `runAsUser: 10001, runAsGroup: 10001` |
 
 ### PostgreSQL Configuration
 
@@ -282,6 +297,12 @@ The chart can wire Decision Engine to external Kafka and ClickHouse analytics in
 | `groovyRunner.healthcheck.periodSeconds` | Groovy Runner health check period                         | `5`             |
 | `groovyRunner.healthcheck.timeoutSeconds` | Groovy Runner health check timeout                       | `5`             |
 | `groovyRunner.healthcheck.failureThreshold` | Groovy Runner health check failure threshold           | `5`             |
+| `groovyRunner.securityContext`          | Overrides `securityContext` key by key for this container (an explicit `false` wins) | `runAsUser: 1000, runAsGroup: 1000, readOnlyRootFilesystem: true` |
+| `groovyRunner.networkPolicy.enabled`    | Allow ingress to the runner only from decision-engine pods and close its egress | `true` |
+| `groovyRunner.networkPolicy.extraIngress` | Additional ingress rules for the runner                  | `[]`            |
+| `groovyRunner.networkPolicy.extraEgress` | Egress rules for the runner (e.g. a service-mesh sidecar's control plane) | `[]` |
+| `groovyRunner.auth.existingSecret`      | Secret holding the token the runner requires from decision-engine; empty creates one with a random token, kept across upgrades | `""` |
+| `groovyRunner.auth.existingSecretKey`   | Key of the token in `groovyRunner.auth.existingSecret`     | `"token"`       |
 
 ### Database Migration Configuration
 
@@ -303,10 +324,24 @@ again on every `helm upgrade` unless you pass `--no-hooks` or set `dbMigration.e
 | `dbMigration.postgresql.image.pullPolicy` | Migration image pull policy                                | `"IfNotPresent"` |
 | `dbMigration.postgresql.migrations.path`  | Migration directory inside the source tree                 | `"migrations_pg"` |
 | `dbMigration.postgresql.dieselInstaller`  | Installer used to place `diesel_cli` in the Job            | diesel-rs release installer |
+| `dbMigration.postgresql.securityContext`  | Overrides `securityContext` for the migration container. Root with only the capabilities apt-get and dpkg need | `runAsUser: 0`, caps `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID` |
 | `dbMigration.mysql.enabled`               | Run the MySQL migration Job                                | `false`         |
-| `dbMigration.mysql.image.registry`        | Registry of the MySQL migration base image                 | `docker.io`     |
-| `dbMigration.mysql.image.repository`      | Base image for the MySQL migration Job                     | `debian:stable-slim` |
+| `dbMigration.mysql.image.repository`      | MySQL migration image. Must ship the `mysql` client and `curl` | `mysql` |
+| `dbMigration.mysql.image.tag`             | MySQL migration image tag                                  | `"8.4"`         |
+| `dbMigration.mysql.securityContext`       | Overrides `securityContext` for the MySQL migration container | `runAsUser: 999, runAsGroup: 999` |
 | `dbMigration.mysql.scriptUrls`            | SQL files applied by the MySQL migration Job, in order     | three upstream URLs |
+
+### Routing Config Configuration
+
+| Name                                     | Description                                                | Value           |
+|------------------------------------------|------------------------------------------------------------|-----------------|
+| `routingConfig.enabled`                  | Run the routing config Job                                 | `false`         |
+| `routingConfig.image.repository`         | Image that contains the script in `routingConfig.command`. Required when enabled | `""` |
+| `routingConfig.image.tag`                | Tag of that image. Required when enabled                   | `""`            |
+| `routingConfig.image.pullPolicy`         | Routing config image pull policy                           | `IfNotPresent`  |
+| `routingConfig.command`                  | Command the Job runs                                       | `["bash", "run_setup.sh"]` |
+| `routingConfig.configVolume.enabled`     | Mount an empty volume at `routingConfig.configVolume.mountPath` | `false`    |
+| `routingConfig.configVolume.mountPath`   | Mount path of that volume                                  | `/app`          |
 
 ## Examples
 

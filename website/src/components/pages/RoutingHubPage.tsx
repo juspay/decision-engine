@@ -1,6 +1,6 @@
 import type { ElementType } from 'react'
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import useSWR, { useSWRConfig } from 'swr'
 import {
   ChevronRight,
@@ -18,9 +18,10 @@ import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { useMerchantStore } from '../../store/merchantStore'
 import { useAuthStore } from '../../store/authStore'
 import { apiPost, fetcher } from '../../lib/api'
-import { AnalyticsOverviewResponse, RoutingAlgorithm, RuleConfig, SRConfigData } from '../../types/api'
+import { AnalyticsOverviewResponse, RoutingAlgorithm, FetchedRuleConfig, SRConfigData } from '../../types/api'
 import { useDebitRoutingFlag } from '../../hooks/useDebitRoutingFlag'
 import { useMerchantFeatures } from '../../hooks/useMerchantFeatures'
+import { DecisionFlowView } from './DecisionFlowPage'
 
 import { PageHeading } from '../ui/PageHeading'
 type StrategyId = 'auth-rate' | 'rules' | 'volume' | 'debit' | 'ab-test'
@@ -68,6 +69,28 @@ function strategyStateLabel(state: StrategyState) {
 }
 
 export function RoutingHubPage() {
+  // The hub has two faces: the strategy list, and the Decision Flow diagram of how those
+  // strategies compose. The active one is kept in the URL (?tab=flow) so links and reloads
+  // land on the right view; the default (strategies) stays out of the URL.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeTab: 'strategies' | 'flow' = searchParams.get('tab') === 'flow' ? 'flow' : 'strategies'
+  const setActiveTab = (tab: 'strategies' | 'flow') => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        if (tab === 'strategies') next.delete('tab')
+        else next.set('tab', tab)
+        return next
+      },
+      { replace: true },
+    )
+  }
+  const tabClass = (tab: 'strategies' | 'flow') =>
+    `px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+      activeTab === tab
+        ? 'border-brand-500 text-brand-600 dark:text-brand-400'
+        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+    }`
   const { mutate: mutateCache } = useSWRConfig()
   const selectedMerchantId = useMerchantStore((state) => state.merchantId)
   const authMerchantId = useAuthStore((state) => state.user?.merchantId || '')
@@ -82,23 +105,25 @@ export function RoutingHubPage() {
 
   const { data: activeAlgorithms, isLoading: activeLoading, mutate: mutateActiveAlgorithms } = useSWR<RoutingAlgorithm[]>(
     merchantId ? `/routing/list/active/${merchantId}` : null,
-    () => apiPost<RoutingAlgorithm[]>(`/routing/list/active/${merchantId}`),
+    () => fetcher<RoutingAlgorithm[]>(`/routing/list/active/${merchantId}`),
   )
 
-  const { data: srConfig, isLoading: srLoading } = useSWR<RuleConfig>(
+  const { data: srConfig, isLoading: srLoading } = useSWR<FetchedRuleConfig>(
     merchantId ? ['/rule/get', 'successRate', merchantId] : null,
     () => apiPost('/rule/get', { merchant_id: merchantId, algorithm: 'successRate' }),
+    // Match the other pages that share this configuration cache.
+    { shouldRetryOnError: false, revalidateOnFocus: false },
   )
 
   const { data: analyticsData } = useSWR<AnalyticsOverviewResponse>(
-    merchantId ? '/analytics/overview?range=1d' : null,
+    merchantId && activeTab === 'strategies' ? '/analytics/overview?range=1d' : null,
     fetcher,
     { shouldRetryOnError: false },
   )
 
   // A running experiment is listed beside the active rule; the rule is the routing that's set up.
   const activeAlgorithm = activeAlgorithms?.find((a) => algorithmType(a) !== 'ab_test') ?? activeAlgorithms?.[0]
-  const srData = ((srConfig as any)?.config?.data ?? srConfig?.data) as SRConfigData | undefined
+  const srData = srConfig?.config?.data as SRConfigData | undefined
   // Auth Rate routing (the `sr-routing` feature) decides whether the SR decider runs at all. While
   // it is on, Autopilot, a manual config saved on /routing/sr, or neither (the default settings)
   // says how it is tuned.
@@ -175,7 +200,7 @@ export function RoutingHubPage() {
       id: 'auth-rate',
       title: 'Multi-objective',
       description: 'Steers traffic toward the best authorization rate using live connector score signals.',
-      useCase: 'Use when you want automatic gateway selection driven by real-time success-rate data.',
+      useCase: 'Use when you want automatic connector selection driven by real-time success-rate data.',
       icon: TrendingUp,
       state: !authRateRoutingOn ? 'off' : autopilotOn ? 'autopilot' : hasMultiObjectiveConfig ? 'configured' : 'default',
       canDeactivate: authRateRoutingKnown && authRateRoutingOn,
@@ -195,8 +220,8 @@ export function RoutingHubPage() {
     {
       id: 'volume',
       title: 'Volume split',
-      description: 'Distributes payments by configured percentages across gateways.',
-      useCase: 'Use for ramp-ups, new gateway rollout, traffic balancing, or controlled migrations.',
+      description: 'Distributes payments by configured percentages across connectors.',
+      useCase: 'Use for ramp-ups, new connector rollout, traffic balancing, or controlled migrations.',
       icon: PieChart,
       state: hasVolumeSplit ? 'enabled' : 'not_set',
       canDeactivate: Boolean(activeVolumeAlgorithm),
@@ -216,7 +241,7 @@ export function RoutingHubPage() {
       id: 'ab-test',
       title: 'A/B Testing',
       description: 'Tests two routing strategies against each other with statistical significance reporting.',
-      useCase: 'Use when validating a new algorithm, rule, or gateway before full rollout.',
+      useCase: 'Use when validating a new algorithm, rule, or connector before full rollout.',
       icon: FlaskConical,
       state: hasAbTest ? 'enabled' : 'not_set',
       canDeactivate: false,
@@ -237,7 +262,7 @@ export function RoutingHubPage() {
         open={pendingDeactivateStrategy !== null}
         title={`Deactivate ${pendingDeactivateStrategy ? strategyLabels[pendingDeactivateStrategy] : ''}?`}
         description={pendingDeactivateStrategy === 'auth-rate'
-          ? 'Routing stops scoring gateways by auth rate, and hybrid routing answers from your routing rules. Your saved settings and Autopilot are kept, so turning it back on restores them.'
+          ? 'Routing stops scoring connectors by auth rate, and hybrid routing answers from your routing rules. Your saved settings and Autopilot are kept, so turning it back on restores them.'
           : 'This will stop routing decisions from using this strategy. You can reactivate it at any time.'}
         confirmLabel="Deactivate"
         variant="danger"
@@ -249,6 +274,29 @@ export function RoutingHubPage() {
         <PageHeading title="Routing Hub" />
       </header>
 
+      {/* Tab navigation — the same underline idiom the Multi Objective page uses. */}
+      <div className="border-b border-slate-200 dark:border-[#1c1c23]">
+        <nav className="-mb-px flex gap-1">
+          <button type="button" className={tabClass('strategies')} onClick={() => setActiveTab('strategies')}>
+            Strategies
+          </button>
+          <button
+            type="button"
+            className={`${tabClass('flow')} inline-flex items-center gap-1.5`}
+            onClick={() => setActiveTab('flow')}
+          >
+            Decision Flow
+            <span className="rounded-full bg-sky-100 px-1.5 py-0.5 text-[11px] font-semibold uppercase leading-4 tracking-wide text-sky-600 dark:bg-sky-500/15 dark:text-sky-300">
+              Beta
+            </span>
+          </button>
+        </nav>
+      </div>
+
+      {activeTab === 'flow' ? (
+        <DecisionFlowView />
+      ) : (
+      <>
       {actionError && (
         <div className="rounded-lg border border-red-500/20 bg-red-500/8 px-3 py-2 text-sm text-red-600 dark:text-red-400">
           {actionError}
@@ -448,6 +496,8 @@ export function RoutingHubPage() {
           </CardBody>
         </Card>
       </div>
+      </>
+      )}
     </div>
   )
 }

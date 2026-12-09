@@ -68,11 +68,10 @@ pub struct GsmRule {
     pub feature: Option<String>,
 }
 
-/// Error context from a failed payment attempt, used as input for a GSM lookup.
+/// Error context from a failed payment attempt; the connector is passed to the lookup alongside it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GsmErrorInfo {
-    pub connector: String,
     #[serde(default)]
     pub flow: String,
     #[serde(default)]
