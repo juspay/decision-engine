@@ -41,16 +41,23 @@ function sql(statement: string) {
 
 type Job = { source: string; attempts?: number; ageMinutes: number }
 
-/** Writes a `processing` row for `merchantId` last updated `ageMinutes` ago, and returns its id. */
-function insertProcessing(merchantId: string, { source, attempts = 0, ageMinutes }: Job): string {
-  const id = randomUUID()
-  const notification = source === 'manual' ? 'NULL' : `'${id}'`
+/**
+ * Writes one `processing` row per job for `merchantId`, each last updated `ageMinutes` ago, in a
+ * single statement so the worker sees all of them or none. Returns their ids in order.
+ */
+function insertProcessing(merchantId: string, jobs: Job[]): string[] {
+  const ids = jobs.map(() => randomUUID())
+  const rows = jobs.map(({ source, attempts = 0, ageMinutes }, i) => {
+    const id = ids[i]
+    const notification = source === 'manual' ? 'NULL' : `'${id}'`
+    return `('${id}', '${merchantId}', 'adyen', 'acc_stale', '${source}', ${notification}, 'ref_${id}', 'processing', ${attempts},
+             NOW() - INTERVAL '${ageMinutes} minutes', NOW() - INTERVAL '${ageMinutes} minutes')`
+  })
   sql(
     `INSERT INTO cost_ingestion (id, merchant_id, connector, account, source, notification_id, report_ref, status, attempts, created_at, updated_at)
-     VALUES ('${id}', '${merchantId}', 'adyen', 'acc_stale', '${source}', ${notification}, 'ref_${id}', 'processing', ${attempts},
-             NOW() - INTERVAL '${ageMinutes} minutes', NOW() - INTERVAL '${ageMinutes} minutes')`,
+     VALUES ${rows.join(',\n            ')}`,
   )
-  return id
+  return ids
 }
 
 async function job(api: ApiClient, merchantId: string, id: string) {
@@ -68,10 +75,12 @@ test.describe('Cost ingestion — abandoned jobs (API)', () => {
 
   test('the worker releases abandoned jobs and leaves running ones alone', async ({ api, merchant }) => {
     test.setTimeout(120_000)
-    const webhook = insertProcessing(merchant.id, { source: 'webhook', ageMinutes: 120 })
-    const exhausted = insertProcessing(merchant.id, { source: 'webhook', attempts: 3, ageMinutes: 120 })
-    const manual = insertProcessing(merchant.id, { source: 'manual', ageMinutes: 120 })
-    const running = insertProcessing(merchant.id, { source: 'webhook', ageMinutes: 1 })
+    const [webhook, exhausted, manual, running] = insertProcessing(merchant.id, [
+      { source: 'webhook', ageMinutes: 120 },
+      { source: 'webhook', attempts: 3, ageMinutes: 120 },
+      { source: 'manual', ageMinutes: 120 },
+      { source: 'webhook', ageMinutes: 1 },
+    ])
     try {
       // Released and run again: it now fails on its own merits (this account has no credentials),
       // not as an interrupted job.
