@@ -13,16 +13,6 @@ use masking::Secret;
 use std::string::String;
 // use eulerhs::types::MeshError;
 
-// // Converted type synonyms
-// // Original Haskell type: TxnDetail
-// pub type TxnDetail = TxnDetailT<Identity>;
-
-// // Original Haskell type: TxnCardInfo
-// pub type TxnCardInfo = TxnCardInfoT<Identity>;
-
-// // Original Haskell type: MerchantGatewayAccount
-// pub type MerchantGatewayAccount = MerchantGatewayAccountT<Identity>;
-
 // Converted data types
 // Original Haskell data type: MandateTxnInfo
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -127,12 +117,6 @@ pub struct GatewayScoringKeyType {
     pub gatewayReferenceId: Option<String>,
 }
 
-// Original Haskell data type: TxnDetailT
-// #[derive(Debug, Serialize, Deserialize, PartialEq)]
-// pub struct TxnDetailT<F> {
-//     #[serde(rename = "_id")]
-//     pub _id: Option<String>,
-
 //     #[serde(rename = "orderId")]
 //     pub orderId: BC<F, String>,
 
@@ -213,10 +197,6 @@ pub struct GatewayScoringKeyType {
 
 //     #[serde(rename = "internalTrackingInfo")]
 //     pub internalTrackingInfo: BC<F, Option<String>>,
-
-//     #[serde(rename = "partitionKey")]
-//     pub partitionKey: BC<F, Option<LocalTime>>,
-// }
 
 // Original Haskell data type: TxnObjectType
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd)]
@@ -366,13 +346,6 @@ pub struct TransactionLatencyThreshold {
     pub gatewayLatency: Option<f64>,
 }
 
-// Original Haskell data type: Error
-// #[derive(Debug, Serialize, Deserialize, PartialEq)]
-// #[serde(tag = "type", content = "value")]
-// pub enum Error {
-//     #[serde(rename = "ErrorText")]
-//     ErrorText(String),
-
 //     #[serde(rename = "ShimException")]
 //     ShimException(String, String),
 
@@ -381,10 +354,6 @@ pub struct TransactionLatencyThreshold {
 
 //     #[serde(rename = "MissingFieldException")]
 //     MissingFieldException(String),
-
-//     #[serde(rename = "NumberConversionFailed")]
-//     NumberConversionFailed(String),
-// }
 
 // Original Haskell data type: ScoringDimension
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -460,12 +429,6 @@ pub struct SrV3DebugBlock {
     pub txn_status: String,
 }
 
-// Original Haskell data type: TxnCardInfoT
-// #[derive(Debug, Serialize, Deserialize, PartialEq)]
-// pub struct TxnCardInfoT<F> {
-//     #[serde(rename = "_id")]
-//     pub _id: BC<F, Option<String>>,
-
 //     #[serde(rename = "txnId")]
 //     pub txnId: BC<F, String>,
 
@@ -519,41 +482,6 @@ pub struct SrV3DebugBlock {
 
 //     #[serde(rename = "authType")]
 //     pub authType: BC<F, Option<String>>,
-
-//     #[serde(rename = "partitionKey")]
-//     pub partitionKey: BC<F, Option<LocalTime>>,
-// }
-
-// Original Haskell data type: PaymentMethodType
-// #[derive(Debug, Serialize, Deserialize)]
-// #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-// pub enum PaymentMethodType {
-//     WALLET,
-//     UPI,
-//     NB,
-//     CARD,
-//     PAYLATER,
-//     CONSUMER_FINANCE,
-//     REWARD,
-//     CASH,
-//     AADHAAR,
-//     PAPERNACH,
-//     PAN,
-//     MerchantContainer,
-//     Virtual_Account,
-//     OTC,
-//     RTP,
-//     CRYPTO,
-//     CARD_QR,
-//     #[serde(rename = "UNKNOWN")]
-//     UNKNOWN(String),
-// }
-
-// Original Haskell data type: MerchantGatewayAccountT
-// #[derive(Debug, Serialize, Deserialize, PartialEq)]
-// pub struct MerchantGatewayAccountT<F> {
-//     #[serde(rename = "_id")]
-//     pub _id: BC<F, Option<i32>>,
 
 //     #[serde(rename = "version")]
 //     pub version: BC<F, i32>,
@@ -609,10 +537,6 @@ pub struct SrV3DebugBlock {
 //     #[serde(rename = "merchantIdentifier")]
 //     pub merchantIdentifier: BC<F, Option<String>>,
 
-//     #[serde(rename = "supportedTxnType")]
-//     pub supportedTxnType: BC<F, Option<String>>,
-// }
-
 // Converted newtypes
 // Original Haskell newtype: Milliseconds
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, PartialOrd)]
@@ -627,55 +551,6 @@ pub struct Date {
     #[serde(rename = "getDate")]
     pub getDate: PrimitiveDateTime,
 }
-
-// Converted functions
-// Original Haskell function: defaultEnumEncodeT
-// pub fn defaultEnumEncodeT(str: PaymentMethodType) -> Text {
-//     match str {
-//         PaymentMethodType::WALLET => "WALLET".into(),
-//         PaymentMethodType::UPI => "UPI".into(),
-//         PaymentMethodType::NB => "NB".into(),
-//         PaymentMethodType::CARD => "CARD".into(),
-//         PaymentMethodType::PAYLATER => "PAYLATER".into(),
-//         PaymentMethodType::CONSUMER_FINANCE => "CONSUMER_FINANCE".into(),
-//         PaymentMethodType::REWARD => "REWARD".into(),
-//         PaymentMethodType::CASH => "CASH".into(),
-//         PaymentMethodType::AADHAAR => "AADHAAR".into(),
-//         PaymentMethodType::PAPERNACH => "PAPERNACH".into(),
-//         PaymentMethodType::PAN => "PAN".into(),
-//         PaymentMethodType::MerchantContainer => "MERCHANT_CONTAINER".into(),
-//         PaymentMethodType::Virtual_Account => "VIRTUAL_ACCOUNT".into(),
-//         PaymentMethodType::OTC => "OTC".into(),
-//         PaymentMethodType::RTP => "RTP".into(),
-//         PaymentMethodType::CRYPTO => "CRYPTO".into(),
-//         PaymentMethodType::CARD_QR => "CARD_QR".into(),
-//         PaymentMethodType::UNKNOWN(txt) => txt,
-//     }
-// }
-
-// Original Haskell function: defaultEnumDecodeT
-// pub fn defaultEnumDecodeT(str: &str) -> PaymentMethodType {
-//     match str.to_uppercase().as_str() {
-//         "WALLET" => PaymentMethodType::WALLET,
-//         "UPI" => PaymentMethodType::UPI,
-//         "NB" => PaymentMethodType::NB,
-//         "CARD" => PaymentMethodType::CARD,
-//         "PAYLATER" => PaymentMethodType::PAYLATER,
-//         "CONSUMER_FINANCE" => PaymentMethodType::CONSUMER_FINANCE,
-//         "REWARD" => PaymentMethodType::REWARD,
-//         "CASH" => PaymentMethodType::CASH,
-//         "AADHAAR" => PaymentMethodType::AADHAAR,
-//         "PAPERNACH" => PaymentMethodType::PAPERNACH,
-//         "PAN" => PaymentMethodType::PAN,
-//         "MERCHANT_CONTAINER" => PaymentMethodType::MerchantContainer,
-//         "VIRTUAL_ACCOUNT" => PaymentMethodType::Virtual_Account,
-//         "OTC" => PaymentMethodType::OTC,
-//         "RTP" => PaymentMethodType::RTP,
-//         "CRYPTO" => PaymentMethodType::CRYPTO,
-//         "CARD_QR" => PaymentMethodType::CARD_QR,
-//         x => PaymentMethodType::UNKNOWN(x.to_string()),
-//     }
-// }
 
 impl crate::analytics::payload::ApiEventPayload for UpdateScorePayload {
     fn payment_id(&self) -> Option<&str> {

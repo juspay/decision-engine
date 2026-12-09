@@ -1,9 +1,6 @@
 // Automatically converted from Haskell to Rust
 // Generated on 2025-03-23 10:19:40
 
-// Converted imports
-// use eulerhs::prelude::*;
-// use utils::config::service_configuration as SC;
 use crate::redis::types as SC;
 use crate::types::service_configuration::MerchantConfig;
 use serde::{Deserialize, Serialize};

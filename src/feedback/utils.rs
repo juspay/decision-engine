@@ -3,17 +3,6 @@
 
 use crate::app::get_tenant_app_state;
 use crate::error::StorageError;
-use masking::{PeekInterface, Secret};
-// Converted imports
-// use eulerhs::prelude::*;
-// use eulerhs::language as L;
-// use sequelize::Clause::{Is, And};
-// use sequelize::Term::Eq;
-// use database::beam::mysql::MySQL;
-// use juspay::extra::json::encode_json;
-// use db::storage::types::merchant_account::{MerchantAccountT, MerchantAccount};
-// use db::mesh::internal as EulerDBInternal;
-// use feedback::constants::*;
 use crate::feedback::types::{
     CachedGatewayScore, InternalMetadata, InternalTrackingInfo, MandateTxnInfo, MandateTxnType,
     UpdateScorePayload,
@@ -22,56 +11,23 @@ use crate::types::money::internal::Money;
 use crate::types::order as ETO;
 use crate::types::transaction::id as ETId;
 use fred::prelude::{KeysInterface, ListInterface};
+use masking::{PeekInterface, Secret};
 // use sequelize::{ModelMeta, OrderBy, Set, Where};
-use crate::types::card as ETCa;
-use crate::utils as EU;
-use serde::{Deserialize, Serialize};
-// use utils::errors::merchant_account_null;
-// use eulerhs::types as EulerHS;
-// use data::text::encoding as TE;
-// use db::euler_mesh_impl::mesh_config;
-// use utils::database::euler_db::get_euler_db_conf;
-// use utils::errors::predefined_errors as Errs;
-// use data::map::strict as MP;
-use time::PrimitiveDateTime;
-// use data::text as T;
-// use data::list as DL;
-// use ghc::records::extra::HasField;
 use crate::decider::gatewaydecider::types::{
     DetailedGatewayScoringType, GatewayReferenceIdMap, GatewayScoringData,
     GatewayScoringTypeLogData, RoutingFlowType, ScoreKeyType,
 };
-use crate::types::money::internal as ETMo;
-// use gateway_decider::utils as GU;
-// use control::monad::extra::maybe_m;
-// use data::time::local_time as DTL;
-// use data::time::format as DTF;
-// use juspay::extra::json::decode_json;
 use crate::decider::gatewaydecider::utils::get_unified_key;
-// use control::monad::except::{run_except, ExceptT};
-// use data::byte_string::lazy as BSL;
-// use ghc::generics::Generic;
-// use data::time::clock as DTC;
-// use data::time::format::iso8601 as ISO;
-// use data::time as Time;
-// use utils::redis as EWRedis;
-// use eulerhs::types as T;
-// use types::transaction as TXN;
-use crate::types::txn_details::types::{self as ETTD, TxnDetail, TxnObjectType};
-// use juspay::extra::secret::{SecretContext, make_secret};
-// use juspay::extra::parsing as P;
-// use prelude::Int;
-// use crate::control::exception as CE;
-// use juspay::extra::non_empty_text as NE;
-use crate::types::merchant as ETM;
-// use types::money::{from_double, Money};
-// use optics::core::{preview, review};
-// use control::category::<<<;
-// use prelude::real_to_frac;
-// use data::time::clock::posix as DTP;
 use crate::logger;
 use crate::redis::feature::{RedisCompressionConfigCombined, RedisDataStruct};
+use crate::types::card as ETCa;
+use crate::types::merchant as ETM;
+use crate::types::money::internal as ETMo;
+use crate::types::txn_details::types::{self as ETTD, TxnDetail, TxnObjectType};
+use crate::utils as EU;
+use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Iso8601;
+use time::PrimitiveDateTime;
 // Converted data types
 // Original Haskell data type: GatewayScoringType
 #[derive(Debug, Serialize, Clone, Deserialize, PartialEq)]
@@ -97,62 +53,10 @@ pub fn convertMerchantGwAccountIdFlip(x: i32) -> ETM::merchant_gateway_account::
     }
 }
 
-// Original Haskell function: transformECTxnDetailToEulerTxnDetail
-// pub fn transformECTxnDetailToEulerTxnDetail(req: TxnDetail) -> ETTD::TxnDetail {
-//     let merchant_id = req.merchantId;
-//     let txn_type = req.txnType;
-//     let txn_id = match P::parse(&req.txnId, TXN::toTransactionId) {
-//         P::Result(r) => Some(r),
-//         P::Failed(_) => None,
-//     };
-//     let currency = req.currency;
-//     let txn_detail_id = req.id;
-
-//     ETTD::TxnDetail {
-//         id: txn_detail_id.unwrap_or_else(|| panic!("TxnDetailId is mandatory for TxnDetail")),
-//         dateCreated: req.dateCreated,
-//         orderId: ETO::OrderId(req.orderId.clone()),
-//         status: convertTxnStatusFlip(req.status.clone()),
-//         txnId: txn_id.unwrap_or_else(|| panic!("TxnId is mandatory for TxnDetail")),
-//         txnType: txn_type.unwrap_or_else(|| panic!("TxnType is mandatory for TxnDetail")),
-//         addToLocker: req.addToLocker.unwrap_or(false),
-//         merchantId: merchant_id,
-//         gateway: req.gateway,
-//         expressCheckout: req.expressCheckout.unwrap_or(false),
-//         isEmi: req.isEmi.unwrap_or(false),
-//         emiBank: req.emiBank.clone(),
-//         emiTenure: req.emiTenure.map(|tenure| tenure as i64),
-//         txnUuid: req.txnUuid.clone().unwrap_or_default(),
-//         merchantGatewayAccountId: req.merchantGatewayAccountId,
-//         txnAmount: req.txnAmount,
-//         txnObjectType: req.txnObjectType.clone(),
-//         sourceObject: req.sourceObject.clone(),
-//         sourceObjectId: req.sourceObjectId,
-//         currency: currency.unwrap_or(Currency::INR),
-//         surchargeAmount: req.surchargeAmount,
-//         taxAmount: req.taxAmount,
-//         internalMetadata: req.internalMetadata.clone(),
-//         netAmount: req.netAmount,
-//         metadata: None,
-//         offerDeductionAmount: req.offerDeductionAmount,
-//         internalTrackingInfo: req.internalTrackingInfo.clone(),
-//         partitionKey: req.partitionKey.clone(),
-//         txnAmountBreakup: None,
-//     }
-// }
-
 // Original Haskell function: amountConvertToMoney
 pub fn amountConvertToMoney(money: Option<f64>) -> Option<Money> {
     money.map(Money::from_double)
 }
-
-// Original Haskell function: convertGatewayFlip
-// pub fn convertGatewayFlip(t: String) -> Option<ETG::Gateway> {
-//     match P::parse(t, ETG::Gateway::gateway_to_text) {
-//         P::Failed(_) => None,
-//         P::Result(r) => Some(r),
-//     }
-// }
 
 // Original Haskell function: convertSuccessResponseIdFlip
 pub fn convertSuccessResponseIdFlip(x: i32) -> ETTD::SuccessResponseId {
@@ -242,144 +146,6 @@ pub fn get_txn_card_info_from_api_payload(
         partitionKey: None,
     }
 }
-// Original Haskell function: convertMerchantIdFlip
-// pub fn convertMerchantIdFlip(s: &str) -> Option<ETM::MerchantId> {
-//     preview(ETM::merchantIdText, s)
-// }
-
-// Original Haskell function: convertCurrencyFlip
-// pub fn convertCurrencyFlip(s: Text) -> Option<Currency> {
-//     preview(Curr::textCurrency, s)
-// }
-
-// Original Haskell function: fromString
-// pub fn fromString(s: Text) -> Option<i32> {
-//     s.to_string().parse::<i32>().ok()
-// }
-
-// Original Haskell function: convertTxnObjectTypeFli::
-// pub fn convertTxnObjectTypeFlip(txn_object_type: Option<TxnObjectType>) -> ETTD::TxnObjectType {
-//     match txn_object_type {
-//         Some(TxnObjectType::OrderPayment) => ETTD::TxnObjectType::OrderPayment,
-//         Some(TxnObjectType::MandateRegister) => ETTD::TxnObjectType::MandateRegister,
-//         Some(TxnObjectType::EmandateRegister) => ETTD::TxnObjectType::EmandateRegister,
-//         Some(TxnObjectType::EmandatePayment) => ETTD::TxnObjectType::EmandatePayment,
-//         Some(TxnObjectType::MandatePayment) => ETTD::TxnObjectType::MandatePayment,
-//         Some(TxnObjectType::TpvPayment) => ETTD::TxnObjectType::TpvPayment,
-//         Some(TxnObjectType::PartialCapture) => ETTD::TxnObjectType::PartialCapture,
-//         Some(TxnObjectType::TpvEmandateRegister) => ETTD::TxnObjectType::TpvEmandateRegister,
-//         Some(TxnObjectType::TpvMandateRegister) => ETTD::TxnObjectType::TpvMandateRegister,
-//         Some(TxnObjectType::TpvEmandatePayment) => ETTD::TxnObjectType::TpvEmandatePayment,
-//         Some(TxnObjectType::TpvMandatePayment) => ETTD::TxnObjectType::TpvMandatePayment,
-//         _ => ETTD::TxnObjectType::OrderPayment,
-//     }
-// }
-
-// Original Haskell function: convertTxnStatusFlip
-// pub fn convertTxnStatusFlip(status: TxnStatus) -> ETTD::TxnStatus {
-//     match status {
-//         TxnStatus::STARTED => ETTD::TxnStatus::Started,
-//         TxnStatus::AUTHENTICATION_FAILED => ETTD::TxnStatus::AuthenticationFailed,
-//         TxnStatus::JUSPAY_DECLINED => ETTD::TxnStatus::JuspayDeclined,
-//         TxnStatus::PENDING_VBV => ETTD::TxnStatus::PendingVBV,
-//         TxnStatus::VBV_SUCCESSFUL => ETTD::TxnStatus::VBVSuccessful,
-//         TxnStatus::AUTHORIZED => ETTD::TxnStatus::Authorized,
-//         TxnStatus::AUTHORIZATION_FAILED => ETTD::TxnStatus::AuthorizationFailed,
-//         TxnStatus::CHARGED => ETTD::TxnStatus::Charged,
-//         TxnStatus::AUTHORIZING => ETTD::TxnStatus::Authorizing,
-//         TxnStatus::COD_INITIATED => ETTD::TxnStatus::CODInitiated,
-//         TxnStatus::VOIDED => ETTD::TxnStatus::Voided,
-//         TxnStatus::VOID_INITIATED => ETTD::TxnStatus::VoidInitiated,
-//         TxnStatus::NOP => ETTD::TxnStatus::Nop,
-//         TxnStatus::CAPTURE_INITIATED => ETTD::TxnStatus::CaptureInitiated,
-//         TxnStatus::CAPTURE_FAILED => ETTD::TxnStatus::CaptureFailed,
-//         TxnStatus::VOID_FAILED => ETTD::TxnStatus::VoidFailed,
-//         TxnStatus::AUTO_REFUNDED => ETTD::TxnStatus::AutoRefunded,
-//         TxnStatus::PARTIAL_CHARGED => ETTD::TxnStatus::PartialCharged,
-//         TxnStatus::PENDING => ETTD::TxnStatus::Pending,
-//         _ => ETTD::TxnStatus::Failure,
-//     }
-// }
-
-// Original Haskell function: transformECTxncardInfoToEulertxncardInfo
-// pub fn transformECTxncardInfoToEulertxncardInfo(req: TxnCardInfo) -> ETCa::TxnCardInfo {
-//     let txnCardInfoId = req._id.as_ref().and_then(|id| fromString(id).map(|s| ETCa::TxnCardInfoPId(s as i64)));
-//     let txnDetailId = req._id.as_ref().and_then(|id| fromString(id).map(|s| ETTD::TxnDetailId(s as i64)));
-//     let txnId = match P::parse(&req.txnId, TXN::toTransactionId) {
-//         P::Result(r) => Some(r),
-//         P::Failed(_) => None,
-//     };
-
-//     ETCa::TxnCardInfo {
-//         id: txnCardInfoId.unwrap_or_else(|| panic!("TxnCardInfoId is mandatory for TxnCardInfo")),
-//         txnId: txnId.unwrap_or_else(|| panic!("TxnId is mandatory for TxnCardInfo")),
-//         cardIsin: req.cardIsin.clone(),
-//         cardIssuerBankName: req.cardIssuerBankName.clone(),
-//         cardSwitchProvider: req.cardSwitchProvider.as_ref().map(|s| makeSecret(s)),
-//         cardType: textToCardType(&req.cardType.clone().unwrap_or_else(|| "".to_string())),
-//         nameOnCard: req.nameOnCard.as_ref().map(|s| makeSecret(s)),
-//         txnDetailId: txnDetailId.unwrap_or_else(|| panic!("TxnDetailId is mandatory for TxnCardInfo")),
-//         dateCreated: req.dateCreated.as_ref().map(|d| getDate(d)).unwrap_or_else(|| panic!("DateCreated is mandatory for TxnCardInfo")),
-//         paymentMethodType: transformECPaymentMethodTypeToEulerPaymentMethodType(req.paymentMethodType.clone()),
-//         paymentMethod: req.paymentMethod.clone().unwrap_or_else(|| "".to_string()),
-//         paymentSource: req.paymentSource.clone(),
-//         authType: req.authType.as_ref().map(|s| makeSecret(&textToAuthType(s))),
-//         partitionKey: req.partitionKey.clone(),
-//     }
-// }
-
-// Original Haskell function: textToCardType
-// pub fn textToCardType(t: Text) -> Option<ETCa.CardType> {
-//     match P.parse(t, ETCa.toCardType) {
-//         P.Failed(_) => None,
-//         P.Result(r) => Some(r),
-//     }
-// }
-
-// Original Haskell function: textToAuthType
-// pub fn textToAuthType(auth_type: Option<Text>) -> Option<ETCa::AuthType> {
-//     match auth_type.as_deref() {
-//         Some("ATMPIN") => Some(ETCa::AuthType::Atmpin),
-//         Some("THREE_DS") => Some(ETCa::AuthType::ThreeDs),
-//         Some("THREE_DS_2") => Some(ETCa::AuthType::ThreeDs2),
-//         Some("OTP") => Some(ETCa::AuthType::Otp),
-//         Some("OBO_OTP") => Some(ETCa::AuthType::OboOtp),
-//         Some("VIES") => Some(ETCa::AuthType::Vies),
-//         Some("NO_THREE_DS") => Some(ETCa::AuthType::NoThreeDs),
-//         Some("NETWORK_TOKEN") => Some(ETCa::AuthType::NetworkToken),
-//         Some("MOTO") => Some(ETCa::AuthType::Moto),
-//         Some("FIDO") => Some(ETCa::AuthType::Fido),
-//         Some("CTP") => Some(ETCa::AuthType::Ctp),
-//         _ => None,
-//     }
-// }
-
-// Original Haskell function: transformECPaymentMethodTypeToEulerPaymentMethodType
-// pub fn transformECPaymentMethodTypeToEulerPaymentMethodType(
-//     payment_method_type: Option<FT::PaymentMethodType>,
-// ) -> ETP::PaymentMethodType {
-//     match payment_method_type {
-//         Some(FT::PaymentMethodType::WALLET) => ETP::PaymentMethodType::Wallet,
-//         Some(FT::PaymentMethodType::UPI) => ETP::PaymentMethodType::UPI,
-//         Some(FT::PaymentMethodType::NB) => ETP::PaymentMethodType::NB,
-//         Some(FT::PaymentMethodType::CARD) => ETP::PaymentMethodType::Card,
-//         Some(FT::PaymentMethodType::PAYLATER) => ETP::PaymentMethodType::Paylater,
-//         Some(FT::PaymentMethodType::CONSUMER_FINANCE) => ETP::PaymentMethodType::ConsumerFinance,
-//         Some(FT::PaymentMethodType::REWARD) => ETP::PaymentMethodType::Reward,
-//         Some(FT::PaymentMethodType::CASH) => ETP::PaymentMethodType::Cash,
-//         Some(FT::PaymentMethodType::AADHAAR) => ETP::PaymentMethodType::Aadhaar,
-//         Some(FT::PaymentMethodType::PAPERNACH) => ETP::PaymentMethodType::Papernach,
-//         Some(FT::PaymentMethodType::PAN) => ETP::PaymentMethodType::PAN,
-//         Some(FT::PaymentMethodType::UNKNOWN(ref val)) if val == "ATM_CARD" => ETP::PaymentMethodType::AtmCard,
-//         Some(FT::PaymentMethodType::MerchantContainer) => ETP::PaymentMethodType::MerchantContainer,
-//         Some(FT::PaymentMethodType::Virtual_Account) => ETP::PaymentMethodType::VirtualAccount,
-//         Some(FT::PaymentMethodType::OTC) => ETP::PaymentMethodType::Otc,
-//         Some(FT::PaymentMethodType::RTP) => ETP::PaymentMethodType::Rtp,
-//         Some(FT::PaymentMethodType::CRYPTO) => ETP::PaymentMethodType::Crypto,
-//         Some(FT::PaymentMethodType::CARD_QR) => ETP::PaymentMethodType::CardQr,
-//         Some(FT::PaymentMethodType::UNKNOWN(_)) | None => ETP::PaymentMethodType::Unknown,
-//     }
-// }
 
 // Original Haskell function: updateScore
 pub async fn updateScore(_redis: String, key: String, should_score_increase: bool) -> () {
@@ -551,33 +317,7 @@ pub fn dateInIST(db_date: String, format: String) -> Option<String> {
     }
 }
 
-// Original Haskell function: hush
-// pub fn hush<A, B>(e: Either<A, B>) -> Option<B> {
-//     match e {
-//         Either::Left(_) => None,
-//         Either::Right(b) => Some(b),
-//     }
-// }
-
-// Original Haskell function: getJuspayBankCodeFromInternalMetadata
-// pub fn getJuspayBankCodeFromInternalMetadata<R>(object: R) -> Option<String>
-// where
-//     R: HasField<"internalMetadata", Option<String>>,
-// {
-//     if let Some(metadata) = object.internalMetadata() {
-//         if let Ok(bank_code) = serde_json::from_slice::<JuspayBankCode>(metadata.as_bytes()) {
-//             return Some(juspayBankCode(bank_code));
-//         }
-//     }
-//     None
-// }
-
 // Original Haskell function: fetchJuspayBankCodeFromPaymentSource
-
-// Original Haskell function: formatLT
-// pub fn formatLT(spec: String, u: PrimitiveDateTime) -> String {
-//     T::pack(&DTF::format_time(DTF::default_time_locale(), &spec, &u))
-// }
 
 // Original Haskell function: getDateTimeFormat
 pub fn getDateTimeFormat(format: &str) -> &str {
@@ -804,68 +544,9 @@ pub async fn delCache(_dbName: String, key: String) -> Result<i32, StorageError>
             Err(StorageError::DeleteError)
         }
     }
-    // match data{
-    //     Ok(res) => (),
-    //     Err(err) => {
-    //         // Log an error if there's an issue deleting the score key
-    //         // L::log_error_v(
-    //         //     "deleteScoreKeyIfBucketSizeChanges",
-    //         //     "Error while deleting score key in redis",
-    //         //     err
-    //         // ).await;
-    //         ()
-    //     }
-    // }
-    // let result = RC::rDel(dbName, vec![key]).await;
-    // result.map_err(replyToError).map(|v| v as i32)
 }
 
-// Original Haskell function: replyToError
-// pub fn replyToError(reply: Result<DelReply, Report<RedisError>>) -> StorageError {
-//     match reply {
-//         Ok(_) => StorageError::None,
-//         Err(err) => StorageError::RedisError(err),
-//     }
-// }
-
-// Original Haskell function: getCachedVal
-// pub fn getCachedVal<T: serde::de::DeserializeOwned>(
-//     identifier: String,
-//     fallback_identifier: String,
-//     key: String,
-// ) -> Option<T> {
-//     match getCache(&identifier, &key) {
-//         Err(err) => {
-// logger::error!(
-//     tag = "redis_fetch_error",
-//     "Error while getting value from cache {}_: {}",
-//     key,
-//     err
-// );
 //             None
-//         }
-//         Ok(None) => {
-// logger::debug!(
-//     tag = "redis_fetch_noexist",
-//     "Could not find value in cache {}",
-//     key
-// );
-
-//             None
-//         }
-//         Ok(Some(val)) => match serde_json::from_slice::<T>(&val.into_bytes()) {
-//             Ok(typed_val) => Some(typed_val),
-//             Err(_) => {
-//                logger::error!(
-//     tag = "decode_error",
-//     "Error while decoding cached value for {}_",
-//     key
-// );
-//                 None
-//             }
-//         },
-//     }
-// }
 
 // Original Haskell function: recurringTxnObjectTypes
 pub fn recurringTxnObjectTypes() -> Vec<TxnObjectType> {
@@ -941,15 +622,6 @@ pub fn isRecurringTxn(txn_object_type: Option<TxnObjectType>) -> bool {
     }
 }
 
-// Original Haskell function: getCache
-// pub fn getCache(db_name: String, key: String) -> Result<Option<String>, Error> {
-//     let result = RC::rGetB(db_name, TE::encodeUtf8(key));
-//     match result {
-//         Ok(bytes) => Ok(bytes.map(TE::decodeUtf8)),
-//         Err(e) => Err(e),
-//     }
-// }
-
 // Original Haskell function: getTimeFromTxnCreatedInMills
 pub fn get_time_from_txn_created_in_mills(txn: TxnDetail) -> u128 {
     let date_created = txn.dateCreated.unix_timestamp_nanos() as u128 / 1_000_000;
@@ -960,14 +632,4 @@ pub fn get_time_from_txn_created_in_mills(txn: TxnDetail) -> u128 {
 // Original Haskell function: dateToMilliSeconds
 // pub fn dateToMilliSeconds(date: Date) -> f64 {
 //     1000.0 * DTC::nominalDiffTimeToSeconds(DTP::utcTimeToPOSIXSeconds(date.getDate())) as f64
-// }
-
-// Original Haskell function: getCurrentDateInMillis
-// pub fn dateToMilliSeconds(date: Date) -> f64 {
-//     date.getDate.millisecond()
-// }
-
-// // Original Haskell function: getCurrentDateInMillis
-// pub fn getCurrentDateInMillis() -> f64 {
-//     L.getPOSIXTime().map(|posix_time| (posix_time * 1000.0) as f64)
 // }

@@ -2,6 +2,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, PrimitiveDateTime};
 // use serde_json::Value as AValue;
 // use std::collections::HashMap;
+use crate::types::country::country_iso::CountryISO2;
+use crate::types::currency::Currency;
+use crate::types::merchant::id::MerchantId;
+use crate::types::merchant::merchant_gateway_account::MerchantGwAccId;
+use crate::types::money::internal::Money;
+use crate::types::order::id::OrderId;
 use std::fmt;
 use std::option::Option;
 use std::string::String;
@@ -9,23 +15,10 @@ use std::vec::Vec;
 use time::Date;
 use time::Month;
 use time::Time;
-// use db::eulermeshimpl::mesh_config;
-// use db::mesh::internal;
-// use crate::storage::internal::primd_id_to_int;
-// use types::utils::dbconfig::get_euler_db_conf;
-use crate::types::country::country_iso::CountryISO2;
-use crate::types::currency::Currency;
-use crate::types::merchant::id::MerchantId;
-use crate::types::merchant::merchant_gateway_account::MerchantGwAccId;
-use crate::types::money::internal::Money;
-use crate::types::order::id::OrderId;
 // use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, defaulting, lift_either, lift_pure, mandated, non_empty_text, non_negative, parse_field, project, to_utc};
 use crate::types::source_object_id::{to_source_object_id, SourceObjectId};
 // use juspay::extra::nonemptytext::NonEmptyText;
 use crate::types::transaction::id::TransactionId;
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::extra::aeson::aeson_omit_nothing_fields;
-// use eulerhs::language::MonadFlow;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TxnMode {
@@ -427,39 +420,6 @@ impl TxnStatus {
         }
     }
 }
-
-// #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-// pub struct TxnDetail {
-//     pub id: TxnDetailId,
-//     pub dateCreated: OffsetDateTime,
-//     pub orderId: OrderId,
-//     pub status: TxnStatus,
-//     pub txnId: TransactionId,
-//     pub txnType: NonEmptyText,
-//     pub addToLocker: bool,
-//     pub merchantId: MerchantId,
-//     pub gateway: Option<Gateway>,
-//     pub expressCheckout: bool,
-//     pub isEmi: bool,
-//     pub emiBank: Option<String>,
-//     pub emiTenure: Option<i32>,
-//     pub txnUuid: String,
-//     pub merchantGatewayAccountId: Option<MerchantGwAccId>,
-//     pub netAmount: Money,
-//     pub txnAmount: Money,
-//     pub txnObjectType: TxnObjectType,
-//     pub sourceObject: Option<String>,
-//     pub sourceObjectId: Option<SourceObjectId>,
-//     pub currency: Currency,
-//     pub surchargeAmount: Option<Money>,
-//     pub taxAmount: Option<Money>,
-//     pub internalMetadata: Option<String>,
-//     pub metadata: Option<String>,
-//     pub offerDeductionAmount: Option<Money>,
-//     pub internalTrackingInfo: Option<String>,
-//     pub partitionKey: Option<OffsetDateTime>,
-//     pub txnAmountBreakup: Option<Vec<TransactionCharge>>,
-// }
 
 pub fn deserialize_optional_primitive_datetime<'de, D>(
     deserializer: D,
