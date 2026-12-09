@@ -2074,6 +2074,8 @@ pub fn get_default_gateway_scoring_data(
         udfs_consumed_for_routing: None,
         gatewayReferenceId: gatewayRefId,
         eligibleConnectors: None,
+        decidedGateway: None,
+        amount: None,
     }
 }
 
@@ -2605,6 +2607,41 @@ pub async fn get_unified_sr_key(
     enforce1d: bool,
     decider_flow: Option<&mut DeciderFlow<'_>>,
 ) -> String {
+    let (key, cluster, udf_values) =
+        sr_key_and_cluster(gateway_scoring_data, is_sr_v3_metric_enabled, enforce1d).await;
+
+    if let Some(df) = decider_flow {
+        if let Some(udf_values) = udf_values.as_ref() {
+            if udf_values.len() == 1 {
+                df.writer.gateway_scoring_data.udfs_consumed_for_routing =
+                    Some(udf_values[0].clone());
+            }
+        }
+        if let Some(cluster) = cluster {
+            set_routing_dimension(df, cluster);
+        }
+    }
+
+    key
+}
+
+/// The SR dimension (cluster) a payment's scoring context keys on, as `/decide` reported it.
+pub async fn sr_dimension_of(gateway_scoring_data: &GatewayScoringData) -> Option<String> {
+    if gateway_scoring_data.is_legacy_decider_flow {
+        return None;
+    }
+    // The prefix and enforce1d only shape the key's scope, which the cluster leaves out.
+    sr_key_and_cluster(gateway_scoring_data, true, false)
+        .await
+        .1
+}
+
+/// The SR key, its cluster (None on the legacy flow) and the UDF values that went into it.
+async fn sr_key_and_cluster(
+    gateway_scoring_data: &GatewayScoringData,
+    is_sr_v3_metric_enabled: bool,
+    enforce1d: bool,
+) -> (String, Option<String>, Option<Vec<String>>) {
     let merchant_id = gateway_scoring_data.merchantId.clone();
 
     let name = crate::types::service_configuration::SrDimensions::name(&merchant_id);
@@ -2669,20 +2706,7 @@ pub async fn get_unified_sr_key(
         );
         (sr_key(&components), Some(sr_cluster(&components)))
     };
-
-    if let Some(df) = decider_flow {
-        if let Some(udf_values) = udf_values.as_ref() {
-            if udf_values.len() == 1 {
-                df.writer.gateway_scoring_data.udfs_consumed_for_routing =
-                    Some(udf_values[0].clone());
-            }
-        }
-        if let Some(cluster) = cluster {
-            set_routing_dimension(df, cluster);
-        }
-    }
-
-    key
+    (key, cluster, udf_values)
 }
 
 async fn get_legacy_unified_sr_key(

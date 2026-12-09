@@ -16,7 +16,7 @@ use super::super::query::{BindArg, BoundQueryBuilder, FilterClause, SqlFragment}
 use super::incident_explain::{
     alias, baseline_window, fragment_columns, usual_fail_rate, Outcomes, ATTRIBUTES,
 };
-use super::transaction_timeline::{final_outcome_expr, outcome_expr, payments_fragment};
+use super::transaction_timeline::payments_fragment;
 
 const IMPACT_ROW_LIMIT: u64 = 2_000;
 const SLICE_KEY: &str = "slice";
@@ -82,23 +82,25 @@ pub(crate) fn impact_query(
         ImpactGroup::Slice(slice) => flag_slice(fragment, slice),
         ImpactGroup::Values(_) => fragment,
     };
-    let routed = outcome_expr();
-    let settled = final_outcome_expr();
-    let recovered = format!("{routed} = 'failure' AND {settled} = 'success' AND retried = 1");
+    // Settled is the routed outcome; a failure a smart retry recovered is no longer failed.
     let mut builder = BoundQueryBuilder::from_fragment(fragment);
     builder.extend_selects([
         format!("toUInt8(decided_at_ms >= {start_ms}) AS incident"),
         format!("{key} AS key"),
         format!("{currency} AS currency"),
-        "count() AS payments".to_string(),
-        "countIf(isNotNull(amount)) AS priced".to_string(),
-        format!("countIf({settled} = 'failure') AS failed"),
-        format!("countIf({recovered}) AS recovered"),
-        "toFloat64(ifNull(sum(amount), 0)) AS attempted_amount".to_string(),
-        format!("toFloat64(ifNull(sumIf(amount, {settled} = 'failure'), 0)) AS failed_amount"),
-        format!("toFloat64(ifNull(sumIf(amount, {recovered}), 0)) AS recovered_amount"),
+        "toUInt64(greatest(sum(n_success + n_failure), 0)) AS payments".to_string(),
+        "toUInt64(greatest(sumIf(n_success + n_failure, isNotNull(amount)), 0)) AS priced".to_string(),
+        "toUInt64(greatest(sum(n_failure) - sum(n_recovered), 0)) AS failed".to_string(),
+        "sum(n_recovered) AS recovered".to_string(),
+        "toFloat64(ifNull(sum(amount * (n_success + n_failure)), 0)) AS attempted_amount".to_string(),
+        "toFloat64(greatest(ifNull(sum(amount * n_failure), 0) - ifNull(sum(amount * n_recovered), 0), 0)) \
+         AS failed_amount"
+            .to_string(),
+        "toFloat64(ifNull(sum(amount * n_recovered), 0)) AS recovered_amount".to_string(),
     ]);
-    builder.add_filter(FilterClause::raw(format!("{settled} != 'pending'")));
+    builder.add_filter(FilterClause::raw(
+        "n_success != 0 OR n_failure != 0 OR n_recovered != 0",
+    ));
     builder.extend_group_bys(["incident", "key", "currency"]);
     builder.set_limit(Some(IMPACT_ROW_LIMIT));
     builder
@@ -205,9 +207,8 @@ pub async fn load_by_value(
     sr_dimension: Option<&str>,
     window: (i64, i64),
 ) -> Result<AnalyticsTimelineImpactResponse, ApiError> {
-    let client = super::super::guard::spilling_join(client);
     let rows = fetch_all::<ImpactRow>(
-        impact_query(query, sr_dimension, window, &ImpactGroup::Values(dimension)).build(&client),
+        impact_query(query, sr_dimension, window, &ImpactGroup::Values(dimension)).build(client),
     )
     .await?;
     let (baseline_start_ms, baseline_end_ms) = baseline_window(window.0, window.1);
@@ -334,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn the_queries_read_the_final_outcome_and_never_details() {
+    fn the_queries_sum_routed_outcomes_and_recoveries_without_details() {
         let window = (7_200_000, 7_800_000);
         let by_connector = impact_query(
             &query(),
@@ -344,8 +345,9 @@ mod tests {
         )
         .sql();
         assert!(by_connector.contains("connector AS key"));
-        assert!(by_connector.contains("argMax(amount, created_at_ms) AS amount"));
-        assert!(by_connector.contains("max(is_smart_retry) AS retried"));
+        assert!(by_connector.contains("sum(amount * n_recovered)"));
+        assert!(by_connector.contains("AS n_recovered"));
+        assert!(!by_connector.contains("JOIN"));
         assert!(by_connector.contains("toUInt8(decided_at_ms >= 7200000) AS incident"));
         assert!(by_connector.contains("GROUP BY incident, key, currency"));
         assert!(!by_connector.contains("details"));
@@ -357,9 +359,7 @@ mod tests {
             &ImpactGroup::Values(TimelineDimension::SrDimension),
         )
         .sql();
-        assert!(
-            by_cluster.contains("argMax(ifNull(sr_dimension, ''), created_at_ms) AS split_value")
-        );
+        assert!(by_cluster.contains("ifNull(sr_dimension, '') AS split_value"));
 
         let slice = [(3, "VISA".to_string())];
         let sliced = impact_query(&query(), None, window, &ImpactGroup::Slice(&slice)).sql();

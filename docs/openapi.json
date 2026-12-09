@@ -6671,7 +6671,8 @@
             "type": [
               "boolean",
               "null"
-            ]
+            ],
+            "description": "Scores this update as the connector's failure whatever `status` says, and keeps the payment's scoring context for its full TTL. The transaction story does not count it as an outcome."
           },
           "txnLatency": {
             "type": [

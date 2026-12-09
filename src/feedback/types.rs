@@ -256,6 +256,7 @@ pub struct UpdateScorePayload {
     pub gateway_reference_id: Option<String>,
     pub status: TxnStatus,
     pub payment_id: String,
+    /// Scores the update as the connector's failure whatever `status` says.
     pub enforce_dynamic_routing_failure: Option<bool>,
     pub txn_latency: Option<TransactionLatency>,
     /// Optional gateway error details used for GSM-based scoring filter.

@@ -13,7 +13,7 @@ use crate::error::ApiError;
 
 use super::super::common::fetch_all;
 use super::super::query::{BoundQueryBuilder, FilterClause, OrderClause};
-use super::transaction_timeline::{outcome_expr, payments_fragment};
+use super::transaction_timeline::payments_fragment;
 
 /// The payment attributes an explanation can be made of, in the order the cube query selects them.
 pub const ATTRIBUTES: [TimelineDimension; 7] = [
@@ -118,7 +118,6 @@ fn cube_query(
     sr_dimension: Option<&str>,
     (start_ms, end_ms): (i64, i64),
 ) -> BoundQueryBuilder {
-    let outcome = outcome_expr();
     let mut builder = baseline_and_incident(query, sr_dimension, (start_ms, end_ms));
     builder.add_select(format!("toUInt8(decided_at_ms >= {start_ms}) AS incident"));
     builder.extend_selects(
@@ -126,11 +125,12 @@ fn cube_query(
             .iter()
             .map(|attribute| alias(*attribute).to_string()),
     );
+    // A reversed failure counts -1, so only a whole combination's sum is a count.
     builder.extend_selects([
-        format!("countIf({outcome} = 'success') AS success"),
-        format!("countIf({outcome} = 'failure') AS failure"),
+        "toUInt64(greatest(sum(n_success), 0)) AS success".to_string(),
+        "toUInt64(greatest(sum(n_failure), 0)) AS failure".to_string(),
     ]);
-    builder.add_filter(FilterClause::raw(format!("{outcome} != 'pending'")));
+    builder.add_filter(FilterClause::raw("n_success != 0 OR n_failure != 0"));
     builder.add_group_by("incident");
     builder.extend_group_bys(ATTRIBUTES.iter().map(|attribute| alias(*attribute)));
     builder.set_limit(Some(CUBE_ROW_LIMIT));
@@ -149,7 +149,7 @@ fn reasons_query(
         "outcome_reason AS reason".to_string(),
         "count() AS count".to_string(),
     ]);
-    builder.add_filter(FilterClause::raw(format!("{} = 'failure'", outcome_expr())));
+    builder.add_filter(FilterClause::raw("n_failure > 0"));
     builder.add_filter(FilterClause::raw("outcome_reason != ''"));
     for (index, value) in slice {
         builder.add_filter(FilterClause::eq(alias(ATTRIBUTES[*index]), value.clone()));
@@ -167,18 +167,17 @@ pub async fn load(
     sr_dimension: Option<&str>,
     window: (i64, i64),
 ) -> Result<AnalyticsIncidentExplanation, ApiError> {
-    let client = super::super::guard::spilling_join(client);
-    let rows = fetch_all::<CubeRow>(cube_query(query, sr_dimension, window).build(&client)).await?;
+    let rows = fetch_all::<CubeRow>(cube_query(query, sr_dimension, window).build(client)).await?;
     let analysis = analyse(&cells_from(rows));
 
     let (top_reason, impact) = match analysis.kind {
         ExplanationKind::Concentrated | ExplanationKind::Everywhere => {
             let reasons = fetch_all::<ReasonRow>(
-                reasons_query(query, sr_dimension, window, &analysis.slice).build(&client),
+                reasons_query(query, sr_dimension, window, &analysis.slice).build(client),
             )
             .await?;
             let impact = super::incident_impact::load_slice(
-                &client,
+                client,
                 query,
                 sr_dimension,
                 window,

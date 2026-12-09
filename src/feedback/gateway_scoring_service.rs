@@ -464,9 +464,91 @@ pub fn invalid_request_error(detail: &str, e: &impl std::fmt::Display) -> T::Err
     }
 }
 
-/// What `check_and_update_gateway_score_` returns when the payment has no scoring context (it was
-/// never routed by the decider, and no context was stored for it), so no score was updated.
-pub const SCORE_UPDATE_SKIPPED: &str = "Skipped";
+/// What `check_and_update_gateway_score_` did with a reported outcome.
+pub enum ScoreUpdate {
+    /// Scored (or only locked) against the payment's scoring context.
+    Scored(Box<ScoredOutcome>),
+    /// The payment has no scoring context (it was never routed by the decider, or the context
+    /// expired), so no score was updated.
+    Skipped,
+}
+
+/// A scored outcome: the context it was scored against, and how its analytics row counts.
+pub struct ScoredOutcome {
+    pub context: GatewayScoringData,
+    pub stamp: OutcomeStamp,
+}
+
+/// Ties an outcome's analytics row to its decision, so the transaction story counts payments
+/// without joining rows per payment. Sent top-level in the row's `details`, where ClickHouse's
+/// materialized view copies it into columns.
+#[derive(Debug, Serialize)]
+pub struct OutcomeStamp {
+    /// When `/decide` ran: the bucket the payment is counted in.
+    pub decided_at_ms: i64,
+    /// The connector `/decide` chose; a smart retry's outcome is credited to it.
+    pub decided_gateway: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sr_dimension: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    /// `success` or `failure` when this is the payment's counted outcome on this connector, else
+    /// empty: the first success, or the first failure unless it already succeeded.
+    pub counted_as: &'static str,
+    /// A counted success after a counted failure on the same connector: the failure is undone.
+    pub reverses_failure: bool,
+}
+
+/// How an outcome counts, from the score lock it took: its kind, whether it took it, and whether
+/// the opposite kind's lock (same payment and connector) already existed. Counted by the lock and
+/// not the status, because a forced failure and a pending update past the latency threshold take
+/// the failure lock too, and a later outcome must see them as the failure they were scored as.
+fn outcome_counts(
+    kind: &GatewayScoringType,
+    taken: bool,
+    opposite_seen: bool,
+) -> (&'static str, bool) {
+    match kind {
+        GatewayScoringType::Reward if taken => ("success", opposite_seen),
+        GatewayScoringType::PenaliseSrv3 if taken && !opposite_seen => ("failure", false),
+        _ => ("", false),
+    }
+}
+
+/// The analytics stamp of an outcome scored against `context`, from the score lock it took.
+async fn outcome_stamp(
+    payload_gateway: &str,
+    context: &GatewayScoringData,
+    txn_detail: &TxnDetail,
+    (kind, taken): (GatewayScoringType, bool),
+) -> OutcomeStamp {
+    let opposite = match kind {
+        GatewayScoringType::Reward => Some(GatewayScoringType::PenaliseSrv3),
+        GatewayScoringType::PenaliseSrv3 => Some(GatewayScoringType::Reward),
+        GatewayScoringType::Penalise => None,
+    };
+    let opposite_seen = match opposite {
+        Some(opposite) if taken => {
+            let redis = &get_tenant_app_state().await.redis_conn;
+            let key = score_lock_key(opposite, txn_detail);
+            matches!(redis.key_exists(&key).await, Ok(true))
+        }
+        _ => false,
+    };
+    let (counted_as, reverses_failure) = outcome_counts(&kind, taken, opposite_seen);
+    OutcomeStamp {
+        decided_at_ms: i64::try_from(context.dateCreated.unix_timestamp_nanos() / 1_000_000)
+            .unwrap_or_default(),
+        decided_gateway: context
+            .decidedGateway
+            .clone()
+            .unwrap_or_else(|| payload_gateway.to_string()),
+        sr_dimension: crate::decider::gatewaydecider::utils::sr_dimension_of(context).await,
+        amount: context.amount,
+        counted_as,
+        reverses_failure,
+    }
+}
 
 /// Stops the variant or completes the experiment the guardrail named. A failure is logged and
 /// retried on the experiment's next payment outcome.
@@ -504,7 +586,7 @@ async fn apply_guardrail_action(
 pub async fn check_and_update_gateway_score_(
     api_payload: FT::UpdateScorePayload,
     context: Option<ScoringContextRead>,
-) -> Result<String, T::ErrorResponse> {
+) -> Result<ScoreUpdate, T::ErrorResponse> {
     // Before any early return, because the guardrail needs only the payment's outcome and must
     // not be gated on the GSM scoring filter or on GatewayScoringData still being cached.
     let is_success = is_transaction_success(api_payload.status.clone());
@@ -631,7 +713,7 @@ pub async fn check_and_update_gateway_score_(
             } else {
                 None
             };
-            if gateway_not_at_fault {
+            let lock = if gateway_not_at_fault {
                 // Not scored, but locked like a scored update so a smart retry treats the gateway as tried.
                 take_score_lock(
                     &txn_detail,
@@ -640,10 +722,10 @@ pub async fn check_and_update_gateway_score_(
                     None,
                     lock_ttl_after_success,
                 )
-                .await;
+                .await
             } else {
                 check_and_update_gateway_score(
-                    txn_detail,
+                    txn_detail.clone(),
                     txn_card_info,
                     log_message,
                     enforce_failure,
@@ -655,14 +737,23 @@ pub async fn check_and_update_gateway_score_(
                         crate::analytics::FlowType::UpdateGatewayScoreScoreSnapshot,
                     ),
                     None,
-                    Some(gateway_scoring_data),
+                    Some(gateway_scoring_data.clone()),
                     lock_ttl_after_success,
                 )
-                .await;
-            }
+                .await
+            };
 
-            // Return success response
-            Ok("Success".to_string())
+            let stamp = outcome_stamp(
+                &api_payload.gateway,
+                &gateway_scoring_data,
+                &txn_detail,
+                lock,
+            )
+            .await;
+            Ok(ScoreUpdate::Scored(Box::new(ScoredOutcome {
+                context: gateway_scoring_data,
+                stamp,
+            })))
         }
         ScoringContext::Absent => {
             logger::info!(
@@ -674,7 +765,7 @@ pub async fn check_and_update_gateway_score_(
                 api_payload.gateway,
                 api_payload.payment_id,
             );
-            Ok(SCORE_UPDATE_SKIPPED.to_string())
+            Ok(ScoreUpdate::Skipped)
         }
         ScoringContext::Unreadable(e) => Err(T::ErrorResponse {
             status: "400".to_string(),
@@ -771,6 +862,8 @@ pub async fn load_scoring_context(merchant_id: &str, payment_id: &str) -> Scorin
     ScoringContextRead { redis_key, context }
 }
 
+/// Scores the outcome unless an earlier update of its kind already did; returns the score lock's
+/// kind and whether this update took it.
 pub async fn check_and_update_gateway_score(
     txn_detail: TxnDetail,
     txn_card_info: TxnCardInfo,
@@ -783,7 +876,7 @@ pub async fn check_and_update_gateway_score(
     redis_comp_config: Option<RedisCompressionConfigCombined>,
     gateway_scoring_data: Option<GatewayScoringData>,
     lock_ttl_after_success: Option<i64>,
-) -> () {
+) -> (GatewayScoringType, bool) {
     let gateway_in_string = txn_detail.gateway.clone().unwrap_or_default();
     let (gateway_scoring_type, should_compute_gw_score) = take_score_lock(
         &txn_detail,
@@ -805,7 +898,7 @@ pub async fn check_and_update_gateway_score(
             gateway_scoring_type
         );
         update_gateway_score(
-            gateway_scoring_type,
+            gateway_scoring_type.clone(),
             txn_detail,
             txn_card_info,
             gateway_reference_id,
@@ -827,6 +920,17 @@ pub async fn check_and_update_gateway_score(
             gateway_in_string,
         );
     }
+    (gateway_scoring_type, should_compute_gw_score)
+}
+
+/// The score lock of `kind` for this update's payment and gateway.
+fn score_lock_key(kind: GatewayScoringType, txn_detail: &TxnDetail) -> String {
+    update_gateway_score_lock(
+        kind,
+        &get_m_id(txn_detail.merchantId.clone()),
+        &txn_detail.txnUuid,
+        &txn_detail.gateway.clone().unwrap_or_default(),
+    )
 }
 
 /// Takes the score lock for this update's kind, payment and gateway; `false` when an earlier update took it.
@@ -840,12 +944,7 @@ async fn take_score_lock(
     let gateway_scoring_type =
         get_gateway_scoring_type(txn_detail.clone(), txn_card_info.clone(), enforce_failure).await;
     let merchant_id = get_m_id(txn_detail.merchantId.clone());
-    let update_score_lock_key = update_gateway_score_lock(
-        gateway_scoring_type.clone(),
-        &merchant_id,
-        &txn_detail.txnUuid,
-        &txn_detail.gateway.clone().unwrap_or_default(),
-    );
+    let update_score_lock_key = score_lock_key(gateway_scoring_type.clone(), txn_detail);
     // The lock lasts as long as the context, so a repeat is dropped for as long as it could score:
     // the full TTL, or the shorter one the caller has already cut a succeeded payment's context to.
     let full_ttl =
@@ -1745,5 +1844,85 @@ mod final_success_tests {
         {
             assert!(!is_final_success(&status), "{status:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod outcome_count_tests {
+    use super::outcome_counts;
+    use crate::feedback::utils::GatewayScoringType;
+
+    /// The score lock an update takes, as `get_gateway_scoring_type` picks it. A forced failure and
+    /// a pending update past the latency threshold take the failure lock whatever their status.
+    fn lock_kind(update: &str) -> GatewayScoringType {
+        match update {
+            "success" => GatewayScoringType::Reward,
+            "failure" | "forced" | "late_pending" => GatewayScoringType::PenaliseSrv3,
+            _ => GatewayScoringType::Penalise,
+        }
+    }
+
+    /// (counted_as, reverses_failure) for a payment's updates on one connector, in arrival order.
+    /// Each lock is taken only the first time; the opposite lock is the other outcome's.
+    fn replay(updates: &[&str]) -> Vec<(&'static str, bool)> {
+        let (mut success_lock, mut failure_lock) = (false, false);
+        updates
+            .iter()
+            .map(|update| {
+                let kind = lock_kind(update);
+                let (own, opposite) = match kind {
+                    GatewayScoringType::Reward => (Some(&mut success_lock), failure_lock),
+                    GatewayScoringType::PenaliseSrv3 => (Some(&mut failure_lock), success_lock),
+                    GatewayScoringType::Penalise => (None, false),
+                };
+                let taken = own.is_some_and(|own| !std::mem::replace(own, true));
+                outcome_counts(&kind, taken, opposite)
+            })
+            .collect()
+    }
+
+    /// Successes and failures the rows add up to, as the transaction story sums them.
+    fn totals(updates: &[&str]) -> (i32, i32) {
+        replay(updates)
+            .iter()
+            .fold((0, 0), |(s, f), (counted_as, reverses)| {
+                (
+                    s + i32::from(*counted_as == "success"),
+                    f + i32::from(*counted_as == "failure") - i32::from(*reverses),
+                )
+            })
+    }
+
+    #[test]
+    fn a_payment_counts_once_whatever_its_outcomes() {
+        assert_eq!(totals(&["failure"]), (0, 1));
+        assert_eq!(totals(&["failure", "failure"]), (0, 1));
+        assert_eq!(totals(&["failure", "success"]), (1, 0));
+        assert_eq!(totals(&["success", "failure"]), (1, 0));
+        assert_eq!(totals(&["failure", "success", "failure"]), (1, 0));
+        assert_eq!(totals(&["success", "success"]), (1, 0));
+        assert_eq!(totals(&["pending"]), (0, 0));
+        assert_eq!(totals(&["pending", "success"]), (1, 0));
+    }
+
+    #[test]
+    fn a_forced_or_late_pending_update_counts_as_the_failure_it_was_scored_as() {
+        for update in ["forced", "late_pending"] {
+            assert_eq!(totals(&[update]), (0, 1));
+            assert_eq!(totals(&[update, "success"]), (1, 0));
+            assert_eq!(totals(&[update, "failure"]), (0, 1));
+        }
+    }
+
+    #[test]
+    fn only_a_success_after_a_counted_failure_reverses_it() {
+        assert_eq!(
+            replay(&["failure", "success"]),
+            [("failure", false), ("success", true)]
+        );
+        assert_eq!(
+            replay(&["success", "failure"]),
+            [("success", false), ("", false)]
+        );
     }
 }

@@ -21,7 +21,7 @@ use crate::custom_extractors::{Json, RequestIds, ScopedJson, ScopedJsonRejection
 
 use crate::decider::gatewaydecider::types::ErrorResponse;
 use crate::feedback::gateway_scoring_service::{
-    check_and_update_gateway_score_, load_scoring_context, SCORE_UPDATE_SKIPPED,
+    check_and_update_gateway_score_, load_scoring_context, OutcomeStamp, ScoreUpdate,
 };
 use crate::feedback::smart_retry::RetryConnectors;
 use crate::feedback::types::{UpdateScoreGsmInfo, UpdateScorePayload, UpdateScoreResponse};
@@ -55,6 +55,9 @@ struct UpdateGatewayScoreSelectionReason<'a> {
 
 #[derive(Debug, Serialize)]
 struct UpdateGatewayScoreSuccessDetail<'a> {
+    /// Top-level, where ClickHouse's materialized view reads it into the outcome's columns.
+    #[serde(flatten)]
+    stamp: &'a OutcomeStamp,
     request: UpdateGatewayScoreRequestDetail<'a>,
     response: &'a UpdateScoreResponse,
     selection_reason: UpdateGatewayScoreSelectionReason<'a>,
@@ -288,13 +291,26 @@ pub async fn update_gateway_score(
                 match check_and_update_gateway_score_(payload.clone(), context).await {
                     Ok(outcome) => {
                         // A payment without a scoring context had no score to update.
-                        if outcome != SCORE_UPDATE_SKIPPED {
+                        if let ScoreUpdate::Scored(scored) = outcome {
+                            let decision = &scored.context;
+                            let (payment_method, payment_method_type) =
+                                decision.instrument.analytics_columns();
                             crate::analytics::DomainAnalyticsEvent {
                                 merchant_id: Some(merchant_id.clone()),
                                 gateway: Some(gateway.clone()),
                                 status: Some(transaction_status.clone()),
+                                // The decision's attributes, so the outcome filters and splits
+                                // like the decision it belongs to.
+                                payment_method,
+                                payment_method_type,
+                                card_network: decision.cardSwitchProvider.clone(),
+                                currency: decision.currency.as_ref().map(ToString::to_string),
+                                country: decision.country.as_ref().map(ToString::to_string),
+                                auth_type: decision.authType.clone(),
+                                routing_approach: decision.routingApproach.clone(),
                                 details: crate::analytics::serialize_details(
                                     &UpdateGatewayScoreSuccessDetail {
+                                        stamp: &scored.stamp,
                                         request: UpdateGatewayScoreRequestDetail {
                                             merchant_id: &merchant_id,
                                             gateway: &gateway,

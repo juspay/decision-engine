@@ -1,8 +1,10 @@
 //! The merchant's payments over time, split by one payment attribute and the connector that
 //! processed them, with what came of each: the input to the analytics "transaction story".
 //!
-//! A payment is counted once, in the bucket it was first decided in, under the connector its
-//! latest reported outcome names (falling back to the decided connector while none is reported).
+//! A payment is counted once, in the bucket it was decided in, under the connector `/decide`
+//! chose. Each outcome row carries its decision's time, connector and attributes and whether it
+//! counts (see `OutcomeStamp`), so payments are counted in one pass over the rows, with no join.
+//! Outcomes recorded before the stamps existed carry none, so the story starts from then.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,22 +17,18 @@ use crate::analytics::models::{
     TimelineFailureReason, TimelinePoint,
 };
 use crate::error::ApiError;
-use crate::feedback::gateway_scoring_service::{txn_failure_states, txn_success_states};
 
 use super::super::common::{
     fetch_all, static_flow_type_in_sql, ALL_DECISION_FLOW_TYPES, DOMAIN_TABLE,
-    OVERVIEW_ERROR_FLOW_TYPES,
+    OVERVIEW_ERROR_FLOW_TYPES, STATIC_ROUTING_APPROACH,
 };
 use super::super::filters::{analytics_dimension_filters, base_window_filters, merchant_filter};
 use super::super::query::{BindArg, BoundQueryBuilder, FilterClause, OrderClause, SqlFragment};
-use super::auth_rate::status_in_sql;
-
-const OUTCOME_FLOW_TYPES: &[FlowType] = &[
-    FlowType::UpdateGatewayScoreUpdate,
-    FlowType::UpdateGatewayScoreSkipped,
-];
 
 /// Outcomes land after the decision; this much past the window still counts toward it.
+// shortcut: a context can live up to scoring_data.max_ttl_secs (3 days), so an outcome reported
+// more than 6h after its decision shows as pending in a window that ended before it; widen this
+// to the max TTL if slow payment methods need it, at the cost of reading more for past windows.
 const OUTCOME_SLACK_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// Bars per chart the bucket size aims for, and the sizes it picks from.
@@ -68,15 +66,18 @@ ifNull(error_message, '') != '', assumeNotNull(error_message), \
 ifNull(error_code, '') != '', concat('Error code ', assumeNotNull(error_code)), \
 '')";
 
+/// Payments decided, and routed outcomes counted, in one group. A reversed failure counts -1, so a
+/// group's success and failure can be negative; the point they fold into is not.
 #[derive(Debug, Clone, Deserialize, Row)]
 struct GroupRow {
     bucket_ms: i64,
     value: String,
     connector: String,
-    outcome: String,
     reason: String,
     approach: String,
-    count: u64,
+    decided: u64,
+    success: i64,
+    failure: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Row)]
@@ -174,9 +175,8 @@ pub async fn load_series(
     window: (i64, i64),
     bucket_ms: i64,
 ) -> Result<(TimelineSeries, Option<i64>), ApiError> {
-    let client = super::super::guard::spilling_join(client);
     let rows = fetch_all::<GroupRow>(
-        series_query(query, dimension, sr_dimension, window, bucket_ms).build(&client),
+        series_query(query, dimension, sr_dimension, window, bucket_ms).build(client),
     )
     .await?;
     let (rows, cut_ms) = complete_buckets(rows, ROW_LIMIT, |row| row.bucket_ms);
@@ -239,14 +239,28 @@ fn decision_filters(
         static_flow_type_in_sql(ALL_DECISION_FLOW_TYPES)
     )));
     filters.push(FilterClause::raw("payment_id IS NOT NULL"));
-    filters.extend(analytics_dimension_filters(query));
-    if let Some(sr_dimension) = sr_dimension {
-        filters.push(FilterClause::eq("sr_dimension", sr_dimension.to_string()));
-    }
+    filters.extend(story_filters(query, sr_dimension));
     filters
 }
 
-/// One row per payment in the window with its routed (non-retry) outcome; `with_impact` adds money.
+/// The page's filters and SR dimension, on payments routed by success rate: a payment a rule
+/// routed is not part of the story.
+fn story_filters(query: &AnalyticsQuery, sr_dimension: Option<&str>) -> Vec<FilterClause> {
+    let mut filters = analytics_dimension_filters(query);
+    if let Some(sr_dimension) = sr_dimension {
+        filters.push(FilterClause::eq("sr_dimension", sr_dimension.to_string()));
+    }
+    filters.push(FilterClause::new(
+        "ifNull(routing_approach, '') != ?",
+        vec![STATIC_ROUTING_APPROACH.into()],
+    ));
+    filters
+}
+
+/// The window's decisions and routed outcomes as rows to sum, in one pass: each has `decided_at_ms`, the `columns` under their
+/// aliases, `approach`, `connector`, `outcome_reason` and what it adds to the counts: `n_decided`
+/// (a payment decided), `n_success` and `n_failure` (its routed outcome; -1 undoes a failure)
+/// and, with `with_impact`, `amount` and `n_recovered` (a smart retry that succeeded).
 pub(crate) fn payments_fragment(
     query: &AnalyticsQuery,
     sr_dimension: Option<&str>,
@@ -254,78 +268,47 @@ pub(crate) fn payments_fragment(
     columns: &[(&str, &str)],
     with_impact: bool,
 ) -> SqlFragment {
-    let decision_filters = decision_filters(query, sr_dimension, (start_ms, end_ms));
-    let (decision_predicate, mut binds) = predicate_and_binds(&decision_filters);
-
-    let mut outcome_filters =
-        base_window_filters(start_ms, end_ms.saturating_add(OUTCOME_SLACK_MS));
-    outcome_filters.extend(merchant_filter(&query.merchant_id));
-    outcome_filters.push(FilterClause::raw(format!(
+    let mut filters = base_window_filters(start_ms, end_ms.saturating_add(OUTCOME_SLACK_MS));
+    filters.push(FilterClause::gte("decided_at_ms", start_ms));
+    filters.push(FilterClause::lte("decided_at_ms", end_ms));
+    filters.extend(merchant_filter(&query.merchant_id));
+    filters.push(FilterClause::raw(format!(
         "flow_type IN {}",
-        static_flow_type_in_sql(OUTCOME_FLOW_TYPES)
+        static_flow_type_in_sql(
+            &[
+                ALL_DECISION_FLOW_TYPES,
+                &[FlowType::UpdateGatewayScoreUpdate]
+            ]
+            .concat()
+        )
     )));
-    outcome_filters.push(FilterClause::raw("payment_id IS NOT NULL"));
-    let (outcome_predicate, outcome_binds) = predicate_and_binds(&outcome_filters);
-    binds.extend(outcome_binds);
+    filters.push(FilterClause::raw("payment_id IS NOT NULL"));
+    filters.extend(story_filters(query, sr_dimension));
+    let (predicate, binds) = predicate_and_binds(&filters);
 
-    let mut decided_columns: String = columns
+    let attributes: String = columns
         .iter()
-        .map(|(column, alias)| format!("argMax(ifNull({column}, ''), created_at_ms) AS {alias}, "))
+        .map(|(column, alias)| format!("ifNull({column}, '') AS {alias}, "))
         .collect();
-    let mut joined_columns: String = columns
-        .iter()
-        .map(|(_, alias)| format!("d.{alias} AS {alias}, "))
-        .collect();
-    let mut final_columns = String::new();
-    if with_impact {
-        decided_columns.push_str("argMax(amount, created_at_ms) AS amount, ");
-        joined_columns
-            .push_str("d.amount AS amount, o.final_status AS final_status, o.retried AS retried, ");
-        final_columns.push_str(
-            ", argMax(upper(ifNull(status, '')), created_at_ms) AS final_status, \
-             max(is_smart_retry) AS retried",
-        );
-    }
-    let decisions = format!(
-        "SELECT assumeNotNull(payment_id) AS pid, \
-         min(created_at_ms) AS decided_at_ms, \
-         argMax(ifNull(gateway, ''), created_at_ms) AS decided_gateway, \
-         {decided_columns}\
-         argMax(ifNull(routing_approach, ''), created_at_ms) AS approach \
-         FROM {DOMAIN_TABLE} WHERE {decision_predicate} GROUP BY pid"
-    );
-    let outcomes = format!(
-        "SELECT assumeNotNull(payment_id) AS pid, \
-         argMaxIf(upper(ifNull(status, '')), created_at_ms, is_smart_retry = 0) AS outcome_status, \
-         argMaxIf(ifNull(gateway, ''), created_at_ms, is_smart_retry = 0) AS outcome_gateway, \
-         argMaxIf({FAILURE_REASON_EXPR}, created_at_ms, is_smart_retry = 0) AS outcome_reason\
-         {final_columns} \
-         FROM {DOMAIN_TABLE} WHERE {outcome_predicate} GROUP BY pid"
-    );
-    let joined = format!(
-        "(SELECT d.decided_at_ms AS decided_at_ms, {joined_columns}d.approach AS approach, \
-         if(o.outcome_gateway != '', o.outcome_gateway, d.decided_gateway) AS connector, \
-         o.outcome_status AS outcome_status, o.outcome_reason AS outcome_reason \
-         FROM ({decisions}) AS d LEFT JOIN ({outcomes}) AS o ON d.pid = o.pid)"
-    );
-    SqlFragment::with_binds(joined, binds)
-}
-
-/// The SQL that classifies `outcome_status` from [`payments_fragment`].
-pub(crate) fn outcome_expr() -> String {
-    outcome_class("outcome_status")
-}
-
-/// [`outcome_expr`] for the payment's status after any smart retry (`final_status`, impact only).
-pub(crate) fn final_outcome_expr() -> String {
-    outcome_class("final_status")
-}
-
-fn outcome_class(column: &str) -> String {
-    format!(
-        "multiIf({column} IN {}, 'success', {column} IN {}, 'failure', 'pending')",
-        status_in_sql(&txn_success_states()),
-        status_in_sql(&txn_failure_states()),
+    let impact = if with_impact {
+        ", amount, toUInt8(is_smart_retry = 1 AND counted_as = 'success') AS n_recovered"
+            .to_string()
+    } else {
+        String::new()
+    };
+    SqlFragment::with_binds(
+        format!(
+            "(SELECT decided_at_ms, {attributes}\
+             ifNull(routing_approach, '') AS approach, decided_gateway AS connector, \
+             toUInt8(flow_type IN {decisions}) AS n_decided, \
+             toInt8(is_smart_retry = 0 AND counted_as = 'success') AS n_success, \
+             toInt8(is_smart_retry = 0 AND counted_as = 'failure') \
+             - toInt8(is_smart_retry = 0 AND reverses_failure = 1) AS n_failure, \
+             {FAILURE_REASON_EXPR} AS outcome_reason{impact} \
+             FROM {DOMAIN_TABLE} WHERE {predicate})",
+            decisions = static_flow_type_in_sql(ALL_DECISION_FLOW_TYPES),
+        ),
+        binds,
     )
 }
 
@@ -343,7 +326,6 @@ fn series_query(
         &[(dimension.column(), "dim_value")],
         false,
     );
-    let failure_in = status_in_sql(&txn_failure_states());
     let value_expr = if dimension == TimelineDimension::Connector {
         "connector"
     } else {
@@ -355,19 +337,16 @@ fn series_query(
         format!("intDiv(decided_at_ms, {bucket_ms}) * {bucket_ms} AS bucket_ms"),
         format!("{value_expr} AS value"),
         "connector".to_string(),
-        format!("{} AS outcome", outcome_expr()),
-        format!("if(outcome_status IN {failure_in}, outcome_reason, '') AS reason"),
+        "if(n_failure > 0, outcome_reason, '') AS reason".to_string(),
         "approach".to_string(),
-        "count() AS count".to_string(),
+        "sum(n_decided) AS decided".to_string(),
+        "sum(n_success) AS success".to_string(),
+        "sum(n_failure) AS failure".to_string(),
     ]);
-    builder.extend_group_bys([
-        "bucket_ms",
-        "value",
-        "connector",
-        "outcome",
-        "reason",
-        "approach",
-    ]);
+    builder.add_filter(FilterClause::raw(
+        "n_decided = 1 OR n_success != 0 OR n_failure != 0",
+    ));
+    builder.extend_group_bys(["bucket_ms", "value", "connector", "reason", "approach"]);
     builder.add_order_by(OrderClause::asc("bucket_ms"));
     // One row past the limit tells a cut-off result from a complete one.
     builder.set_limit(Some(ROW_LIMIT + 1));
@@ -476,7 +455,7 @@ fn aggregate(rows: Vec<GroupRow>) -> TimelineSeries {
     let mut approaches: BTreeMap<(i64, String, String), i64> = BTreeMap::new();
 
     for row in rows {
-        let count = row.count as i64;
+        let decided = row.decided as i64;
         let point = points
             .entry((row.bucket_ms, row.value.clone(), row.connector.clone()))
             .or_insert_with(|| TimelinePoint {
@@ -488,14 +467,12 @@ fn aggregate(rows: Vec<GroupRow>) -> TimelineSeries {
                 failure: 0,
                 pending: 0,
             });
-        point.total += count;
-        match row.outcome.as_str() {
-            "success" => point.success += count,
-            "failure" => point.failure += count,
-            _ => point.pending += count,
-        }
+        // `total` holds the payments decided until the point is finished below.
+        point.total += decided;
+        point.success += row.success;
+        point.failure += row.failure;
 
-        if row.outcome == "failure" && !row.reason.is_empty() {
+        if row.failure > 0 && !row.reason.is_empty() {
             *reasons
                 .entry((
                     row.bucket_ms,
@@ -503,13 +480,21 @@ fn aggregate(rows: Vec<GroupRow>) -> TimelineSeries {
                     row.connector.clone(),
                     row.reason,
                 ))
-                .or_default() += count;
+                .or_default() += row.failure;
         }
-        if !row.approach.is_empty() {
+        if decided > 0 && !row.approach.is_empty() {
             *approaches
                 .entry((row.bucket_ms, row.value, row.approach))
-                .or_default() += count;
+                .or_default() += decided;
         }
+    }
+    for point in points.values_mut() {
+        point.success = point.success.max(0);
+        point.failure = point.failure.max(0);
+        // Decided and never reported. An outcome whose decision fell in the next bucket by a few
+        // milliseconds would make this negative, so it stops at zero.
+        point.pending = (point.total - point.success - point.failure).max(0);
+        point.total = point.success + point.failure + point.pending;
     }
 
     TimelineSeries {
@@ -565,15 +550,16 @@ mod tests {
         }
     }
 
-    fn row(outcome: &str, reason: &str, approach: &str, count: u64) -> GroupRow {
+    fn row(reason: &str, approach: &str, (decided, success, failure): (u64, i64, i64)) -> GroupRow {
         GroupRow {
             bucket_ms: 1_000,
             value: "VISA".to_string(),
             connector: "stripe".to_string(),
-            outcome: outcome.to_string(),
             reason: reason.to_string(),
             approach: approach.to_string(),
-            count,
+            decided,
+            success,
+            failure,
         }
     }
 
@@ -591,11 +577,11 @@ mod tests {
 
     #[test]
     fn rows_fold_into_points_reasons_and_approaches() {
+        // 14 decided: 8 succeeded, 2 failed with a reason and 1 without, the rest still pending.
         let series = aggregate(vec![
-            row("success", "", "SR_SELECTION_V3_ROUTING", 8),
-            row("failure", "Do not honor", "SR_SELECTION_V3_ROUTING", 2),
-            row("failure", "", "DEFAULT", 1),
-            row("pending", "", "DEFAULT", 3),
+            row("", "SR_SELECTION_V3_ROUTING", (10, 8, 0)),
+            row("Do not honor", "SR_SELECTION_V3_ROUTING", (0, 0, 2)),
+            row("", "DEFAULT", (4, 0, 1)),
         ]);
 
         assert_eq!(series.points.len(), 1);
@@ -621,7 +607,54 @@ mod tests {
     }
 
     #[test]
-    fn the_dimension_column_is_read_from_decisions_and_filters_scope_them() {
+    fn a_reversed_failure_and_an_early_outcome_never_count_below_zero() {
+        // One payment failed then succeeded: its failure row and the success that undoes it.
+        let series = aggregate(vec![
+            row("", "SR_SELECTION_V3_ROUTING", (1, 1, -1)),
+            row("Do not honor", "", (0, 0, 1)),
+        ]);
+        let point = &series.points[0];
+        assert_eq!(
+            (point.total, point.success, point.failure, point.pending),
+            (1, 1, 0, 0)
+        );
+        // An outcome whose decision landed in the next bucket leaves this one with no decision.
+        let early = aggregate(vec![row("", "", (0, 1, 0))]);
+        assert_eq!((early.points[0].total, early.points[0].pending), (1, 0));
+    }
+
+    #[test]
+    fn stamped_rows_are_counted_in_one_pass() {
+        let window = (0, 86_400_000);
+        let sql = payments_fragment(
+            &analytics_query(),
+            Some("ORDER_PAYMENT, CREDIT, CARD, VISA"),
+            window,
+            &[("currency", "dim_value")],
+            true,
+        )
+        .sql()
+        .to_string();
+        assert!(!sql.contains("JOIN"));
+        assert!(!sql.contains("GROUP BY"));
+        assert!(!sql.contains("details"));
+        assert!(sql.contains("decided_at_ms >= ?"));
+        assert!(sql.contains("decided_gateway AS connector"));
+        assert!(sql.contains("'update_gateway_score_update'"));
+        assert!(!sql.contains("'update_gateway_score_skipped'"));
+        // The SR dimension and the page's filters apply to outcomes too: they carry their decision's.
+        assert!(sql.contains("sr_dimension = ?"));
+        assert!(sql.contains("card_network = ?"));
+        assert!(sql.contains("ifNull(routing_approach, '') != ?"));
+        assert!(sql.contains("AS n_recovered"));
+        // Outcomes count as the score lock they took, never by status: a forced failure or a
+        // late pending update is the failure it was scored as.
+        assert!(sql.contains("counted_as = 'failure'"));
+        assert!(!sql.contains("status"));
+    }
+
+    #[test]
+    fn the_dimension_column_is_read_from_each_row_and_filters_scope_them() {
         let sql = series_query(
             &analytics_query(),
             TimelineDimension::Currency,
@@ -630,11 +663,10 @@ mod tests {
             1_800_000,
         )
         .sql();
-        assert!(sql.contains("argMax(ifNull(currency, ''), created_at_ms) AS dim_value"));
+        assert!(sql.contains("ifNull(currency, '') AS dim_value"));
         assert!(sql.contains("dim_value AS value"));
         assert!(sql.contains("card_network = ?"));
         assert!(sql.contains("'routing_hybrid_decision'"));
-        assert!(sql.contains("'update_gateway_score_skipped'"));
         assert!(sql.contains("intDiv(decided_at_ms, 1800000) * 1800000 AS bucket_ms"));
     }
 
@@ -707,18 +739,18 @@ mod tests {
     }
 
     #[test]
-    fn an_sr_dimension_narrows_the_decisions_only() {
-        let builder = series_query(
+    fn the_series_sums_one_pass_without_a_join() {
+        let sql = series_query(
             &analytics_query(),
             TimelineDimension::Connector,
             Some("ORDER_PAYMENT, CREDIT, CARD, VISA, USD"),
             (0, 86_400_000),
             1_800_000,
-        );
-        let sql = builder.sql();
-        let (decisions, outcomes) = sql.split_once("LEFT JOIN").expect("outcome join");
-        assert!(decisions.contains("sr_dimension = ?"));
-        assert!(!outcomes.contains("sr_dimension"));
+        )
+        .sql();
+        assert!(!sql.contains("JOIN"));
+        assert!(sql.contains("sum(n_decided) AS decided"));
+        assert!(sql.contains("sr_dimension = ?"));
         assert!(!sql.contains("details"));
     }
 
@@ -732,7 +764,7 @@ mod tests {
             1_800_000,
         )
         .sql();
-        assert!(sql.contains("argMax(ifNull(sr_dimension, ''), created_at_ms) AS dim_value"));
+        assert!(sql.contains("ifNull(sr_dimension, '') AS dim_value"));
     }
 
     #[test]
