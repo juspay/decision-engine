@@ -109,15 +109,5 @@ impl DomainAnalyticsEvent {
 }
 
 pub fn format_range(query: &AnalyticsQuery) -> String {
-    if query.start_ms.is_some() && query.end_ms.is_some() {
-        return "custom".to_string();
-    }
-
-    match query.range {
-        AnalyticsRange::M15 => "15m".to_string(),
-        AnalyticsRange::H1 => "1h".to_string(),
-        AnalyticsRange::H12 => "12h".to_string(),
-        AnalyticsRange::D1 => "1d".to_string(),
-        AnalyticsRange::W1 => "1w".to_string(),
-    }
+    super::models::range_label(query.start_ms, query.end_ms, &query.range)
 }

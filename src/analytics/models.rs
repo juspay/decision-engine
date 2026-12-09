@@ -167,6 +167,20 @@ impl AnalyticsRange {
     }
 }
 
+/// How a response names the window it covers: `custom` for an explicit start and end, otherwise
+/// the preset range (`15m`, `1h`, `12h`, `1d`, `1w`).
+pub fn range_label(start_ms: Option<i64>, end_ms: Option<i64>, range: &AnalyticsRange) -> String {
+    let label = match range {
+        _ if start_ms.is_some() && end_ms.is_some() => "custom",
+        AnalyticsRange::M15 => "15m",
+        AnalyticsRange::H1 => "1h",
+        AnalyticsRange::H12 => "12h",
+        AnalyticsRange::D1 => "1d",
+        AnalyticsRange::W1 => "1w",
+    };
+    label.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyticsKpi {
     pub label: String,
@@ -1232,6 +1246,24 @@ mod tests {
         DEFAULT_PAYMENT_AUDIT_PAGE_SIZE, MAX_ANALYTICS_PAGE_SIZE, MAX_PAYMENT_AUDIT_PAGE_SIZE,
         MIN_ANALYTICS_PAGE,
     };
+
+    #[test]
+    fn a_window_is_labelled_custom_or_by_its_preset() {
+        use super::{range_label, AnalyticsRange};
+        for (range, label) in [
+            (AnalyticsRange::M15, "15m"),
+            (AnalyticsRange::H1, "1h"),
+            (AnalyticsRange::H12, "12h"),
+            (AnalyticsRange::D1, "1d"),
+            (AnalyticsRange::W1, "1w"),
+        ] {
+            assert_eq!(range_label(None, None, &range), label);
+            // Only one end given is still the preset.
+            assert_eq!(range_label(Some(1), None, &range), label);
+            assert_eq!(range_label(None, Some(2), &range), label);
+            assert_eq!(range_label(Some(1), Some(2), &range), "custom");
+        }
+    }
 
     #[test]
     fn normalise_page_defaults_and_bounds() {
