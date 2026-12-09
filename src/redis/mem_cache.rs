@@ -93,12 +93,21 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
         if let Some(value) = self.get(key) {
             return Ok(value);
         }
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.generation();
         let value = load().await?;
-        self.store_if(key.to_string(), value.clone(), |current| {
-            current == generation
-        });
+        self.store_unless_changed(key.to_string(), value.clone(), generation);
         Ok(value)
+    }
+
+    /// Read before loading a value; pass it to `store_unless_changed` when the load ends.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Stores a value loaded after `generation` was read, unless an entry was removed, the cache
+    /// cleared or a value `put` since then (the loaded value may predate that change).
+    pub fn store_unless_changed(&self, key: String, value: T, generation: u64) {
+        self.store_if(key, value, |current| current == generation);
     }
 
     /// Drops `key`, waiting for the lock if it is held.
@@ -256,5 +265,14 @@ mod typed_cache_tests {
         }));
         assert_eq!(loaded, Ok(2));
         assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn a_value_read_before_a_put_does_not_replace_it() {
+        let cache = TypedCache::new(60_000, 10);
+        let generation = cache.generation();
+        cache.put("k".to_string(), 2);
+        cache.store_unless_changed("k".to_string(), 1, generation);
+        assert_eq!(cache.get("k"), Some(2));
     }
 }
