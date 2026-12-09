@@ -485,6 +485,39 @@ function auditLink(
   return { href: `/audit?${params.toString()}`, label }
 }
 
+/**
+ * The headline incident's "View payments" link once the explanation names its cause: the explained
+ * slice's failures, counted the way the explanation counted them (after smart retries).
+ */
+function explanationLink(
+  explanation: AnalyticsIncidentExplanation,
+  scope: Record<string, string>,
+): { href: string; label: string } | null {
+  if (explanation.kind !== 'concentrated' && explanation.kind !== 'everywhere') return null
+  const params = new URLSearchParams({
+    start_ms: String(explanation.start_ms),
+    end_ms: String(explanation.end_ms),
+    outcome: 'failure',
+  })
+  // An attribute the audit page can't filter (a country) widens what it shows: no count then.
+  let exact = true
+  for (const { attribute, value } of explanation.slice) {
+    const param = AUDIT_PARAM[attribute]
+    if (!param || value === '') exact = false
+    else params.set(param, value)
+  }
+  for (const [key, value] of Object.entries(scope)) {
+    if (!AUDIT_SCOPE_KEYS.includes(key)) exact = false
+    else if (!params.has(key)) params.set(key, value)
+  }
+  const failed = explanation.impact.reduce((sum, row) => sum + row.failed_payments, 0)
+  if (failed === 0) return null
+  return {
+    href: `/audit?${params.toString()}`,
+    label: exact ? `View ${failed.toLocaleString()} failed payment${failed === 1 ? '' : 's'}` : 'View failed payments',
+  }
+}
+
 function IncidentLinks({
   incident,
   dimension,
@@ -492,6 +525,7 @@ function IncidentLinks({
   bucketMs,
   onHighlight,
   scopeFor,
+  explainedLink,
 }: {
   incident: Incident
   dimension: TimelineDimension
@@ -499,8 +533,9 @@ function IncidentLinks({
   bucketMs: number
   onHighlight: (value: string | null) => void
   scopeFor: (value: string | null) => Record<string, string>
+  explainedLink?: { href: string; label: string } | null
 }) {
-  const link = auditLink(incident, dimension, focus, bucketMs, scopeFor(incident.value ?? focus))
+  const link = explainedLink ?? auditLink(incident, dimension, focus, bucketMs, scopeFor(incident.value ?? focus))
   return (
     <div className="mt-1 flex flex-wrap gap-3 text-[12px] font-medium">
       {link ? (
@@ -529,6 +564,8 @@ function IncidentFeed({
   bucketMs,
   onHighlight,
   scopeFor,
+  headline,
+  headlineLink,
 }: {
   episodes: Episode[]
   dimension: TimelineDimension
@@ -536,6 +573,8 @@ function IncidentFeed({
   bucketMs: number
   onHighlight: (value: string | null) => void
   scopeFor: (value: string | null) => Record<string, string>
+  headline?: Episode
+  headlineLink?: { href: string; label: string } | null
 }) {
   if (!episodes.length) {
     return (
@@ -582,6 +621,7 @@ function IncidentFeed({
               bucketMs={bucketMs}
               onHighlight={onHighlight}
               scopeFor={scopeFor}
+              explainedLink={episode === headline ? headlineLink : undefined}
             />
           </div>
         </li>
@@ -845,12 +885,11 @@ export function TransactionStory({
   // The incident's cost covers what the explanation covered: the page's filters (or its slice).
   const impact = explanation.data ? impactSummary(explanation.data, scopeLabel) : null
   // The feed tells the headline incident the way the headline does, once its cause is known.
-  const feedEpisodes =
-    computed && headline && whyText
-      ? computed.episodes.map((episode) =>
-          episode === headline ? { ...episode, primary: { ...episode.primary, title: whyText.title, detail: whyText.detail } } : episode,
-        )
-      : computed?.episodes ?? []
+  const feedHeadline =
+    headline && whyText ? { ...headline, primary: { ...headline.primary, title: whyText.title, detail: whyText.detail } } : headline
+  const feedEpisodes = computed?.episodes.map((episode) => (episode === headline ? feedHeadline! : episode)) ?? []
+  // The explanation covered the request's scope: pin the same attributes on its audit link.
+  const headlineLink = explanation.data ? explanationLink(explanation.data, scopeFor(null)) : null
   const windowLabel = formatWindowLabel(range, range === 'custom' ? window : undefined)
 
   return (
@@ -1000,6 +1039,8 @@ export function TransactionStory({
                 focus={computed.focusValue}
                 onHighlight={(value) => setFocus(value)}
                 scopeFor={scopeFor}
+                headline={feedHeadline}
+                headlineLink={headlineLink}
               />
             </CardBody>
           </Card>
