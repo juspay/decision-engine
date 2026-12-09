@@ -98,11 +98,7 @@ pub(crate) trait StoryQuery {
 }
 
 impl StoryScope<'_> {
-    /// The window's decisions and routed outcomes as rows to sum, in one pass: each has
-    /// `decided_at_ms`, the `columns` under their aliases, `approach`, `connector`,
-    /// `outcome_reason` and what it adds to the counts: `n_decided` (a payment decided),
-    /// `n_success` and `n_failure` (its routed outcome; -1 undoes a failure) and, with
-    /// `with_impact`, `amount` and `n_recovered` (a smart retry that succeeded).
+    /// The window's decisions and outcomes as rows to sum (`n_decided`, `n_success`, `n_failure`).
     pub(crate) fn payments(&self, columns: &[(&str, &str)], with_impact: bool) -> SqlFragment {
         let (start_ms, end_ms) = self.window;
         let mut filters = base_window_filters(start_ms, end_ms.saturating_add(OUTCOME_SLACK_MS));
@@ -184,8 +180,7 @@ impl StoryScope<'_> {
         filters
     }
 
-    /// The page's filters and SR dimension, on payments routed by success rate: a payment a rule
-    /// routed is not part of the story.
+    /// The page's filters and SR dimension, limited to payments routed by success rate.
     fn story_filters(&self) -> Vec<FilterClause> {
         let mut filters = analytics_dimension_filters(self.query);
         if let Some(sr_dimension) = self.sr_dimension {
@@ -476,8 +471,7 @@ impl TimelineDimensions {
         Self { dimensions, splits }
     }
 
-    /// The splits worth offering for a set of sampled values: connector always, and every other
-    /// attribute that takes more than one value (one value splits nothing; none means unused).
+    /// The splits worth offering: connector always, and every attribute with more than one value.
     fn splits_for(values: impl Fn(TimelineDimension) -> usize) -> Vec<TimelineDimension> {
         TimelineDimension::ALL
             .into_iter()
@@ -591,8 +585,7 @@ pub fn bucket_size_ms(start_ms: i64, end_ms: i64) -> i64 {
         .unwrap_or(24 * 60 * MINUTE_MS)
 }
 
-/// Rows of complete buckets only: past `limit` rows, the bucket the query stopped in and every
-/// later one are dropped, and that bucket's start is returned. Rows must be ordered by bucket.
+/// Drops the bucket cut off at `limit` and everything after it; returns that bucket's start.
 fn complete_buckets<T>(
     mut rows: Vec<T>,
     limit: u64,

@@ -78,9 +78,7 @@ struct UpdateGatewayScoreFailureDetail<'a> {
     status: &'a str,
 }
 
-/// The failure reason the merchant reported, as the outcome event's `error_code` /
-/// `error_message` columns. Analytics reads these columns instead of parsing `details`.
-/// The issuer's code stands in when the connector sent none.
+/// The reported failure reason as `error_code` / `error_message` columns (issuer code as fallback).
 fn outcome_error_columns(
     error_info: Option<&crate::feedback::types::GsmErrorInfo>,
 ) -> (Option<String>, Option<String>) {

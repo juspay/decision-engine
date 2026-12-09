@@ -252,8 +252,7 @@ impl Outcomes {
         self.failure += other.failure;
     }
 
-    /// The usual failure rate of payments with these baseline outcomes, shrunk toward `prior`
-    /// (their parent's rate) so thin history isn't judged on a handful of payments.
+    /// Baseline failure rate shrunk toward `prior`, so thin history isn't judged on a few payments.
     pub(crate) fn usual_fail_rate(self, prior: f64) -> f64 {
         (self.failure as f64 + PRIOR_OUTCOMES * prior) / (self.total() as f64 + PRIOR_OUTCOMES)
     }

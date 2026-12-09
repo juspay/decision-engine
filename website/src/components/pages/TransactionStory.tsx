@@ -485,10 +485,7 @@ function auditLink(
   return { href: `/audit?${params.toString()}`, label }
 }
 
-/**
- * The headline incident's "View payments" link once the explanation names its cause: the explained
- * slice's failures, counted the way the explanation counted them (after smart retries).
- */
+/** The headline incident's audit link: the explained slice's failures, with the explanation's count. */
 function explanationLink(
   explanation: AnalyticsIncidentExplanation,
   scope: Record<string, string>,

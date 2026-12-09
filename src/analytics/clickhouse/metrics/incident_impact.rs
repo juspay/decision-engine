@@ -133,8 +133,7 @@ fn usual_fail(rows: &[&ImpactRow], prior: f64) -> f64 {
     Outcomes { success, failure }.usual_fail_rate(prior)
 }
 
-/// Each group's cost per currency, largest first, against its baseline blended with the
-/// failure rate of all baseline rows.
+/// Each group's cost per currency, largest first, against its own blended baseline.
 fn impacts(rows: &[ImpactRow]) -> BTreeMap<String, Vec<ExplanationImpact>> {
     let baseline: Vec<&ImpactRow> = rows.iter().filter(|row| row.incident == 0).collect();
     let prior = {

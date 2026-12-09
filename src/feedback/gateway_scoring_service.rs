@@ -499,10 +499,7 @@ pub struct OutcomeStamp {
     pub reverses_failure: bool,
 }
 
-/// How an outcome counts, from the score lock it took: its kind, whether it took it, and whether
-/// the opposite kind's lock (same payment and connector) already existed. Counted by the lock and
-/// not the status, because a forced failure and a pending update past the latency threshold take
-/// the failure lock too, and a later outcome must see them as the failure they were scored as.
+/// How an outcome counts, from its score lock (not its status: forced failures count as failures).
 fn outcome_counts(
     kind: &GatewayScoringType,
     taken: bool,
@@ -862,8 +859,7 @@ pub async fn load_scoring_context(merchant_id: &str, payment_id: &str) -> Scorin
     ScoringContextRead { redis_key, context }
 }
 
-/// Scores the outcome unless an earlier update of its kind already did; returns the score lock's
-/// kind and whether this update took it.
+/// Scores the outcome once per lock kind; returns the lock's kind and whether this update took it.
 pub async fn check_and_update_gateway_score(
     txn_detail: TxnDetail,
     txn_card_info: TxnCardInfo,
@@ -1852,8 +1848,7 @@ mod outcome_count_tests {
     use super::outcome_counts;
     use crate::feedback::utils::GatewayScoringType;
 
-    /// The score lock an update takes, as `get_gateway_scoring_type` picks it. A forced failure and
-    /// a pending update past the latency threshold take the failure lock whatever their status.
+    /// The score lock an update takes, as `get_gateway_scoring_type` picks it.
     fn lock_kind(update: &str) -> GatewayScoringType {
         match update {
             "success" => GatewayScoringType::Reward,
@@ -1863,7 +1858,6 @@ mod outcome_count_tests {
     }
 
     /// (counted_as, reverses_failure) for a payment's updates on one connector, in arrival order.
-    /// Each lock is taken only the first time; the opposite lock is the other outcome's.
     fn replay(updates: &[&str]) -> Vec<(&'static str, bool)> {
         let (mut success_lock, mut failure_lock) = (false, false);
         updates
