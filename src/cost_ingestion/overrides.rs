@@ -13,8 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::service_configuration;
-
+use super::connector_records::{read_json, write_json, ConnectorRecords};
 use super::types::IngestError;
 
 /// A merchant-authored blended fee for one connector. `pct_bps` is the percentage rate in basis
@@ -73,13 +72,14 @@ pub struct ClusterOverride {
     pub updated_at: String,
 }
 
-fn override_name(merchant_id: &str, connector: &str) -> String {
-    format!("cost_fee_override::{merchant_id}::{connector}")
-}
-
-fn merchant_index_name(merchant_id: &str) -> String {
-    format!("cost_fee_override_index::{merchant_id}")
-}
+/// Where connector overrides and their indices are stored.
+pub(super) const FEE_OVERRIDES: ConnectorRecords = ConnectorRecords {
+    record: "cost_fee_override",
+    index: "cost_fee_override_index",
+    // Also lists merchants with only cluster overrides, so the periodic (all-merchant) serving
+    // refresh hydrates override-only merchants that never appear in ClickHouse.
+    merchants: "cost_fee_override_merchants",
+};
 
 /// Per-merchant cluster overrides live in one JSON array (capped small — the dashboard only exposes
 /// the top clusters), keyed by the cluster dims, so no per-cluster config key or index is needed.
@@ -87,85 +87,23 @@ fn cluster_overrides_name(merchant_id: &str) -> String {
     format!("cost_cluster_overrides::{merchant_id}")
 }
 
-/// Names the global list of merchants that currently have at least one override (connector *or*
-/// cluster). Lets the periodic (all-merchant) serving refresh hydrate override-only merchants that
-/// never appear in ClickHouse.
-const GLOBAL_INDEX_NAME: &str = "cost_fee_override_merchants";
-
-// ── generic JSON get/set over service_configuration ───────────────────────────────────────────
-
-async fn read_json<T: for<'de> Deserialize<'de>>(name: String) -> Result<Option<T>, IngestError> {
-    let stored = service_configuration::find_config_by_name(name)
-        .await
-        .map_err(|e| IngestError::Storage(e.to_string()))?;
-    match stored.and_then(|c| c.value) {
-        Some(v) => serde_json::from_str(&v)
-            .map(Some)
-            .map_err(|e| IngestError::Storage(e.to_string())),
-        None => Ok(None),
-    }
-}
-
-async fn write_json<T: Serialize>(name: String, value: &T) -> Result<(), IngestError> {
-    let serialized =
-        serde_json::to_string(value).map_err(|e| IngestError::Storage(e.to_string()))?;
-    service_configuration::upsert_config(name, Some(serialized))
-        .await
-        .map_err(|e| IngestError::Storage(e.to_string()))
-}
-
-// ── index maintenance ─────────────────────────────────────────────────────────────────────────
-
-async fn read_list(name: String) -> Result<Vec<String>, IngestError> {
-    Ok(read_json::<Vec<String>>(name).await?.unwrap_or_default())
-}
-
-/// Add `item` to the JSON string-list at `name` (idempotent).
-async fn index_add(name: String, item: &str) -> Result<(), IngestError> {
-    let mut list = read_list(name.clone()).await?;
-    if list.iter().any(|c| c == item) {
-        return Ok(());
-    }
-    list.push(item.to_string());
-    write_json(name, &list).await
-}
-
-/// Remove `item` from the JSON string-list at `name`; returns the remaining length.
-async fn index_remove(name: String, item: &str) -> Result<usize, IngestError> {
-    let mut list = read_list(name.clone()).await?;
-    list.retain(|c| c != item);
-    let remaining = list.len();
-    write_json(name, &list).await?;
-    Ok(remaining)
-}
-
-// ── public API ────────────────────────────────────────────────────────────────────────────────
-
 /// The connectors a merchant has overrides for (from its index).
 pub async fn list_connectors(
     merchant: &crate::auth::AuthorizedMerchant,
 ) -> Result<Vec<String>, IngestError> {
-    let merchant_id = merchant.as_str();
-    read_list(merchant_index_name(merchant_id)).await
+    FEE_OVERRIDES.connectors(merchant).await
 }
 
 /// All `(connector, override)` a merchant has configured.
 pub async fn list(
     merchant: &crate::auth::AuthorizedMerchant,
 ) -> Result<Vec<(String, FeeOverride)>, IngestError> {
-    let connectors = list_connectors(merchant).await?;
-    let mut out = Vec::with_capacity(connectors.len());
-    for connector in connectors {
-        if let Some(ov) = get(merchant, &connector).await? {
-            out.push((connector, ov));
-        }
-    }
-    Ok(out)
+    FEE_OVERRIDES.list(merchant).await
 }
 
 /// Merchants that currently have at least one override (global index).
 pub async fn list_merchants() -> Result<Vec<String>, IngestError> {
-    read_list(GLOBAL_INDEX_NAME.to_string()).await
+    FEE_OVERRIDES.merchants().await
 }
 
 /// The override for one `(merchant, connector)`, if set.
@@ -173,8 +111,7 @@ pub async fn get(
     merchant: &crate::auth::AuthorizedMerchant,
     connector: &str,
 ) -> Result<Option<FeeOverride>, IngestError> {
-    let merchant_id = merchant.as_str();
-    read_json::<FeeOverride>(override_name(merchant_id, connector)).await
+    FEE_OVERRIDES.get(merchant, connector).await
 }
 
 /// Upsert a merchant's blended-fee override for a connector, and record it in both indices.
@@ -183,11 +120,7 @@ pub async fn put(
     connector: &str,
     ov: &FeeOverride,
 ) -> Result<(), IngestError> {
-    let merchant_id = merchant.as_str();
-    write_json(override_name(merchant_id, connector), ov).await?;
-    index_add(merchant_index_name(merchant_id), connector).await?;
-    index_add(GLOBAL_INDEX_NAME.to_string(), merchant_id).await?;
-    Ok(())
+    FEE_OVERRIDES.put(merchant, connector, ov).await
 }
 
 /// Remove a merchant's override for a connector; drops the merchant from the global index once it
@@ -196,11 +129,7 @@ pub async fn delete(
     merchant: &crate::auth::AuthorizedMerchant,
     connector: &str,
 ) -> Result<(), IngestError> {
-    let merchant_id = merchant.as_str();
-    service_configuration::delete_config(override_name(merchant_id, connector))
-        .await
-        .map_err(|e| IngestError::Storage(e.to_string()))?;
-    index_remove(merchant_index_name(merchant_id), connector).await?;
+    FEE_OVERRIDES.delete(merchant, connector).await?;
     prune_global_index(merchant).await
 }
 
@@ -211,7 +140,7 @@ async fn prune_global_index(merchant: &crate::auth::AuthorizedMerchant) -> Resul
     let connectors = list_connectors(merchant).await?;
     let clusters = list_clusters(merchant).await?;
     if connectors.is_empty() && clusters.is_empty() {
-        index_remove(GLOBAL_INDEX_NAME.to_string(), merchant_id).await?;
+        FEE_OVERRIDES.remove_merchant(merchant_id).await?;
     }
     Ok(())
 }
@@ -240,7 +169,7 @@ pub async fn put_cluster(
     list.retain(|c| c.dims != ov.dims);
     list.push(ov.clone());
     write_json(cluster_overrides_name(merchant_id), &list).await?;
-    index_add(GLOBAL_INDEX_NAME.to_string(), merchant_id).await?;
+    FEE_OVERRIDES.add_merchant(merchant_id).await?;
     Ok(())
 }
 

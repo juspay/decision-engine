@@ -180,3 +180,44 @@ test.describe('Cost ingestion — column mapping (API)', () => {
     expect(second.status).toBe(204)
   })
 })
+
+test.describe('Cost ingestion — connector fee overrides (API)', () => {
+  test('an override is listed until it is deleted', async ({ api, merchant }) => {
+    const fees = `/merchant-account/${merchant.id}/connector-fees`
+    const override = (connector: string) =>
+      `/merchant-account/${merchant.id}/connectors/${connector}/fee-override`
+
+    const set = await api.raw('PUT', override('Stripe'), {
+      failOnStatusCode: false,
+      body: { pct_bps: 290, fixed: 0.3 },
+    })
+    expect(set.status).toBe(200)
+    // The connector is stored lowercase, whatever case the path used.
+    expect(set.body).toMatchObject({ merchant_id: merchant.id, connector: 'stripe', pct_bps: 290, fixed: 0.3 })
+
+    const listed = await api.raw('GET', fees, { failOnStatusCode: false })
+    expect(listed.status).toBe(200)
+    expect(listed.body).toHaveLength(1)
+    expect(listed.body[0]).toMatchObject({
+      connector: 'stripe',
+      override_pct_bps: 290,
+      override_fixed: 0.3,
+      effective_pct_bps: 290,
+      effective_fixed: 0.3,
+      source: 'override',
+    })
+
+    // A second write replaces the first rather than adding a row.
+    await api.raw('PUT', override('stripe'), { failOnStatusCode: false, body: { pct_bps: 250, fixed: 0.25 } })
+    const replaced = await api.raw('GET', fees, { failOnStatusCode: false })
+    expect(replaced.body).toHaveLength(1)
+    expect(replaced.body[0]).toMatchObject({ override_pct_bps: 250, override_fixed: 0.25 })
+
+    const deleted = await api.raw('DELETE', override('stripe'), { failOnStatusCode: false })
+    expect(deleted.status).toBe(204)
+
+    const after = await api.raw('GET', fees, { failOnStatusCode: false })
+    expect(after.status).toBe(200)
+    expect(after.body).toEqual([])
+  })
+})

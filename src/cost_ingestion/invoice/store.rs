@@ -12,8 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::cost_ingestion::connector_records::ConnectorRecords;
 use crate::cost_ingestion::types::IngestError;
-use crate::types::service_configuration;
 
 use super::types::{CostAddon, InvoiceSummary};
 
@@ -66,69 +66,19 @@ impl StoredAddon {
     }
 }
 
-fn addon_name(merchant_id: &str, connector: &str) -> String {
-    format!("cost_invoice_addon::{merchant_id}::{connector}")
-}
-
-fn merchant_index_name(merchant_id: &str) -> String {
-    format!("cost_invoice_addon_index::{merchant_id}")
-}
-
-/// Global list of merchants that have at least one invoice add-on, so the periodic (all-merchant)
-/// serving refresh can hydrate add-on-only merchants (ones with no ClickHouse cost data yet).
-const GLOBAL_INDEX_NAME: &str = "cost_invoice_addon_merchants";
-
-// ── generic JSON get/set over service_configuration (same pattern as overrides) ─────────────────
-
-async fn read_json<T: for<'de> Deserialize<'de>>(name: String) -> Result<Option<T>, IngestError> {
-    let stored = service_configuration::find_config_by_name(name)
-        .await
-        .map_err(|e| IngestError::Storage(e.to_string()))?;
-    match stored.and_then(|c| c.value) {
-        Some(v) => serde_json::from_str(&v)
-            .map(Some)
-            .map_err(|e| IngestError::Storage(e.to_string())),
-        None => Ok(None),
-    }
-}
-
-async fn write_json<T: Serialize>(name: String, value: &T) -> Result<(), IngestError> {
-    let serialized =
-        serde_json::to_string(value).map_err(|e| IngestError::Storage(e.to_string()))?;
-    service_configuration::upsert_config(name, Some(serialized))
-        .await
-        .map_err(|e| IngestError::Storage(e.to_string()))
-}
-
-async fn read_list(name: String) -> Result<Vec<String>, IngestError> {
-    Ok(read_json::<Vec<String>>(name).await?.unwrap_or_default())
-}
-
-async fn index_add(name: String, item: &str) -> Result<(), IngestError> {
-    let mut list = read_list(name.clone()).await?;
-    if list.iter().any(|c| c == item) {
-        return Ok(());
-    }
-    list.push(item.to_string());
-    write_json(name, &list).await
-}
-
-async fn index_remove(name: String, item: &str) -> Result<usize, IngestError> {
-    let mut list = read_list(name.clone()).await?;
-    list.retain(|c| c != item);
-    let remaining = list.len();
-    write_json(name, &list).await?;
-    Ok(remaining)
-}
-
-// ── public API ──────────────────────────────────────────────────────────────────────────────────
+/// Where invoice add-ons and their indices are stored. The merchant list lets the periodic
+/// (all-merchant) serving refresh hydrate add-on-only merchants (ones with no ClickHouse cost data yet).
+pub(crate) const INVOICE_ADDONS: ConnectorRecords = ConnectorRecords {
+    record: "cost_invoice_addon",
+    index: "cost_invoice_addon_index",
+    merchants: "cost_invoice_addon_merchants",
+};
 
 /// The connectors a merchant has an invoice add-on for.
 pub async fn list_connectors(
     merchant: &crate::auth::AuthorizedMerchant,
 ) -> Result<Vec<String>, IngestError> {
-    let merchant_id = merchant.as_str();
-    read_list(merchant_index_name(merchant_id)).await
+    INVOICE_ADDONS.connectors(merchant).await
 }
 
 /// The add-on for one `(merchant, connector)`, if set.
@@ -136,27 +86,19 @@ pub async fn get(
     merchant: &crate::auth::AuthorizedMerchant,
     connector: &str,
 ) -> Result<Option<StoredAddon>, IngestError> {
-    let merchant_id = merchant.as_str();
-    read_json::<StoredAddon>(addon_name(merchant_id, connector)).await
+    INVOICE_ADDONS.get(merchant, connector).await
 }
 
 /// All `(connector, add-on)` a merchant has.
 pub async fn list(
     merchant: &crate::auth::AuthorizedMerchant,
 ) -> Result<Vec<(String, StoredAddon)>, IngestError> {
-    let connectors = list_connectors(merchant).await?;
-    let mut out = Vec::with_capacity(connectors.len());
-    for connector in connectors {
-        if let Some(a) = get(merchant, &connector).await? {
-            out.push((connector, a));
-        }
-    }
-    Ok(out)
+    INVOICE_ADDONS.list(merchant).await
 }
 
 /// Merchants that currently have at least one invoice add-on (global index).
 pub async fn list_merchants() -> Result<Vec<String>, IngestError> {
-    read_list(GLOBAL_INDEX_NAME.to_string()).await
+    INVOICE_ADDONS.merchants().await
 }
 
 /// Upsert a merchant's invoice add-on for a connector, recording it in both indices.
@@ -165,12 +107,9 @@ pub async fn put(
     connector: &str,
     addon: &StoredAddon,
 ) -> Result<(), IngestError> {
-    let merchant_id = merchant.as_str();
-    let connector = connector.to_lowercase();
-    write_json(addon_name(merchant_id, &connector), addon).await?;
-    index_add(merchant_index_name(merchant_id), &connector).await?;
-    index_add(GLOBAL_INDEX_NAME.to_string(), merchant_id).await?;
-    Ok(())
+    INVOICE_ADDONS
+        .put(merchant, &connector.to_lowercase(), addon)
+        .await
 }
 
 /// Remove a merchant's add-on for a connector; drops it from the global index once none remain.
@@ -178,14 +117,11 @@ pub async fn delete(
     merchant: &crate::auth::AuthorizedMerchant,
     connector: &str,
 ) -> Result<(), IngestError> {
-    let merchant_id = merchant.as_str();
-    let connector = connector.to_lowercase();
-    service_configuration::delete_config(addon_name(merchant_id, &connector))
-        .await
-        .map_err(|e| IngestError::Storage(e.to_string()))?;
-    let remaining = index_remove(merchant_index_name(merchant_id), &connector).await?;
+    let remaining = INVOICE_ADDONS
+        .delete(merchant, &connector.to_lowercase())
+        .await?;
     if remaining == 0 {
-        index_remove(GLOBAL_INDEX_NAME.to_string(), merchant_id).await?;
+        INVOICE_ADDONS.remove_merchant(merchant.as_str()).await?;
     }
     Ok(())
 }

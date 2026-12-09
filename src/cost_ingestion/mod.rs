@@ -13,6 +13,7 @@ pub mod blended;
 pub mod card_network;
 pub mod ch_http;
 pub mod checkout_credentials;
+mod connector_records;
 pub mod connectors;
 pub mod coverage;
 pub mod creds;
