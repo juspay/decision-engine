@@ -19,6 +19,10 @@ pub enum CacheKind {
     MerchantAccount(String),
     CostModel(String),
     ServiceConfig(String),
+    /// A session logged out, by `jti`.
+    JwtRevoked(String),
+    /// Every session of a user ended, by user id.
+    SessionsRevoked(String),
     /// A merchant's active routing rules and experiments.
     RoutingAlgorithm(String),
 }
@@ -29,6 +33,8 @@ impl CacheKind {
             Self::MerchantAccount(_) => "merchant_account",
             Self::CostModel(_) => "cost_model",
             Self::ServiceConfig(_) => "service_config",
+            Self::JwtRevoked(_) => "jwt_revoked",
+            Self::SessionsRevoked(_) => "sessions_revoked",
             Self::RoutingAlgorithm(_) => "routing_algorithm",
         }
     }
@@ -248,13 +254,14 @@ fn flush(reason: FlushReason, clickhouse: &ClickHouseAnalyticsConfig) {
     logger::warn!(
         tag = "cache_invalidation",
         reason = reason.label(),
-        "Invalidations may have been missed; dropping cached service configs, merchant accounts and routing rules, and rebuilding cost models"
+        "Invalidations may have been missed; dropping cached service configs, merchant accounts, routing rules and live sessions, and rebuilding cost models"
     );
 
     crate::redis::cache::clear_service_config_memory();
     crate::types::merchant::merchant_account::clear_cached();
     crate::merchant_config_util::clear_cached_payment_flows();
     crate::euclid::handlers::routing_rules::clear_cached_routing_algorithms();
+    crate::routes::user_auth::clear_live_sessions();
 
     if COST_REBUILD_QUEUED.swap(true, Ordering::AcqRel) {
         return;
@@ -300,6 +307,9 @@ fn apply(kind: CacheKind, cache_config: &CacheConfig, clickhouse: &ClickHouseAna
         CacheKind::ServiceConfig(name) => {
             crate::redis::cache::evict_service_config_from_memory(cache_config, &name);
         }
+        CacheKind::JwtRevoked(jti) => crate::routes::user_auth::evict_live_session(&jti),
+        // The cache is keyed by jti, so a user's entries can't be picked out
+        CacheKind::SessionsRevoked(_) => crate::routes::user_auth::clear_live_sessions(),
         CacheKind::RoutingAlgorithm(merchant_id) => {
             crate::euclid::handlers::routing_rules::evict_cached_routing_algorithms(&merchant_id);
         }

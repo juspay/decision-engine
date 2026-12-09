@@ -6,14 +6,8 @@ use std::vec::Vec;
 // use db::eulermeshimpl::mesh_config;
 // use db::mesh::internal::*;
 use crate::app::get_tenant_app_state;
-use crate::storage::types::{BitBool, UserEligibilityInfo as DBUserEligibilityInfo};
-// use types::utils::dbconfig::get_euler_db_conf;
-// use eulerhs::language::MonadFlow;
-// use eulerhs::extra::combinators::to_domain_all;
-// use juspay::extra::parsing::{Parsed, Step, ParsingErrorType, lift_either, parse_field, project};
-// use sequelize::{Clause::{Is, And, Or}, Term::{Eq, In}};
-// use named::Named;
 use crate::error::ApiError;
+use crate::storage::types::{BitBool, UserEligibilityInfo as DBUserEligibilityInfo};
 use crate::types::payment_flow::PaymentFlow;
 
 use crate::storage::backend::schema::user_eligibility_info::dsl;
@@ -100,32 +94,6 @@ impl TryFrom<DBUserEligibilityInfo> for UserEligibilityInfo {
 }
 
 // #TOD implement db calls
-
-// pub async fn get_eligibility_info(
-//     identifiers: Vec<String>,
-//     identifier_name: IdentifierName,
-//     provider_name: String,
-//     flow_type: PaymentFlow,
-// ) -> Result<Vec<UserEligibilityInfo>, Box<dyn Error>> {
-//     let db_conf = get_euler_db_conf::<DB::UserEligibilityInfoT>().await?;
-//     let res = find_all_rows(
-//         db_conf,
-//         mesh_config(),
-//         vec![
-//             And(vec![
-//                 Is(DB::identifierValue, In(identifiers)),
-//                 Is(DB::identifierName, Eq(identifier_name_to_text(identifier_name))),
-//                 Is(DB::providerName, Eq(provider_name)),
-//                 Is(DB::flowType, Eq(flow_type_to_text(flow_type))),
-//                 Or(vec![
-//                     Is(DB::disabled, Eq(Some(false))),
-//                     Is(DB::disabled, Eq(None)),
-//                 ]),
-//             ]),
-//         ],
-//     ).await?;
-//     to_domain_all(res, parse_user_eligibility_info, "getEligibilityInfo", "getEligibilityInfo").await
-// }
 
 pub async fn get_eligibility_info(
     identifiers: Vec<String>,

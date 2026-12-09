@@ -241,10 +241,11 @@ pub struct UserAuthConfig {
     /// and a caller that omits them is a bug rather than an old build.
     #[serde(default)]
     pub require_explicit_permissions: bool,
-    /// How long (ms) a token found *not* revoked is trusted without re-reading `jwt_revoked:<jti>`
+    /// How long (ms) a token found *not* revoked is trusted without re-reading its revocation state
     /// from Redis, saving one round-trip per authenticated request. The cost is revocation latency:
-    /// a token revoked by `/auth/logout` stays usable for up to this long. Only the "not revoked"
-    /// answer is cached; a revoked token is refused and never re-admitted. `0` disables the cache.
+    /// a pod that misses the pub/sub eviction keeps a token revoked by `/auth/logout` or by a
+    /// password change or reset usable for up to this long. Only the "not revoked" answer is
+    /// cached; a revoked token is refused and never re-admitted. `0` disables the cache.
     #[serde(default)]
     pub jwt_revocation_cache_ttl_ms: u64,
     /// Two-factor authentication (TOTP) for dashboard password logins.

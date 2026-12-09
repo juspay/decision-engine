@@ -1,6 +1,13 @@
+use super::gw_scoring as GS;
+use super::multi_objective;
 use super::runner::get_gateway_priority;
+use super::runner::handle_fallback_logic;
+use super::types as T;
+use super::types::PriorityLogicFailure;
 use super::types::RankingAlgorithm;
 use super::types::UnifiedError;
+use super::utils as Utils;
+use super::volume_commitment;
 use crate::app::get_tenant_app_state;
 use crate::decider::network_decider;
 use crate::types::service_configuration::MerchantConfig;
@@ -12,17 +19,6 @@ use std::option::Option;
 use std::string::String;
 use std::time::Instant;
 use std::vec::Vec;
-// use eulerhs::prelude::*;
-// use eulerhs::language as L;
-// use eulerhs::framework as Framework;
-// use gatewaydecider::flow::*;
-use super::gw_scoring as GS;
-use super::multi_objective;
-use super::runner::handle_fallback_logic;
-use super::types as T;
-use super::types::PriorityLogicFailure;
-use super::utils as Utils;
-use super::volume_commitment;
 // use optics_core::{preview, review};
 use crate::decider::gatewaydecider::constants as C;
 use crate::feedback::constants::kvRedis;
@@ -636,11 +632,6 @@ pub async fn run_decider_flow(
                 uniqueFunctionalGateways
             );
 
-            // let currentGatewayScoreMap = GS::get_score_with_priority(
-            //     uniqueFunctionalGateways.clone(),
-            //     updatedPriorityLogicOutput.gws.clone(),
-            // );
-
             let functional_preferred_connector = preferred_connector_candidate
                 .filter(|preferred| uniqueFunctionalGateways.contains(preferred));
             if functional_preferred_connector.is_some() {
@@ -924,15 +915,6 @@ pub async fn run_decider_flow(
                         decidedGateway
                     );
 
-                    // addMetricsToStream(
-                    //     Some(decidedGateway.as_ref()),
-                    //     finalDeciderApproach.clone(),
-                    //     updatedPriorityLogicOutput.priorityLogicTag.clone(),
-                    //     &st,
-                    //     &deciderParams,
-                    //     &currentGatewayScoreMap
-                    // ).await?;
-
                     if let Some(ref priority_map) = gatewayPriorityMap {
                         logger::debug!(
                             action = "GATEWAY_PRIORITY_MAP",
@@ -1147,29 +1129,3 @@ pub(super) async fn filter_functional_gateways_with_enforcement(
         (enforcedGateways, plOp.clone())
     }
 }
-
-// fn makeFirstLetterSmall(s: &str) -> String {
-//     let mut chars = s.chars();
-//     match chars.next() {
-//         None => String::new(),
-//         Some(f) => f.to_lowercase().collect::<String>() + chars.as_str(),
-//     }
-// }
-
-// async fn addMetricsToStream(
-//     decidedGateway: Option<&Gateway>,
-//     finalDeciderApproach: T::RoutingApproach,
-//     mPriorityLogicTag: Option<String>,
-//     st: &T::DeciderState,
-//     deciderParams: &T::DeciderParams,
-//     currentGatewayScoreMap: &HashMap<Gateway, f64>
-// ) -> Result<(), Box<dyn std::error::Error>> {
-//     Utils::pushToStream(
-//         decidedGateway,
-//         finalDeciderApproach,
-//         mPriorityLogicTag,
-//         currentGatewayScoreMap,
-//         deciderParams,
-//         st
-//     ).await
-// }

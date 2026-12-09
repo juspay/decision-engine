@@ -1,14 +1,23 @@
 use crate::app::{get_tenant_app_state, TenantAppState};
+use crate::decider::gatewaydecider::utils::mask_secret_option;
 use crate::decider::network_decider;
 use crate::euclid::{ast::ValueType, types::RoutingRequest};
 use crate::redis::feature::RedisCompressionConfigCombined;
+use crate::types::card as ETCa;
 use crate::types::country::country_iso::CountryISO2;
 use crate::types::currency::Currency;
+use crate::types::merchant as ETM;
+use crate::types::merchant::id::MerchantId;
 use crate::types::money::internal as ETMo;
+use crate::types::order as ETO;
 use crate::types::order::udfs::UDFs;
+use crate::types::order_metadata_v2 as ETOMV2;
 use crate::types::payment_instrument::{InstrumentError, PaymentInstrument};
 use crate::types::transaction::id as ETId;
+use crate::types::txn_details::types as ETTD;
 use crate::types::txn_details::types::TxnObjectType;
+use crate::types::txn_offer_detail as ETTOD;
+use crate::types::txn_offer_info as ETTOI;
 use masking::{PeekInterface, Secret};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -19,21 +28,6 @@ use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
 use time::{OffsetDateTime, PrimitiveDateTime};
-// use eulerhs::prelude::*;
-// use eulerhs::language::MonadFlow;
-// use juspay::extra::secret::SecretContext;
-// use data::reflection::Given;
-// use data::time::{UTCTime, LocalTime};
-// use unsafe_coerce::unsafeCoerce;
-use crate::decider::gatewaydecider::utils::mask_secret_option;
-use crate::types::card as ETCa;
-use crate::types::merchant as ETM;
-use crate::types::merchant::id::MerchantId;
-use crate::types::order as ETO;
-use crate::types::order_metadata_v2 as ETOMV2;
-use crate::types::txn_details::types as ETTD;
-use crate::types::txn_offer_detail as ETTOD;
-use crate::types::txn_offer_info as ETTOI;
 // use utils::framework::capture as Capture;
 use crate::types::gateway_routing_input as ETGRI;
 // use eulerhs::language as L;
@@ -776,20 +770,6 @@ pub struct MetricsStreamKeyShard(String, i32);
 pub struct MetricsStreamKey(String);
 
 // # TODO - Implement RedisKey for MetricsStreamKeyShard
-// impl RC::RedisKey for MetricsStreamKeyShard {
-//     fn get_key(&self) -> String {
-//         let MetricsStreamKeyShard(txnUuid, shardNumber) = self;
-//         let slot = unsafe { std::mem::transmute::<_, u16>(L::key_to_slot(txnUuid.as_bytes())) };
-//         let shardStream = slot % (*shardNumber as u16);
-//         format!("routing_etl{{shard-{}}}", shardStream)
-//     }
-// }
-
-// impl RC::RedisKey for MetricsStreamKey {
-//     fn get_key(&self) -> String {
-//         self.0.clone()
-//     }
-// }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -968,17 +948,6 @@ pub struct ApiMerchantAccount {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiMerchantAccount
-// impl A::FromJSON for ApiMerchantAccount {
-//     fn parse_json(value: A::Value) -> Result<Self, A::Error> {
-//         A::generic_parse_json(A::default_options().field_label_modifier(|x| if x == "merchantZip" { "zip" } else { x }), value)
-//     }
-// }
-
-// impl A::ToJSON for ApiMerchantAccount {
-//     fn to_json(&self) -> A::Value {
-//         A::generic_to_json(A::default_options().field_label_modifier(|x| if x == "merchantZip" { "zip" } else { x }), self)
-//     }
-// }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiTxnDetail {
@@ -1033,31 +1002,6 @@ pub struct ApiTxnDetail {
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiTxnDetail
 
-// impl A::FromJSON for ApiTxnDetail {
-//     fn parse_json(value: A::Value) -> Result<Self, A::Error> {
-//         A::generic_parse_json(A::default_options().field_label_modifier(|x| if x == "txnType" { "type" } else { x }), value)
-//     }
-// }
-
-// impl A::ToJSON for ApiTxnDetail {
-//     fn to_json(&self) -> A::Value {
-//         A::generic_to_json(A::default_options().field_label_modifier(|x| if x == "txnType" { "type" } else { x }), self)
-//     }
-// }
-
-// impl Capture::Requireable for ApiTxnDetail {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiTxnDetail not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiOrderMetadataV2 {
     pub id: Option<String>,
@@ -1077,18 +1021,6 @@ pub struct ApiOrderMetadataV2 {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiOrderMetadataV2
-// impl Capture::Requireable for ApiOrderMetadataV2 {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiOrderMetadataV2 not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiTxnCardInfo {
@@ -1116,18 +1048,6 @@ pub struct ApiTxnCardInfo {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiTxnCardInfo
-// impl Capture::Requireable for ApiTxnCardInfo {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiTxnCardInfo not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
 
 /// The legacy decider request carries its merchant in three places; all of them must agree with
 /// the session.
@@ -1599,18 +1519,6 @@ pub struct ApiOrderReference {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiOrderReference
-// impl Capture::Requireable for ApiOrderReference {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiOrderReference not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SrV3InputConfig {

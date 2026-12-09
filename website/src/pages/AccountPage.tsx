@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Eye, EyeOff, KeyRound } from 'lucide-react'
 import { apiErrorMessage, apiFetch } from '../lib/api'
+import { useAuthStore } from '../store/authStore'
 import { Card, CardBody, CardHeader } from '../components/ui/Card'
 import { Button } from '../components/ui/Button'
 import { ErrorMessage } from '../components/ui/ErrorMessage'
@@ -25,6 +26,7 @@ export function AccountPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState(false)
+  const replaceToken = useAuthStore((s) => s.replaceToken)
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -38,10 +40,12 @@ export function AccountPage() {
 
     setLoading(true)
     try {
-      await apiFetch('/auth/change-password', {
+      // The change revokes every session, this one included, so keep the reissued token
+      const { token } = await apiFetch<{ token: string }>('/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
       })
+      replaceToken(token)
       setSuccess(true)
       setCurrentPassword('')
       setNewPassword('')

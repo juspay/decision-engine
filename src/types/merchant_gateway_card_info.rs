@@ -1,25 +1,13 @@
-use serde::{Deserialize, Serialize};
-// use db::euler_mesh_impl::mesh_config;
-// use db::mesh::internal;
-// use control::category::compose as compose; // Equivalent to Haskell's Control.Category ((>>>))
 use crate::app::get_tenant_app_state;
 use crate::generics::Repository;
 use crate::storage::types::{BitBool, MerchantGatewayCardInfo as DBMerchantGatewayCardInfo};
+use serde::{Deserialize, Serialize};
 // use types::utils::dbconfig::get_euler_db_conf;
+use crate::storage::backend::schema::merchant_gateway_card_info::dsl;
 use crate::types::gateway_card_info::{to_gci_pid, GciPId};
 use crate::types::merchant::id::{to_merchant_pid, MerchantPId};
 use crate::types::merchant::merchant_gateway_account::{to_merchant_gw_acc_id, MerchantGwAccId};
 use crate::types::money::internal::Money;
-// use juspay::extra::parsing::{Parsed, Step, around, lift_pure, mandated, non_negative, parse_field, project};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
-// use ghc::generics::Generic;
-// use ghc::typelits::KnownSymbol;
-// use named::named_macro as named; // Equivalent to Haskell's Named (!)
-// use prelude::*;
-// use sequelize::{Clause, Term};
-// use test::quickcheck::Arbitrary;
-use crate::storage::backend::schema::merchant_gateway_card_info::dsl;
 use diesel::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,34 +74,3 @@ pub async fn find_all_mgcis_by_macc_and_gci_p_id(
 }
 
 // #TOD implement db calls
-
-// pub async fn find_all_mgcis_by_macc_and_gci_p_id_db(
-//     m_pid: MerchantPId,
-//     gci_ids: Vec<GciPId>,
-// ) -> Result<Vec<DB::MerchantGatewayCardInfo>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::MerchantGatewayCardInfoT>().await?;
-//     let gci_ids: Vec<i64> = gci_ids.iter().map(|gci| gci.unGciPId).collect();
-//     find_all_rows(
-//         db_conf,
-//         mesh_config,
-//         vec![Clause::And(vec![
-//             Clause::Is(DB::gatewayCardInfoId, Term::In(gci_ids)),
-//             Clause::Is(DB::merchantAccountId, Term::Eq(m_pid.unMerchantPId)),
-//             Clause::Is(DB::disabled, Term::Eq(false)),
-//         ])],
-//     )
-//     .await
-// }
-
-// pub async fn find_all_mgcis_by_macc_and_gci_p_id(
-//     m_pid: MerchantPId,
-//     gci_ids: Vec<GciPId>,
-// ) -> Vec<MerchantGatewayCardInfo> {
-//     let res = find_all_mgcis_by_macc_and_gci_p_id_db(m_pid, gci_ids).await?;
-//     to_domain_all(
-//         res,
-//         parse_merchant_gateway_card_info,
-//         named!(function_name = "findAllByJuspayBankCodeById"),
-//         named!(parser_name = "parseMerchantGatewayCardInfo"),
-//     )
-// }

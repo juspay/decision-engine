@@ -186,6 +186,17 @@ test.describe('Change password (API)', () => {
     })
     expect(changed.status).toBe(200)
 
+    // The token the change was made with is revoked, and the reissued one works
+    const oldToken = api.token
+    api.token = changed.body.token
+    const staleSession = await api.raw('GET', '/auth/me', {
+      failOnStatusCode: false,
+      headers: { Authorization: `Bearer ${oldToken}` },
+    })
+    expect(staleSession.status).toBe(401)
+    const freshSession = await api.raw('GET', '/auth/me', { failOnStatusCode: false })
+    expect(freshSession.status).toBe(200)
+
     const withNew = await api.raw('POST', '/auth/login', {
       failOnStatusCode: false,
       body: { email, password: newPassword },

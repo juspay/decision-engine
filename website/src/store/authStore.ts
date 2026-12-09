@@ -84,6 +84,8 @@ interface AuthStore {
   hasHydrated: boolean
   setAuth: (token: string, user: AuthUser, merchants?: MerchantInfo[]) => void
   updateMerchant: (token: string, merchantId: string, merchants: MerchantInfo[]) => void
+  /** Swap in a reissued token for the same session, as after a password change. */
+  replaceToken: (token: string) => void
   clearAuth: () => void
   setHasHydrated: (hasHydrated: boolean) => void
 }
@@ -136,6 +138,11 @@ export const useAuthStore = create<AuthStore>()(
           merchants,
           user: state.user ? { ...state.user, merchantId } : null,
         }))
+      },
+      replaceToken: (token) => {
+        const tokenClockSkew = skewFor(token, get())
+        tokenRef.set(token, tokenClockSkew)
+        set({ token, tokenClockSkew })
       },
       clearAuth: () => {
         tokenRef.set(null)

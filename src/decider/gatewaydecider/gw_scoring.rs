@@ -47,13 +47,9 @@ use crate::types::merchant as ETM;
 use crate::types::txn_details::types as ETTD;
 // use configs::env_vars as ENV;
 // use utils::redis as Redis;
-use crate::redis::cache::{self as RService, findByNameFromRedis};
-// use utils::config::merchant_config as MerchantConfig;
-// use utils::api_tag::*;
-// use utils::wai::middleware::options as Options;
-// use eulerhs::art::v2::types::ArtRecordable;
 use crate::decider::gatewaydecider::constants as C;
 use crate::decider::gatewaydecider::utils as Utils;
+use crate::redis::cache::{self as RService, findByNameFromRedis};
 use crate::redis::mem_cache::{mem_cache_config, TypedCache};
 use crate::types::bank_code as ETJ;
 use crate::types::gateway_outage::{self as ETGO, GatewayOutage};
@@ -64,19 +60,6 @@ use once_cell::sync::Lazy;
 // max_size = 1 because there is exactly one shared outage list per process.
 static GW_OUTAGE_CACHE: Lazy<TypedCache<Vec<GatewayOutage>>> =
     Lazy::new(|| TypedCache::new(mem_cache_config().gw_outage_ttl_ms, 1));
-// use juspay::extra::secret::unsafe_extract_secret;
-// use juspay::extra::list as EList;
-// use juspay::extra::env as Env;
-// use servant::client as Client;
-// use eulerhs::types as T;
-// use eulerhs::api_helpers as T;
-// use eulerhs::language as L;
-// use eulerhs::tenant_redis_layer as RC;
-// use data_random::rvar::run_rvar;
-// use data_random::distribution::binomial::binomial;
-// use data_random::distribution::beta::beta;
-// use system_random::stateful::{init_std_gen, new_io_gen_m, IOGenM};
-// use system_random::internal::StdGen;
 use super::types::{
     transform_gateway_wise_success_rate_based_routing, DebugScoringEntry,
     DeciderGatewayWiseSuccessRateBasedRoutingInput, Dimension, DownTime, GatewayRedisKeyMap,
@@ -429,12 +412,6 @@ pub async fn scoring_flow(
                             Utils::get_m_id(merchant.merchantId.clone()),
                             "kv_redis".to_string(),
                         );
-
-                        // Utils::add_txn_to_hash_map_if_debug_mode(
-                        //     is_debug_mode_enabled,
-                        //     Utils::get_m_id(&merchant.merchant_id),
-                        //     txn_detail.clone(),
-                        // );
                     }
 
                     true
@@ -490,9 +467,6 @@ pub async fn scoring_flow(
                 txn_detail.txnId.clone(),
                 toListOfGatewayScore(gateway_score.clone())
             );
-            // update_score_for_issuer(decider_flow);
-            // update_score_for_isin(decider_flow);
-            // update_score_for_card_brand(decider_flow);
         } else {
             logger::debug!(
                 tag = "scoringFlow",
@@ -1208,22 +1182,7 @@ pub async fn update_score_for_outage(decider_flow: &mut DeciderFlow<'_>) -> Gate
     return_sm_with_log(decider_flow, DeciderScoringName::UpdateScoreForOutage, true)
 }
 
-// checkScheduledOutage :: ETTD.TxnDetail -> TxnCardInfo -> ETM.MerchantId -> Maybe ETJ.JuspayBankCode -> ETGO.GatewayOutage -> Bool
-// checkScheduledOutage txnDetail txnCardInfo merchantId juspayBankCode scheduledOutage =
-//   (scheduleEqualTo (==) (Just merchantId) scheduledOutage.merchantId)
-//   && (if (txnCardInfo.paymentMethod == UPI)
-//         then (scheduleEqualTo (==) txnDetail.sourceObject scheduledOutage.paymentMethod)
-//         else scheduleEqualTo (==)  (Just txnCardInfo.paymentMethod) scheduledOutage.paymentMethod)
-//   && (scheduleEqualTo (==) (Just txnCardInfo.paymentMethodType) scheduledOutage.paymentMethodType)
-//   && (scheduleEqualTo (\jbc outageBank -> jbc.bankCode == outageBank || jbc.bankName == outageBank ) juspayBankCode  scheduledOutage.bank)
-//   && (checkScheduledOutageMetadata txnDetail txnCardInfo scheduledOutage.metadata)
-
 //convert the above haskell code to rust code
-
-// scheduleEqualTo :: (a -> b -> Bool) -> Maybe a -> Maybe b -> Bool
-// scheduleEqualTo _   _            Nothing               = True
-// scheduleEqualTo _   Nothing      (Just _)              = False
-// scheduleEqualTo cmp (Just input) (Just scheduleOutage) = cmp input scheduleOutage
 
 fn schedule_equal_to<F, A, B>(cmp: F, input: Option<A>, schedule_outage: Option<B>) -> bool
 where
@@ -1280,31 +1239,6 @@ fn check_scheduled_outage(
     )
 }
 
-// checkScheduledOutageMetadata :: ETTD.TxnDetail -> TxnCardInfo -> Maybe ETGO.ScheduledOutageMetadata -> Bool
-//     checkScheduledOutageMetadata _         _           Nothing                        = True
-//     checkScheduledOutageMetadata txnDetail txnCardInfo (Just scheduledOutageMetadata) =
-//       (scheduleEqualTo (==) (Just txnDetail.txnObjectType) scheduledOutageMetadata.txnObjectType)
-//       && (scheduleEqualTo (==) txnDetail.sourceObject scheduledOutageMetadata.sourceObject)
-//       && (scheduleEqualTo (==) Nothing scheduledOutageMetadata.flowType)
-//       && (case txnCardInfo.paymentMethodType of
-//         ETP.Card -> scheduleEqualTo (==) txnCardInfo.cardType scheduledOutageMetadata.cardType
-//         ETP.UPI  -> maybe False (\paymentSource -> bool
-//                   (scheduleEqualTo (==) (Just paymentSource) scheduledOutageMetadata.app)
-//                   (scheduleEqualTo (==) (Just paymentSource) scheduledOutageMetadata.handle)
-//                   (T.any (== '@') paymentSource)) txnCardInfo.paymentSource
-//         _    -> True)
-//     getScheduledOutage scheduledOutageValidationDuration = do
-//           currentTime <- getCurrentTimeUTC
-//           scheduledOutages <- ETGO.getPotentialGwOutages currentTime
-//           let validatedOutages = filter (validateScheduledOutage scheduledOutageValidationDuration) scheduledOutages
-// if validated_outages.len() != scheduled_outages.len() {
-//     logger::debug!(
-//         tag = "scheduled Outages filtered",
-//         "Validated outages: {}, Scheduled outages: {}",
-//         validated_outages.len(),
-//         scheduled_outages.len()
-//     );
-// }
 //           pure validatedOutages
 // convert the above haskell code to rust code
 
@@ -2097,23 +2031,8 @@ async fn get_elimination_v2_threshold(
         &merchant_acc.gatewaySuccessRateBasedDeciderInput.clone(),
     );
 
-    // let sr1_th_weight_env = Env::JuspayEnv {
-    //     key: C::THRESHOLD_WEIGHT_SR1,
-    //     action_left: Env::mk_default_env_action(0.29),
-    //     decrypt_func: Box::new(|x| async { x }),
-    //     log_when_throw_exception: None,
-    // };
-    // let sr1_th_weight = Env::lookup_env(sr1_th_weight_env).await;
     let sr1_th_weight = 0.29;
     let sr2_th_weight = 0.71;
-
-    // let sr2_th_weight_env = Env::JuspayEnv {
-    //     key: C::THRESHOLD_WEIGHT_SR2,
-    //     action_left: Env::mk_default_env_action(0.71),
-    //     decrypt_func: Box::new(|x| async { x }),
-    //     log_when_throw_exception: None,
-    // };
-    // let sr2_th_weight = Env::lookup_env(sr2_th_weight_env).await;
 
     let Some(inputs) = get_sr1_and_sr2_and_n(
         m_gateway_success_rate_merchant_input,
@@ -2485,26 +2404,6 @@ pub async fn get_success_rate_routing_inputs(
     (redis_input, decoded_input)
 }
 
-// pub async fn evaluate_and_trigger_reset(
-//     gateway_wise_success_rate_inputs: Vec<GatewayWiseSuccessRateBasedRoutingInput>,
-// ) -> DeciderFlow<()> {
-//     let txn_detail = DeciderFlow::get_txn_detail().await;
-//     let reset_gateway_list = evaluate_reset_gateway_score(&gateway_wise_success_rate_inputs, &txn_detail).await;
-
-//     if M::is_feature_enabled(
-//         C::GW_RESET_SCORE_ENABLED,
-//         &Utils::get_m_id(&txn_detail.merchant_id),
-//         Config::KV_REDIS,
-//     ).await {
-//         trigger_reset_gateway_score(
-//             &gateway_wise_success_rate_inputs,
-//             &txn_detail,
-//             reset_gateway_list,
-//             true,
-//         ).await;
-//     }
-// }
-
 pub async fn update_gateway_score_based_on_success_rate(
     decider_flow: &mut DeciderFlow<'_>,
     is_sr_metric_enabled: bool,
@@ -2788,43 +2687,6 @@ pub async fn update_gateway_score_based_on_success_rate(
                 logger::debug!("MetricData-MERCHANT_PMT_PM: {:?}", old_sr_metric_log_data);
 
                 let new_gateway_score = get_gwsm(decider_flow);
-                // let merchant_enabled_for_unification = Redis::is_feature_enabled(
-                //     C::merchants_enabled_for_score_keys_unification(),
-                //     Utils::get_m_id(&txn_detail.merchant_id),
-                //     Config::kv_redis(),
-                // );
-
-                // let (new_gateway_score, reset_gateway_level_list, gateway_level_sr_elimination) =
-                //     if merchant_enabled_for_unification {
-                //         (new_gateway_score.clone(), vec![], false);
-                // } else {
-                //     update_gateway_score_based_on_gateway_level_scores(
-                //         &gateway_success_rate_inputs,
-                //         new_gateway_score.clone(),
-                //         is_reset_score_enabled_for_merchant,
-                //     )
-                // };
-
-                // if !reset_gateway_level_list.is_empty() {
-                //     modify(|ctx| {
-                //         ctx.reset_gateway_list = DL::nub(
-                //             ctx.reset_gateway_list
-                //                 .clone()
-                //                 .into_iter()
-                //                 .chain(reset_gateway_level_list.into_iter())
-                //                 .collect(),
-                //         );
-                //     });
-                // }
-
-                // let sr_based_elimination_approach_info = if gateway_level_sr_elimination {
-                //     vec!["GATEWAY".to_string()]
-                //         .into_iter()
-                //         .chain(sr_based_elimination_approach_info.into_iter())
-                //         .collect()
-                // } else {
-                //     sr_based_elim ination_approach_info
-                // };
 
                 let reset_gw_list = decider_flow.writer.resetGatewayList.clone();
                 if !reset_gw_list.is_empty() {
@@ -3340,10 +3202,6 @@ pub async fn reset_gateway_score(
     }
     Ok(())
 }
-
-// fn reset_gw_score_call(param1: Option<Text>, param2: Option<Text>, params: ResetCallParams) -> T::EulerClient<A::Value> {
-//     T::client::<ResetGWScoreAPI>(param1, param2, params)
-// }
 
 pub fn route_random_traffic(
     decider_flow: &mut DeciderFlow<'_>,

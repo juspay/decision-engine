@@ -141,10 +141,11 @@ Each pod keeps merchant accounts, cost models, and active routing rules and expe
 | Cost models refitted (report upload or delete, ingest worker, invoice, connector-fee override) | Rebuild that merchant's models from ClickHouse |
 | Service config written (for example `/rule/*` SR config, `/config-sr-dimension`, merchant feature toggles, `/gateway-score/reset`, SR auto-calibration) | Drop their in-memory copy, so the next read takes the new value from Redis |
 | Routing rule or experiment activated, deactivated, updated or deleted, or an A/B variant or experiment stopped | Drop their copies of that merchant's active rules and experiments |
+| Session logged out, or a user's password changed or reset (only when `jwt_revocation_cache_ttl_ms` is above `0`) | Drop that session, or every cached session, from the live-session cache |
 
 Publishing is best effort. If Redis is unavailable, the write still succeeds and the other pods fall back to the existing TTLs (`service_config_ttl` for accounts and service configs, the 5-minute cost-model refresh, 30 seconds for routing rules). Deployments that share a Redis but must stay separate (for example, two environments) should each set their own `invalidation_channel`.
 
-Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs, merchant accounts and routing rules and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
+Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs, merchant accounts, routing rules and live sessions and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
 
 The metric `cache_invalidations_total{kind, outcome}` counts published, failed and applied invalidations, and flushes (`kind="all"`, `outcome` `flushed_after_reconnect` or `flushed_after_lag`).
 
@@ -291,12 +292,14 @@ jwt_revocation_cache_ttl_ms = 0
 Use a strong, random `jwt_secret` — 32+ characters recommended. Set `email_verification_enabled = true` if you've wired an email provider.
 
 `jwt_revocation_cache_ttl_ms` caches "this token is not revoked" in memory, so authenticated
-requests skip the JWT denylist read in Redis for that many milliseconds. The cost is that
-**a logged-out session keeps working until the window expires**. Only the confirmed
-"not revoked" answer is cached — a denylisted token is refused. When the denylist cannot be
-read, a session not already in the cache is refused with `503` until Redis answers again, so an
-outage can't revive a revoked session. Token expiry (`exp`) is unaffected.
-`0` (the default) reads Redis on every request; `1000` bounds revocation to a second.
+requests skip the revocation reads in Redis for that many milliseconds. A logout, password change
+or password reset drops the affected sessions from every pod's cache over `invalidation_channel`.
+That message is best effort, so **a pod that misses it keeps a revoked session working until the
+window expires**. Only the confirmed "not revoked" answer is cached — a revoked token is refused.
+When the revocation state cannot be read, a session not already in the cache is refused with
+`503` until Redis answers again, so an outage can't revive a revoked session. Token expiry
+(`exp`) is unaffected. `0` (the default) reads Redis on every request; `1000` bounds revocation
+to a second.
 
 ### Two-factor authentication
 

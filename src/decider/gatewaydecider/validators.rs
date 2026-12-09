@@ -1,29 +1,3 @@
-// use eulerhs::prelude::*;
-// use control::category::Category;
-// use data::aeson::encode_pretty::encodePretty;
-// use types::currency::textToCurr;
-// use types::money::fromDouble;
-// use ghc::typelits::KnownSymbol;
-// use optics::core::preview;
-// use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, defaulting, liftEither, liftPure, mandated, nonEmptyText, nonNegative, parseField, project, secret};
-// use data::byte_string::lazy as BSL;
-// use data::int_map::strict as IM;
-// use data::text as T;
-// use data::text::encoding as TE;
-// use gatewaydecider::types as T;
-// use types::card as ETCa;
-// use types::customer as ETC;
-// use types::gateway as ETG;
-// use types::mandate as ETMa;
-// use types::merchant as ETM;
-// use types::order as ETO;
-// use types::order_address as ETOA;
-// use types::order_metadata_v2 as ETOMV2;
-// use types::payment as ETP;
-// use types::txn_detail as ETTD;
-// use type::reflection as TR;
-// use types::account as RI;
-// use types::locker as LI;
 use super::types as T;
 use crate::error;
 use crate::types::card::card_type as Ca;
@@ -80,31 +54,6 @@ pub fn parse_from_api_order_reference(apiType: T::ApiOrderReference) -> Option<E
     })
 }
 
-// pub fn parseFromApiOrderReference(apiType: T::ApiOrderReference) -> Parsed<ETO::Order> {
-//     ETO::Order {
-//         id: go(project("id").and_then(mandated).and_then(parseString::<_, i64>()).and_then(liftPure(ETO::OrderPrimId))),
-//         amount: go(project("amount").and_then(mandated).and_then(liftPure(fromDouble))),
-//         currency: go(project("currency").and_then(mandated).and_then(textToCurr)),
-//         dateCreated: go(project("dateCreated")),
-//         merchantId: go(project("merchantId").and_then(mandated).and_then(ETM::toMerchantId)),
-//         orderId: go(project("orderId").and_then(mandated).and_then(ETO::toOrderId)),
-//         status: go(project("status").and_then(ETO::textToOrderStatus)),
-//         customerId: go(project("customerId").and_then(liftPure(|x| x.and_then(preview(ETC::customerIdText))))),
-//         description: go(project("description")),
-//         udfs: parseUDFs(),
-//         preferredGateway: go(project("preferredGateway").and_then(around(ETG::textToGateway))),
-//         productId: go(project("productId").and_then(around(ETO::toProductId))),
-//         orderType: parseOrderType(),
-//         internalMetadata: go(project("internalMetadata")),
-//         metadata: go(project("metadata")),
-//     }
-// }
-
-// fn go<'a, field, b>(step: Step<'a, field, T::ApiOrderReference, b>) -> Parsed<b>
-// where
-//     field: KnownSymbol,
-// {
-//     parseField(apiType, step)
 impl FromIterator<(i32, String)> for UDFs {
     fn from_iter<T: IntoIterator<Item = (i32, String)>>(iter: T) -> Self {
         let mut udfs = Self(HashMap::new());
@@ -138,39 +87,6 @@ fn udfLine(api_type: &T::ApiOrderReference) -> Vec<Option<String>> {
         api_type.udf10.clone(),
     ]
 }
-
-// fn udfLine() -> Vec<Parsed<Option<T::Text>>> {
-//     vec![
-//         go(project("udf1")),
-//         go(project("udf2")),
-//         go(project("udf3")),
-//         go(project("udf4")),
-//         go(project("udf5")),
-//         go(project("udf6")),
-//         go(project("udf7")),
-//         go(project("udf8")),
-//         go(project("udf9")),
-//         go(project("udf10")),
-//     ]
-// }
-
-// fn projectOT() -> Parsed<Option<ETO::OrderType>> {
-//     go(project("orderType").and_then(around(ETO::textToOrderType)))
-// }
-
-// fn projectMF() -> Parsed<ETMa::MandateFeature> {
-//     go(project("mandateFeature").and_then(around(ETMa::textToMandateFeature)).and_then(defaulting(ETMa::Disabled)))
-// }
-
-// fn determineOT(orderType: Option<ETO::OrderType>, mandateFeature: ETMa::MandateFeature) -> ETO::OrderType {
-//     match orderType {
-//         Some(ot) => ot,
-//         None => match mandateFeature {
-//             ETMa::Required => ETO::MandateRegister,
-//             _ => ETO::OrderPayment,
-//         },
-//     }
-// }
 
 fn convert_metadata_to_string(metadata: Option<HashMap<String, AValue>>) -> Option<String> {
     metadata.map(|map| {
@@ -266,9 +182,6 @@ pub fn parse_from_api_txn_card_info(apiType: T::ApiTxnCardInfo) -> Option<ETCa::
         channel: None,
         // cardLastFourDigits: apiType.cardLastFourDigits,
         nameOnCard: apiType.nameOnCard.map(Secret::new),
-        // cardFingerprint: apiType.cardFingerprint,
-        // cardReferenceId: apiType.cardReferenceId,
-        // txnDetailId: apiType.txnDetailId.and_then(|id_str| id_str.parse::<i64>().ok()).map(ETTD::to_txn_detail_id)?,
         dateCreated: apiType.dateCreated?,
         // The legacy API sends the legacy transaction fields.
         instrument: crate::types::payment_instrument::PaymentInstrument::from_legacy_txn(

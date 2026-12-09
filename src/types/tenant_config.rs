@@ -5,30 +5,18 @@ use crate::error::ApiError;
 use crate::generics::Repository;
 // use eulerhs::language::MonadFlow;
 use crate::app::get_tenant_app_state;
-use crate::storage::types::TenantConfig as DBTenantConfig;
-// use types::utils::dbconfig::get_euler_db_conf;
-// use eulerhs::extra::combinators::to_domain_all;
-// use juspay::extra::parsing::{Parsed, Step, parse_field, around, project};
-// use sequelize::{Clause::Is, Term::{Eq, In}};
-// use ghc::generics::Generic;
-// use ghc::typelits::KnownSymbol;
-// use named::*;
 use crate::storage::backend::schema::tenant_config::dsl;
-use diesel::*;
-use std::option::Option;
-use std::string::String;
-use std::vec::Vec;
-// use test::quickcheck::{Arbitrary, arbitrary};
-// use test::quickcheck::arbitrary::generic::generic_arbitrary;
-// use control::category::*;
-// use types::tenant::tenantconfig::*;
-// use crate::types::tenant;
+use crate::storage::types::TenantConfig as DBTenantConfig;
 use crate::types::country::country_iso::{text_db_to_country_iso, CountryISO};
 use crate::types::tenant::tenant_config::{
     text_to_config_status, text_to_config_type, text_to_filter_dimension, text_to_module_name,
     text_to_tenant_config_id, ConfigStatus, ConfigType, FilterDimension, ModuleName,
     TenantConfigId,
 };
+use diesel::*;
+use std::option::Option;
+use std::string::String;
+use std::vec::Vec;
 
 use super::country::country_iso::country_iso_to_text;
 use super::tenant::tenant_config::{
@@ -91,34 +79,6 @@ impl TryFrom<DBTenantConfig> for TenantConfig {
 }
 
 // #TOD implement db calls (only 1st function is needed)
-
-// pub async fn get_tenant_config_by_tenant_id_and_module_name_and_module_key_and_type(
-//     t_id: String,
-//     m_name: ModuleName,
-//     m_key: String,
-//     config_type: ConfigType,
-// ) -> Option<TenantConfig> {
-//     let db_conf = get_euler_db_conf::<DB::TenantConfigT>().await;
-//     let res = find_one_row(
-//         db_conf,
-//         mesh_config,
-//         vec![
-//             Is(DB::tenant_account_id, Eq(t_id)),
-//             Is(DB::module_name, Eq(module_name_to_text(m_name))),
-//             Is(DB::module_key, Eq(m_key)),
-//             Is(DB::_type, Eq(config_type_to_text(config_type))),
-//             Is(DB::status, Eq(config_status_to_text(ConfigStatus::ACTIVE))),
-//         ],
-//     )
-//     .await;
-//     to_domain_all(
-//         res,
-//         parse_tenant_config,
-//         named!("#function_name", "getTenantConfigByTenantIdAndModuleNameAndModuleKeyAndType"),
-//         named!("#parser_name", "parseTenantConfig"),
-//     )
-//     .await
-// }
 
 pub async fn get_arr_active_tenant_config_by_tenant_id_module_name_module_key_and_arr_type(
     t_id: String,
