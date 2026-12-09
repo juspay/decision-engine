@@ -656,10 +656,6 @@ fn admin_routes() -> axum::Router<Arc<GlobalAppState>> {
             metered!(post, routes::hierarchy::reconcile_hierarchy),
         )
         .route(
-            "/admin/profiles/:profile_id/connectors",
-            metered!(post, routes::profile_connectors::replace_profile_connectors),
-        )
-        .route(
             "/admin/hierarchy/sync",
             metered!(post, routes::hierarchy::sync_hierarchy),
         )

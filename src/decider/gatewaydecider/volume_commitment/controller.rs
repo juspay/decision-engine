@@ -24,6 +24,28 @@ pub fn interval_secs(inputs: &CommitmentInputs, _config: &VolumeCommitmentConfig
     }
 }
 
+/// How long a `test_minutes` contract stays on the schedule after it was activated or last
+/// edited. A test cycle forecasts every few seconds and repeats until deactivated; past this the
+/// scheduler leaves it alone and its plan goes stale, so steering stops. Activating or editing the
+/// contract again restamps its anchor and gives it another day.
+pub const TEST_CYCLE_LIFETIME_SECS: i64 = 24 * 60 * 60;
+
+/// Whether the scheduler forecasts this merchant. A calendar contract always; a `test_minutes`
+/// one only while the deployment allows test cycles and within `TEST_CYCLE_LIFETIME_SECS` of its
+/// anchor.
+pub fn is_scheduled(
+    inputs: &CommitmentInputs,
+    config: &VolumeCommitmentConfig,
+    now_epoch_ms: i64,
+) -> bool {
+    if !inputs.is_test_cycle() {
+        return true;
+    }
+    config.allow_test_cycles
+        && now_epoch_ms.saturating_sub(inputs.contract_anchor_ms)
+            < TEST_CYCLE_LIFETIME_SECS.saturating_mul(1000)
+}
+
 /// How long the scheduler waits when no merchant ran at all — a plain sleep with no contract day
 /// to be a share of, so it stays the deployment's own figure.
 pub fn default_interval_secs(config: &VolumeCommitmentConfig) -> u64 {
@@ -130,18 +152,12 @@ pub async fn build_plan(
     inputs: &CommitmentInputs,
 ) -> Result<SteeringPlan, VolumeError> {
     let (plan, measured) = compute_plan(deps, inputs).await?;
+    let previous = deps.state.load_plan(&inputs.merchant_id).await;
     // Which of the drops this forecast ordered, as against the ones it merely carried forward.
-    let carried_over = deps
-        .state
-        .load_plan(&inputs.merchant_id)
-        .await
+    let carried_over: Vec<String> = previous
+        .as_ref()
         .filter(|prev| prev.run_id == plan.run_id)
-        .map(|prev| {
-            prev.dropped
-                .into_iter()
-                .map(|d| d.connector)
-                .collect::<Vec<_>>()
-        })
+        .map(|prev| prev.dropped.iter().map(|d| d.connector.clone()).collect())
         .unwrap_or_default();
     let newly_dropped: Vec<String> = plan
         .dropped
@@ -151,8 +167,42 @@ pub async fn build_plan(
         .collect();
     log_plan(&plan, &measured, &newly_dropped);
     deps.state.store_plan(&inputs.merchant_id, &plan).await;
-    audit_plan(&plan);
+    // The audit trail records what the plan decided, so a forecast that decided the same as the
+    // stored plan adds nothing to it.
+    if previous
+        .as_ref()
+        .is_none_or(|prev| AuditedDecision::of(prev) != AuditedDecision::of(&plan))
+    {
+        audit_plan(&plan);
+    }
     Ok(plan)
+}
+
+/// The decisions a forecast event records and the audit trail reads back: which run, how many
+/// commitments are tracked, which are steering and which are dropped. Two plans that agree on
+/// these produce the same entries on the trail.
+#[derive(PartialEq)]
+struct AuditedDecision<'a> {
+    run_id: &'a str,
+    contract_anchor_ms: i64,
+    tracked: usize,
+    steering: std::collections::BTreeSet<&'a str>,
+    dropped: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> AuditedDecision<'a> {
+    fn of(plan: &'a SteeringPlan) -> Self {
+        Self {
+            run_id: &plan.run_id,
+            contract_anchor_ms: plan.contract_anchor_ms,
+            tracked: plan.psps.len(),
+            steering: plan
+                .needing_steering()
+                .map(|p| p.connector.as_str())
+                .collect(),
+            dropped: plan.dropped.iter().map(|d| d.connector.as_str()).collect(),
+        }
+    }
 }
 
 /// The plan `build_plan` would publish, worked out and handed back without being published: no
@@ -350,7 +400,8 @@ pub async fn compute_plan(
     Ok((plan, measured))
 }
 
-/// Record the run as a domain analytics event so the audit trail survives this process.
+/// Record the plan's decisions as a domain analytics event so the audit trail survives this
+/// process. Called when they differ from the stored plan's.
 fn audit_plan(plan: &SteeringPlan) {
     let steering: Vec<&str> = plan
         .needing_steering()
@@ -907,5 +958,106 @@ mod tests {
 
         assert!(plan.dropped.is_empty(), "30 days left is ample");
         assert_eq!(plan.psps.len(), 1);
+    }
+
+    /// A test-cycle contract whose anchor was stamped `hours_ago`.
+    fn test_cycle_inputs(hours_ago: i64) -> CommitmentInputs {
+        let mut inputs = inputs_at(1.0, 10, 1_000.0);
+        inputs.contract_anchor_ms = Utc::now().timestamp_millis() - hours_ago * 3_600_000;
+        inputs.commitments[0].day_secs = 30;
+        inputs
+    }
+
+    fn test_cycles_allowed() -> VolumeCommitmentConfig {
+        VolumeCommitmentConfig {
+            allow_test_cycles: true,
+            ..VolumeCommitmentConfig::default()
+        }
+    }
+
+    /// A calendar contract stays on the schedule however long ago it was activated.
+    #[test]
+    fn a_calendar_contract_is_always_scheduled() {
+        let mut inputs = inputs_at(1.0, 31, 1_000.0);
+        inputs.contract_anchor_ms = 0;
+        let now = Utc::now().timestamp_millis();
+        assert!(is_scheduled(
+            &inputs,
+            &VolumeCommitmentConfig::default(),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_test_cycle_is_scheduled_for_a_day_after_activation() {
+        let now = Utc::now().timestamp_millis();
+        let config = test_cycles_allowed();
+        assert!(is_scheduled(&test_cycle_inputs(23), &config, now));
+        assert!(!is_scheduled(&test_cycle_inputs(25), &config, now));
+    }
+
+    /// A test cycle written while the deployment allowed it stops once the deployment does not.
+    #[test]
+    fn a_test_cycle_is_not_scheduled_where_test_cycles_are_off() {
+        let now = Utc::now().timestamp_millis();
+        assert!(!is_scheduled(
+            &test_cycle_inputs(1),
+            &VolumeCommitmentConfig::default(),
+            now
+        ));
+    }
+
+    /// A forecast that only moved the numbers records nothing the trail does not already hold.
+    #[tokio::test]
+    async fn a_forecast_with_the_same_decisions_is_not_audited_again() {
+        let (deps, _state) = deps_with(measured_with(99_311.0));
+        let inputs = inputs_at(15.0, 31, 600_000_000.0);
+        let (plan, _) = compute_plan(&deps, &inputs)
+            .await
+            .expect("fixture measures");
+
+        let mut later = plan.clone();
+        later.computed_at_epoch_secs += 60;
+        later.stale_after_epoch_secs += 60;
+        for psp in &mut later.psps {
+            psp.steer_rate += 0.01;
+            psp.remaining -= 1.0;
+        }
+        later.psps.reverse();
+
+        assert!(AuditedDecision::of(&plan) == AuditedDecision::of(&later));
+    }
+
+    #[tokio::test]
+    async fn a_change_in_steering_drops_or_run_is_audited() {
+        let (deps, _state) = deps_with(measured_with(99_311.0));
+        let inputs = inputs_at(15.0, 31, 600_000_000.0);
+        let (plan, _) = compute_plan(&deps, &inputs)
+            .await
+            .expect("fixture measures");
+        assert!(
+            !plan.psps.is_empty(),
+            "the commitment is still chased mid-cycle"
+        );
+        let before = AuditedDecision::of(&plan);
+
+        let mut steering = plan.clone();
+        for psp in &mut steering.psps {
+            psp.needs_steering = !psp.needs_steering;
+        }
+        assert!(before != AuditedDecision::of(&steering));
+
+        let mut dropped = plan.clone();
+        dropped.dropped.push(plan::DroppedPsp {
+            connector: "stripe".to_string(),
+            remaining: 1.0,
+            reward: 1.0,
+            reason: "unreachable".to_string(),
+        });
+        assert!(before != AuditedDecision::of(&dropped));
+
+        let mut next_run = plan.clone();
+        next_run.run_id = format!("{}_next", plan.run_id);
+        assert!(before != AuditedDecision::of(&next_run));
     }
 }
