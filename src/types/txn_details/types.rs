@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, PrimitiveDateTime};
 // use serde_json::Value as AValue;
 // use std::collections::HashMap;
@@ -12,9 +12,6 @@ use std::fmt;
 use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
-use time::Date;
-use time::Month;
-use time::Time;
 // use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, defaulting, lift_either, lift_pure, mandated, non_empty_text, non_negative, parse_field, project, to_utc};
 use crate::types::source_object_id::{to_source_object_id, SourceObjectId};
 // use juspay::extra::nonemptytext::NonEmptyText;
@@ -421,72 +418,6 @@ impl TxnStatus {
     }
 }
 
-pub fn deserialize_optional_primitive_datetime<'de, D>(
-    deserializer: D,
-) -> Result<Option<PrimitiveDateTime>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let partition_key_str: Option<String> = Option::deserialize(deserializer)?;
-
-    partition_key_str
-        .map(|s| {
-            // Split the datetime string
-            let parts: Vec<&str> = s.split('T').collect();
-            if parts.len() != 2 {
-                return Err(serde::de::Error::custom("Invalid datetime format"));
-            }
-
-            // Parse date
-            let date_parts: Vec<&str> = parts[0].split('-').collect();
-            if date_parts.len() != 3 {
-                return Err(serde::de::Error::custom("Invalid date format"));
-            }
-
-            let year: i32 = date_parts[0].parse().map_err(serde::de::Error::custom)?;
-            let month: Month = match date_parts[1]
-                .parse::<u8>()
-                .map_err(serde::de::Error::custom)?
-            {
-                1 => Month::January,
-                2 => Month::February,
-                3 => Month::March,
-                4 => Month::April,
-                5 => Month::May,
-                6 => Month::June,
-                7 => Month::July,
-                8 => Month::August,
-                9 => Month::September,
-                10 => Month::October,
-                11 => Month::November,
-                12 => Month::December,
-                _ => return Err(serde::de::Error::custom("Invalid month")),
-            };
-            let day: u8 = date_parts[2].parse().map_err(serde::de::Error::custom)?;
-
-            // Parse time
-            let time_parts: Vec<&str> = parts[1].split(':').collect();
-            if time_parts.len() != 3 {
-                return Err(serde::de::Error::custom("Invalid time format"));
-            }
-
-            let hour: u8 = time_parts[0].parse().map_err(serde::de::Error::custom)?;
-            let minute: u8 = time_parts[1].parse().map_err(serde::de::Error::custom)?;
-            let second: u8 = time_parts[2].parse().map_err(serde::de::Error::custom)?;
-
-            // Create Date
-            let date =
-                Date::from_calendar_date(year, month, day).map_err(serde::de::Error::custom)?;
-
-            // Create Time
-            let time = Time::from_hms(hour, minute, second).map_err(serde::de::Error::custom)?;
-
-            // Create PrimitiveDateTime
-            Ok(PrimitiveDateTime::new(date, time))
-        })
-        .transpose()
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::auth::MerchantScoped)]
 pub struct SafeTxnDetail {
     #[serde(rename = "id")]
@@ -541,7 +472,7 @@ pub struct SafeTxnDetail {
     #[serde(rename = "internalTrackingInfo")]
     pub internalTrackingInfo: Option<String>,
     #[serde(
-        deserialize_with = "deserialize_optional_primitive_datetime",
+        deserialize_with = "crate::utils::date_time::deserialize_optional_datetime",
         rename = "partitionKey"
     )]
     pub partitionKey: Option<PrimitiveDateTime>,
@@ -657,7 +588,7 @@ pub struct TxnDetail {
     pub offerDeductionAmount: Option<Money>,
     #[serde(rename = "internalTrackingInfo")]
     pub internalTrackingInfo: Option<String>,
-    #[serde(deserialize_with = "deserialize_optional_primitive_datetime")]
+    #[serde(deserialize_with = "crate::utils::date_time::deserialize_optional_datetime")]
     #[serde(rename = "partitionKey")]
     pub partitionKey: Option<PrimitiveDateTime>,
     #[serde(rename = "txnAmountBreakup")]
