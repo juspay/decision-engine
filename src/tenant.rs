@@ -134,9 +134,4 @@ impl GlobalAppState {
             .then_some(())
             .ok_or(ApiError::TenantError("Invalid x-tenant-id"))
     }
-
-    pub async fn set_app_state(&self, state: TenantAppState) {
-        let mut write_guard = self.tenants_app_state.write().await;
-        write_guard.insert(state.config.tenant_id.clone(), Arc::new(state));
-    }
 }

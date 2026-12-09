@@ -400,40 +400,6 @@ pub fn pl_execution_retry_failure_reasons() -> Vec<DeciderTypes::PriorityLogicFa
     ]
 }
 
-pub async fn execute_priority_logic(
-    req: DeciderTypes::ExecutePriorityLogicRequest,
-) -> DeciderTypes::GatewayPriorityLogicOutput {
-    let internal_metadata: Option<DeciderTypes::InternalMetadata> = req
-        .txnDetail
-        .internalMetadata
-        .as_ref()
-        .and_then(|im| serde_json::from_str(im.peek()).ok());
-    let order_metadata = req.orderMetadata.metadata.clone();
-    let resolve_bin = match utils::fetch_extended_card_bin(&req.txnCardInfo) {
-        Some(card_bin) => Some(card_bin),
-        None => match req.txnCardInfo.card_isin {
-            Some(c_isin) => {
-                Some(utils::get_card_bin_from_token_bin(6, c_isin.as_str(), None).await)
-            }
-            None => None,
-        },
-    };
-
-    get_gateway_priority(
-        req.merchantAccount,
-        req.order,
-        req.txnDetail,
-        TxnCardInfo {
-            card_isin: resolve_bin,
-            ..req.txnCardInfo
-        },
-        internal_metadata,
-        order_metadata,
-        None,
-    )
-    .await
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PLExecutorError {
     pub error: bool,

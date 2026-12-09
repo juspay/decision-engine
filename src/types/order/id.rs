@@ -16,7 +16,3 @@ pub fn to_order_id(id: String) -> OrderId {
 pub fn to_order_prim_id(id: i64) -> OrderPrimId {
     OrderPrimId(id)
 }
-
-pub fn to_product_id(id: String) -> ProductId {
-    ProductId(id)
-}

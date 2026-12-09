@@ -15,10 +15,6 @@ pub fn text_to_tenant_config_id(tenant_config_id: String) -> TenantConfigId {
     }
 }
 
-pub fn tenant_config_id_to_text(id: TenantConfigId) -> String {
-    id.tenantConfigId
-}
-
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ModuleName {
     #[serde(rename = "MERCHANT_ACCOUNT")]
@@ -93,14 +89,6 @@ pub enum FilterDimension {
     TIER,
     #[serde(rename = "TRACK")]
     TRACK,
-}
-
-pub fn filter_dimension_to_text(filter_dimension: &FilterDimension) -> String {
-    match filter_dimension {
-        FilterDimension::MCC => "MCC".to_string(),
-        FilterDimension::TIER => "TIER".to_string(),
-        FilterDimension::TRACK => "TRACK".to_string(),
-    }
 }
 
 pub fn text_to_filter_dimension(filter_dimension: String) -> Result<FilterDimension, ApiError> {

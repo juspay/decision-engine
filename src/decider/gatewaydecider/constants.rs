@@ -662,11 +662,6 @@ impl SC::ServiceConfigKey for EnableGatewaySelectionBasedOnOptimizedSrInput {
         )
     }
 }
-pub fn enable_gateway_selection_based_on_optimized_sr_input(
-    val: String,
-) -> EnableGatewaySelectionBasedOnOptimizedSrInput {
-    EnableGatewaySelectionBasedOnOptimizedSrInput(val)
-}
 
 pub struct EnableBetaDistributionOnSrV3;
 impl SC::ServiceConfigKey for EnableBetaDistributionOnSrV3 {

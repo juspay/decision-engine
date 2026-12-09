@@ -191,24 +191,3 @@ pub async fn find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid_db(
     )
     .await
 }
-
-pub async fn find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid(
-    country_code: CountryISO,
-    gw: Vec<String>,
-    pf_id: PaymentFlow,
-    pmt: String,
-    jbc_id: BankCodeId,
-) -> Vec<GatewayPaymentMethodFlowF> {
-    // Call the DB function and handle the results
-    match find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid_db(country_code, gw, pf_id, pmt, jbc_id)
-        .await
-    {
-        Ok(db_results) => db_results
-            .into_iter()
-            .filter_map(|db_record: DBGatewayPaymentMethodFlow| {
-                GatewayPaymentMethodFlowF::try_from(db_record).ok()
-            })
-            .collect(),
-        Err(_) => Vec::new(), // Silently handle any errors by returning empty vec
-    }
-}

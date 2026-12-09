@@ -19,10 +19,6 @@ pub fn text_to_tenant_config_filter_id(tenant_config_filter_id: String) -> Tenan
     }
 }
 
-pub fn tenant_config_filter_id_to_text(id: TenantConfigFilterId) -> String {
-    id.tenantConfigFilterId
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TenantConfigFilter {
     #[serde(rename = "id")]

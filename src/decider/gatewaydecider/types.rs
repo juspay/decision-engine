@@ -2092,10 +2092,6 @@ impl GatewayPriorityLogicOutput {
             fallback_logic,
         }
     }
-    pub fn set_is_enforcement(&mut self, is_enforcement: bool) -> &mut Self {
-        self.is_enforcement = is_enforcement;
-        self
-    }
     pub fn set_priority_logic_tag(&mut self, priorityLogicTag: Option<String>) -> &mut Self {
         self.priority_logic_tag = priorityLogicTag;
         self

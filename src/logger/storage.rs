@@ -38,36 +38,6 @@ impl<'a> Storage<'a> {
             self.values.insert(key, value);
         }
     }
-
-    pub fn record_action_and_category(&mut self, tag: &str) {
-        let action = if tag == "OUTGOING_API_CALL" {
-            "outgoingApiTag".to_string()
-        } else {
-            tag.to_string()
-        };
-
-        let category = self
-            .values
-            .get("category")
-            .and_then(|v| v.as_str())
-            .unwrap_or("null")
-            .to_string();
-
-        self.record_value("action", serde_json::Value::String(action));
-        self.record_value("category", serde_json::Value::String(category));
-    }
-
-    pub fn record_additional_values(&mut self) {
-        self.record_value("message_number", serde_json::Value::String("1".to_string()));
-        self.record_value(
-            "latency",
-            serde_json::Value::Number(serde_json::Number::from(123)),
-        );
-        self.record_value(
-            "error_code",
-            serde_json::Value::String("ERR123".to_string()),
-        );
-    }
 }
 
 /// Default constructor.

@@ -17,10 +17,6 @@ pub fn to_gateway_payment_flow_id(id: String) -> GatewayPaymentFlowId {
     }
 }
 
-pub fn gateway_payment_flow_id_text(id: GatewayPaymentFlowId) -> String {
-    id.gatewaypaymentMethodFlowId
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayPaymentFlowF {
     #[serde(rename = "id")]

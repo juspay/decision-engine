@@ -166,10 +166,6 @@ pub fn static_flow_type_in_sql(flow_types: &[FlowType]) -> String {
     format!("({})", flow_type_list_sql(flow_types))
 }
 
-pub fn static_flow_type_array_sql(flow_types: &[FlowType]) -> String {
-    format!("[{}]", flow_type_list_sql(flow_types))
-}
-
 /// The `IN (…)` list for a scope, over its groups in the order `payment_audit_flow_type_groups`
 /// holds them.
 pub fn payment_audit_flow_types_in_sql(scope: PaymentAuditScope) -> String {

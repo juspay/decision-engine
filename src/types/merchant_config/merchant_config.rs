@@ -94,36 +94,6 @@ pub async fn load_merchant_config_by_mpid_category_and_name(
     }
 }
 
-/// Get array of merchant configs by merchant account id, category and names
-pub async fn load_arr_merchant_config_by_mpid_category_and_name(
-    merchant_account_id: MerchantPId,
-    category: ConfigCategory,
-    names: Vec<ConfigName>,
-) -> Vec<MerchantConfig> {
-    let app_state = get_tenant_app_state().await;
-    let name_strings: Vec<String> = names
-        .into_iter()
-        .map(|name| name.as_str().to_string())
-        .collect();
-    let merchant_account_id_c = merchant_pid_to_text(merchant_account_id);
-
-    match DBMerchantConfig::find_all(
-        &app_state.db,
-        dsl::merchant_account_id
-            .eq(merchant_account_id_c)
-            .and(dsl::config_category.eq(category.to_string()))
-            .and(dsl::config_name.eq_any(name_strings)),
-    )
-    .await
-    {
-        Ok(db_results) => db_results
-            .into_iter()
-            .filter_map(|db_merchant_config| MerchantConfig::try_from(db_merchant_config).ok())
-            .collect(),
-        Err(_) => vec![],
-    }
-}
-
 pub fn parse_merchant_config(db_record: MerchantConfig) -> Result<MerchantConfig, ApiError> {
     Ok(db_record)
 }

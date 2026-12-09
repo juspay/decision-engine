@@ -474,27 +474,11 @@ pub fn refine_rule_config_create_flow_type(config: &ConfigVariant) -> FlowType {
     }
 }
 
-pub fn refine_rule_config_get_flow_type(config: &ConfigVariant) -> FlowType {
-    match config {
-        ConfigVariant::SuccessRate(_) => FlowType::RuleConfigGetSuccessRate,
-        ConfigVariant::Elimination(_) => FlowType::RuleConfigGetElimination,
-        ConfigVariant::DebitRouting(_) => FlowType::RuleConfigGetDebitRouting,
-    }
-}
-
 pub fn refine_rule_config_update_flow_type(config: &ConfigVariant) -> FlowType {
     match config {
         ConfigVariant::SuccessRate(_) => FlowType::RuleConfigUpdateSuccessRate,
         ConfigVariant::Elimination(_) => FlowType::RuleConfigUpdateElimination,
         ConfigVariant::DebitRouting(_) => FlowType::RuleConfigUpdateDebitRouting,
-    }
-}
-
-pub fn refine_rule_config_delete_flow_type(config: &ConfigVariant) -> FlowType {
-    match config {
-        ConfigVariant::SuccessRate(_) => FlowType::RuleConfigDeleteSuccessRate,
-        ConfigVariant::Elimination(_) => FlowType::RuleConfigDeleteElimination,
-        ConfigVariant::DebitRouting(_) => FlowType::RuleConfigDeleteDebitRouting,
     }
 }
 

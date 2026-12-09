@@ -107,13 +107,6 @@ impl PaymentMethod {
         Self::STANDARD.contains(&self)
     }
 
-    /// One of the standard categories, in any case.
-    pub fn parse_standard(value: &str) -> Option<Self> {
-        Self::from_str(value.trim())
-            .ok()
-            .filter(|method| method.is_standard())
-    }
-
     /// A legacy category code (`CARD`, `NB`, `PAYLATER`); anything else is [`Self::Unknown`].
     pub fn from_legacy(value: &str) -> Self {
         match value.trim().to_ascii_uppercase().as_str() {

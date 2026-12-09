@@ -89,10 +89,6 @@ impl AnalyticsRuntime {
         self.read_store.clone()
     }
 
-    pub fn read_enabled(&self) -> bool {
-        self.config.clickhouse.enabled
-    }
-
     pub fn write_enabled(&self) -> bool {
         self.config.kafka.enabled
     }

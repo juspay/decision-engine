@@ -14,17 +14,13 @@ use diesel::query_dsl::methods::ExecuteDsl;
 use diesel::{
     associations::HasTable,
     debug_query,
-    dsl::{Find, Limit},
     helper_types::Filter,
     insertable::CanInsertInSingleQuery,
     query_builder::DeleteStatement,
     query_builder::QueryFragment,
     query_builder::UpdateStatement,
     query_builder::{InsertStatement, IntoUpdateTarget},
-    query_dsl::{
-        methods::{FilterDsl, FindDsl, LimitDsl},
-        LoadQuery, RunQueryDsl,
-    },
+    query_dsl::{methods::FilterDsl, LoadQuery},
     result::Error as DieselError,
     AsChangeset, Insertable, Table,
 };
@@ -274,24 +270,6 @@ where
     }?;
     to_optional(generic_find_one_core::<T, _, _>(&conn, predicate).await)
 }
-pub async fn generic_find_by_id_optional<T, Pk, R>(
-    storage: &Storage,
-    id: Pk,
-) -> StorageResult<Option<R>>
-where
-    T: FindDsl<Pk> + HasTable<Table = T> + LimitDsl + Table + 'static,
-    <T as HasTable>::Table: FindDsl<Pk>,
-    Find<T, Pk>: LimitDsl + QueryFragment<Db> + RunQueryDsl<DbConnection> + Send + 'static,
-    Limit<Find<T, Pk>>: LoadQuery<'static, DbConnection, R>,
-    Pk: Clone + Debug,
-    R: Send + 'static,
-{
-    let conn = match storage.get_conn().await {
-        Ok(conn) => Ok(conn),
-        Err(_err) => Err(MeshError::Others),
-    }?;
-    to_optional(generic_find_by_id_core::<T, _, _>(&conn, id).await)
-}
 
 /// Reads over a model's table, named by the model rather than its table type:
 ///
@@ -414,34 +392,6 @@ where
     let _start = std::time::Instant::now();
     let output = future.await;
     output
-}
-
-async fn generic_find_by_id_core<T, Pk, R>(conn: &PoolConn, id: Pk) -> StorageResult<R>
-where
-    T: FindDsl<Pk> + HasTable<Table = T> + LimitDsl + Table + 'static,
-    Find<T, Pk>: LimitDsl + QueryFragment<Db> + RunQueryDsl<DbConnection> + Send + 'static,
-    Limit<Find<T, Pk>>: LoadQuery<'static, DbConnection, R>,
-    Pk: Clone + Debug,
-    R: Send + 'static,
-{
-    let query = <T as HasTable>::table().find(id.to_owned());
-    logger::debug!(
-        action = "generic_find_by_id_core",
-        "Debug Query {:?}",
-        debug_query::<Db, _>(&query).to_string()
-    );
-
-    match track_database_call::<T, _, _>(query.first_async(conn), DatabaseOperation::FindOne).await
-    {
-        Ok(value) => Ok(value),
-        Err(err) => match err {
-            DieselError::NotFound => Err(MeshError::NotFound),
-            _ => {
-                logger::debug!("Error: {:?}", err);
-                Err(MeshError::Others)
-            }
-        },
-    }
 }
 
 fn to_optional<T>(arg: StorageResult<T>) -> StorageResult<Option<T>> {
