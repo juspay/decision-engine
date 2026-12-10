@@ -51,7 +51,20 @@ CREATE TABLE IF NOT EXISTS analytics_domain_events (
     route Nullable(String),
     details Nullable(String),
     created_at_ms Int64,
-    created_at DateTime64(3, 'UTC') MATERIALIZED fromUnixTimestamp64Milli(created_at_ms)
+    created_at DateTime64(3, 'UTC') MATERIALIZED fromUnixTimestamp64Milli(created_at_ms),
+    -- Filled from details by analytics_domain_events_mv; older rows read the default, never details.
+    sr_dimension LowCardinality(String) DEFAULT '',
+    sr_dimensions LowCardinality(String) DEFAULT '',
+    -- The decision's payment amount, in the request's currency.
+    amount Nullable(Float64) DEFAULT NULL,
+    -- 1 on the /update-gateway-score call reporting a smart-retry attempt (isSmartRetry).
+    is_smart_retry UInt8 DEFAULT 0,
+    -- Outcome rows carry their decision's time and connector (decision rows their own), and how
+    -- they count, so the transaction story counts payments without joining rows per payment.
+    decided_at_ms Int64 DEFAULT 0,
+    decided_gateway LowCardinality(String) DEFAULT '',
+    counted_as LowCardinality(String) DEFAULT '',
+    reverses_failure UInt8 DEFAULT 0
 ) ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(created_at)
 ORDER BY (
@@ -64,6 +77,17 @@ ORDER BY (
 )
 TTL created_at + INTERVAL 18 MONTH
 SETTINGS allow_nullable_key = 1;
+
+-- Tables created before these columns existed get them; a no-op otherwise.
+ALTER TABLE analytics_domain_events
+    ADD COLUMN IF NOT EXISTS sr_dimension LowCardinality(String) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS sr_dimensions LowCardinality(String) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS amount Nullable(Float64) DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS is_smart_retry UInt8 DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS decided_at_ms Int64 DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS decided_gateway LowCardinality(String) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS counted_as LowCardinality(String) DEFAULT '',
+    ADD COLUMN IF NOT EXISTS reverses_failure UInt8 DEFAULT 0;
 
 DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets_mv;
 DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets;
@@ -315,6 +339,14 @@ SELECT
     transaction_count,
     route,
     details,
+    ifNull(JSONExtractString(details, 'sr_dimension'), '') AS sr_dimension,
+    ifNull(JSONExtractRaw(details, 'sr_dimensions'), '') AS sr_dimensions,
+    coalesce(JSONExtract(details, 'request', 'paymentInfo', 'amount', 'Nullable(Float64)'), JSONExtract(details, 'request', 'dynamic_routing_request', 'paymentInfo', 'amount', 'Nullable(Float64)'), JSONExtract(details, 'request', 'static_routing_request', 'parameters', 'amount', 'value', 'Nullable(Float64)'), JSONExtract(details, 'amount', 'Nullable(Float64)')) AS amount,
+    toUInt8(ifNull(JSONExtractBool(details, 'request', 'is_smart_retry'), 0)) AS is_smart_retry,
+    coalesce(JSONExtract(details, 'decided_at_ms', 'Nullable(Int64)'), created_at_ms) AS decided_at_ms,
+    coalesce(JSONExtract(details, 'decided_gateway', 'Nullable(String)'), gateway, '') AS decided_gateway,
+    ifNull(JSONExtractString(details, 'counted_as'), '') AS counted_as,
+    toUInt8(ifNull(JSONExtractBool(details, 'reverses_failure'), 0)) AS reverses_failure,
     created_at_ms
 FROM analytics_domain_events_queue
 WHERE length(_error) = 0;

@@ -22,7 +22,7 @@ use crate::custom_extractors::{Json, RequestIds, ScopedJson, ScopedJsonRejection
 use crate::analytics::{serialize_details, AnalyticsRoute, ApiFlow, EventScope, FlowType};
 use crate::decider::gatewaydecider::types::ErrorResponse;
 use crate::feedback::gateway_scoring_service::{
-    check_and_update_gateway_score_, load_scoring_context, SCORE_UPDATE_SKIPPED,
+    check_and_update_gateway_score_, load_scoring_context, OutcomeStamp, ScoreUpdate,
 };
 use crate::feedback::smart_retry::RetryConnectors;
 use crate::feedback::types::{UpdateScoreGsmInfo, UpdateScorePayload, UpdateScoreResponse};
@@ -56,6 +56,9 @@ struct UpdateGatewayScoreSelectionReason<'a> {
 
 #[derive(Debug, Serialize)]
 struct UpdateGatewayScoreSuccessDetail<'a> {
+    /// Top-level, where ClickHouse's materialized view reads it into the outcome's columns.
+    #[serde(flatten)]
+    stamp: &'a OutcomeStamp,
     request: UpdateGatewayScoreRequestDetail<'a>,
     response: &'a UpdateScoreResponse,
     selection_reason: UpdateGatewayScoreSelectionReason<'a>,
@@ -74,6 +77,21 @@ struct UpdateGatewayScoreFailureDetail<'a> {
     /// The reported transaction status, so the payment's outcome still reaches the A/B
     /// experiment results when the score update itself failed.
     status: &'a str,
+}
+
+/// The reported failure reason as `error_code` / `error_message` columns (issuer code as fallback).
+fn outcome_error_columns(
+    error_info: Option<&crate::feedback::types::GsmErrorInfo>,
+) -> (Option<String>, Option<String>) {
+    let non_empty = |value: Option<&String>| value.filter(|value| !value.is_empty()).cloned();
+    match error_info {
+        Some(info) => (
+            non_empty(info.error_code.as_ref())
+                .or_else(|| non_empty(info.issuer_error_code.as_ref())),
+            non_empty(info.error_message.as_ref()),
+        ),
+        None => (None, None),
+    }
 }
 
 #[axum::debug_handler]
@@ -214,70 +232,94 @@ pub async fn update_gateway_score(
                     .trim_matches('"')
                     .to_string();
 
+                let (outcome_error_code, outcome_error_message) =
+                    outcome_error_columns(payload.error_info.as_ref());
+
                 match check_and_update_gateway_score_(payload.clone(), context).await {
                     Ok(outcome) => {
                         // A payment without a scoring context had no score to update.
-                        if outcome != SCORE_UPDATE_SKIPPED {
-                            scope
-                                .event(FlowType::UpdateGatewayScoreUpdate)
-                                .gateway(&gateway)
-                                .status(&transaction_status)
-                                .details(serialize_details(&UpdateGatewayScoreSuccessDetail {
-                                    request: UpdateGatewayScoreRequestDetail {
-                                        merchant_id: &merchant_id,
-                                        gateway: &gateway,
-                                        payment_id: &payment_id,
-                                        status: &transaction_status,
-                                        gateway_reference_id: payload
-                                            .gateway_reference_id
-                                            .as_deref(),
-                                        enforce_dynamic_routing_failure: payload
-                                            .enforce_dynamic_routing_failure,
-                                        txn_latency: payload.txn_latency.as_ref(),
-                                        error_info: payload.error_info.as_ref(),
-                                        is_smart_retry: payload.is_smart_retry,
-                                    },
-                                    response: &UpdateScoreResponse {
-                                        message: "Gateway score updated successfully".to_string(),
-                                        merchant_id: merchant_id.clone(),
-                                        gateway: gateway.clone(),
-                                        payment_id: payment_id.clone(),
-                                        gsm_info: analytics_gsm_info.clone(),
-                                    },
-                                    selection_reason: UpdateGatewayScoreSelectionReason {
-                                        transaction_status: &transaction_status,
-                                        stage: "gateway score updated",
-                                    },
-                                }))
-                                .stage("score_updated")
-                                .emit();
+                        if let ScoreUpdate::Scored(scored) = outcome {
+                            let decision = &scored.context;
+                            let (payment_method, payment_method_type) =
+                                decision.instrument.analytics_columns();
+                            crate::analytics::DomainAnalyticsEvent {
+                                // The decision's attributes, so the outcome filters and splits like it.
+                                payment_method,
+                                payment_method_type,
+                                card_network: decision.cardSwitchProvider.clone(),
+                                currency: decision.currency.as_ref().map(ToString::to_string),
+                                country: decision.country.as_ref().map(ToString::to_string),
+                                auth_type: decision.authType.clone(),
+                                routing_approach: decision.routingApproach.clone(),
+                                error_code: outcome_error_code.clone(),
+                                error_message: outcome_error_message.clone(),
+                                ..scope
+                                    .event(FlowType::UpdateGatewayScoreUpdate)
+                                    .gateway(&gateway)
+                                    .status(&transaction_status)
+                                    .details(serialize_details(&UpdateGatewayScoreSuccessDetail {
+                                        stamp: &scored.stamp,
+                                        request: UpdateGatewayScoreRequestDetail {
+                                            merchant_id: &merchant_id,
+                                            gateway: &gateway,
+                                            payment_id: &payment_id,
+                                            status: &transaction_status,
+                                            gateway_reference_id: payload
+                                                .gateway_reference_id
+                                                .as_deref(),
+                                            enforce_dynamic_routing_failure: payload
+                                                .enforce_dynamic_routing_failure,
+                                            txn_latency: payload.txn_latency.as_ref(),
+                                            error_info: payload.error_info.as_ref(),
+                                            is_smart_retry: payload.is_smart_retry,
+                                        },
+                                        response: &UpdateScoreResponse {
+                                            message: "Gateway score updated successfully"
+                                                .to_string(),
+                                            merchant_id: merchant_id.clone(),
+                                            gateway: gateway.clone(),
+                                            payment_id: payment_id.clone(),
+                                            gsm_info: analytics_gsm_info.clone(),
+                                        },
+                                        selection_reason: UpdateGatewayScoreSelectionReason {
+                                            transaction_status: &transaction_status,
+                                            stage: "gateway score updated",
+                                        },
+                                    }))
+                                    .stage("score_updated")
+                            }
+                            .emit();
                         } else {
-                            scope
-                                .event(FlowType::UpdateGatewayScoreSkipped)
-                                .gateway(&gateway)
-                                .status(&transaction_status)
-                                .details(serialize_details(&UpdateGatewayScoreSkippedDetail {
-                                    request: UpdateGatewayScoreRequestDetail {
-                                        merchant_id: &merchant_id,
-                                        gateway: &gateway,
-                                        payment_id: &payment_id,
-                                        status: &transaction_status,
-                                        gateway_reference_id: payload
-                                            .gateway_reference_id
-                                            .as_deref(),
-                                        enforce_dynamic_routing_failure: payload
-                                            .enforce_dynamic_routing_failure,
-                                        txn_latency: payload.txn_latency.as_ref(),
-                                        error_info: payload.error_info.as_ref(),
-                                        is_smart_retry: payload.is_smart_retry,
-                                    },
-                                    selection_reason: UpdateGatewayScoreSelectionReason {
-                                        transaction_status: &transaction_status,
-                                        stage: "no scoring context, nothing to update",
-                                    },
-                                }))
-                                .stage("score_skipped")
-                                .emit();
+                            crate::analytics::DomainAnalyticsEvent {
+                                error_code: outcome_error_code.clone(),
+                                error_message: outcome_error_message.clone(),
+                                ..scope
+                                    .event(FlowType::UpdateGatewayScoreSkipped)
+                                    .gateway(&gateway)
+                                    .status(&transaction_status)
+                                    .details(serialize_details(&UpdateGatewayScoreSkippedDetail {
+                                        request: UpdateGatewayScoreRequestDetail {
+                                            merchant_id: &merchant_id,
+                                            gateway: &gateway,
+                                            payment_id: &payment_id,
+                                            status: &transaction_status,
+                                            gateway_reference_id: payload
+                                                .gateway_reference_id
+                                                .as_deref(),
+                                            enforce_dynamic_routing_failure: payload
+                                                .enforce_dynamic_routing_failure,
+                                            txn_latency: payload.txn_latency.as_ref(),
+                                            error_info: payload.error_info.as_ref(),
+                                            is_smart_retry: payload.is_smart_retry,
+                                        },
+                                        selection_reason: UpdateGatewayScoreSelectionReason {
+                                            transaction_status: &transaction_status,
+                                            stage: "no scoring context, nothing to update",
+                                        },
+                                    }))
+                                    .stage("score_skipped")
+                            }
+                            .emit();
                         }
                     }
                     Err(e) => {
@@ -333,6 +375,40 @@ pub async fn update_gateway_score(
                 .emit();
             Err(error_response)
         }
+    }
+}
+
+#[cfg(test)]
+mod outcome_error_column_tests {
+    use super::outcome_error_columns;
+    use crate::feedback::types::GsmErrorInfo;
+
+    fn info(code: Option<&str>, issuer: Option<&str>, message: Option<&str>) -> GsmErrorInfo {
+        GsmErrorInfo {
+            flow: String::new(),
+            sub_flow: String::new(),
+            error_code: code.map(str::to_string),
+            error_message: message.map(str::to_string),
+            issuer_error_code: issuer.map(str::to_string),
+            card_network: None,
+        }
+    }
+
+    #[test]
+    fn the_connector_code_and_message_fill_the_columns() {
+        let columns =
+            outcome_error_columns(Some(&info(Some("05"), Some("14"), Some("Do not honor"))));
+        assert_eq!(
+            columns,
+            (Some("05".to_string()), Some("Do not honor".to_string()))
+        );
+    }
+
+    #[test]
+    fn the_issuer_code_stands_in_and_empty_values_stay_null() {
+        let columns = outcome_error_columns(Some(&info(Some(""), Some("14"), Some(""))));
+        assert_eq!(columns, (Some("14".to_string()), None));
+        assert_eq!(outcome_error_columns(None), (None, None));
     }
 }
 

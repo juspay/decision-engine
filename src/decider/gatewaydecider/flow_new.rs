@@ -986,6 +986,11 @@ pub async fn run_decider_flow(
             udfs: Some(deciderParams.dpOrder.udfs.clone()),
             // Kept for smart retry's candidates on a later failed update.
             eligibleConnectors: eligible_connectors,
+            decidedGateway: dResult
+                .as_ref()
+                .ok()
+                .map(|decided| decided.decided_gateway.clone()),
+            amount: Some(deciderParams.dpOrder.amount.to_double()),
             ..decider_flow.writer.gateway_scoring_data.clone()
         },
     )

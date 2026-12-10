@@ -546,6 +546,8 @@ pub fn initial_decider_state(date_created: String) -> DeciderState {
             udfs_consumed_for_routing: None,
             gatewayReferenceId: None,
             eligibleConnectors: None,
+            decidedGateway: None,
+            amount: None,
         },
         ab_test_sr_override: None,
     }
@@ -582,6 +584,12 @@ pub struct GatewayScoringData {
     /// Connectors `/decide` found eligible (`connector:mca`), the smart-retry candidates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibleConnectors: Option<Vec<String>>,
+    /// The connector `/decide` chose, so analytics credits a smart retry's outcome to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decidedGateway: Option<String>,
+    /// The payment's amount at `/decide`, copied onto its outcome analytics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
 }
 
 impl GatewayScoringData {
@@ -678,6 +686,10 @@ pub struct GatewayScoringDataV2 {
     /// Connectors `/decide` found eligible; omitted when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibleConnectors: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decidedGateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
 }
 
 // Full scoring data to the compact form `flow_new` writes.
@@ -706,6 +718,8 @@ impl From<GatewayScoringData> for GatewayScoringDataV2 {
             gatewayReferenceId: data.gatewayReferenceId,
             udfs: data.udfs,
             eligibleConnectors: data.eligibleConnectors.filter(|list| !list.is_empty()),
+            decidedGateway: data.decidedGateway,
+            amount: data.amount,
         }
     }
 }
@@ -739,6 +753,8 @@ impl From<GatewayScoringDataV2> for GatewayScoringData {
             udfs: Some(data.udfs.unwrap_or_else(|| UDFs(HashMap::new()))),
             udfs_consumed_for_routing: None,
             eligibleConnectors: data.eligibleConnectors,
+            decidedGateway: data.decidedGateway,
+            amount: data.amount,
         }
     }
 }

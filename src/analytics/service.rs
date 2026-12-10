@@ -165,6 +165,40 @@ pub async fn routing_stats(
         .await
 }
 
+pub async fn transaction_timeline(
+    _state: &crate::app::TenantAppState,
+    query: &AnalyticsQuery,
+    dimension: crate::analytics::models::TimelineDimension,
+    sr_dimension: Option<&str>,
+) -> Result<crate::analytics::models::AnalyticsTransactionTimelineResponse, error::ApiError> {
+    let global_state = crate::app::APP_STATE
+        .get()
+        .ok_or(error::ApiError::DatabaseError)?;
+    global_state
+        .analytics_runtime
+        .read_store()
+        .transaction_timeline(query, dimension, sr_dimension)
+        .await
+}
+
+/// Why approval dropped in `window`, against the period just before it.
+pub async fn incident_explanation(
+    _state: &crate::app::TenantAppState,
+    query: &AnalyticsQuery,
+    sr_dimension: Option<&str>,
+    window: (i64, i64),
+    split: Option<crate::analytics::models::TimelineDimension>,
+) -> Result<crate::analytics::models::AnalyticsIncidentExplanation, error::ApiError> {
+    let global_state = crate::app::APP_STATE
+        .get()
+        .ok_or(error::ApiError::DatabaseError)?;
+    global_state
+        .analytics_runtime
+        .read_store()
+        .incident_explanation(query, sr_dimension, window, split)
+        .await
+}
+
 pub async fn cost_savings(
     _state: &crate::app::TenantAppState,
     query: &AnalyticsQuery,

@@ -20,6 +20,7 @@ import { CheckCircle2, ChevronRight, RefreshCw } from 'lucide-react'
 import { fetcher } from '../../lib/api'
 import { overviewRouteLabel } from '../../lib/auditLabels'
 import { FEATURE_FLAGS } from '../../lib/featureFlags'
+import { formatCurrencyCompact, formatCurrencyValue } from '../../lib/transactionStory'
 import { CHART_TOOLTIP_ITEM_STYLE, CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from '../../lib/chartStyles'
 import {
   AnalyticsCostSavingsResponse,
@@ -33,36 +34,12 @@ import {
   SmartRetryStats,
 } from '../../types/api'
 
-function formatCurrencyValue(value: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency,
-      currencyDisplay: 'narrowSymbol',
-      maximumFractionDigits: 2,
-    }).format(value)
-  } catch {
-    return `${value.toFixed(2)} ${currency}`
-  }
-}
-
-function formatCurrencyCompact(value: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency,
-      notation: 'compact',
-      maximumFractionDigits: 2,
-    }).format(value)
-  } catch {
-    return `${value.toFixed(0)} ${currency}`
-  }
-}
 import { Button } from '../ui/Button'
 import { Card, CardBody, CardHeader } from '../ui/Card'
 import { Badge } from '../ui/Badge'
 import { Spinner } from '../ui/Spinner'
 import { ErrorMessage } from '../ui/ErrorMessage'
+import { TransactionStory } from './TransactionStory'
 import { VolumeCommitmentAnalytics } from './VolumeCommitmentAnalytics'
 import { SelectMenu } from '../ui/SelectMenu'
 import { TimeRangeFilter } from '../ui/TimeRangeFilter'
@@ -80,6 +57,7 @@ type RoutingFilters = {
 }
 
 const ANALYTICS_VIEW_TABS = [
+  { value: 'story', label: 'Transaction story' },
   { value: 'multi_objective', label: 'Multi Objective' },
   { value: 'auth_rate', label: 'Auth Rate' },
   { value: 'rule_based', label: 'Rule based / Volume based' },
@@ -87,7 +65,7 @@ const ANALYTICS_VIEW_TABS = [
 ] as const satisfies readonly { value: string; label: string; gate?: ReleasedFeature }[]
 
 type AnalyticsView = (typeof ANALYTICS_VIEW_TABS)[number]['value']
-const DEFAULT_ANALYTICS_VIEW: AnalyticsView = 'multi_objective'
+const DEFAULT_ANALYTICS_VIEW: AnalyticsView = 'story'
 
 function unhandledView(view: never): null {
   console.warn(`Analytics view has no panel: ${String(view)}`)
@@ -1008,6 +986,7 @@ export function AnalyticsPage() {
     // setView is stable enough for this purpose; re-run only on the derived state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, viewParam])
+  const [storyRefreshToken, setStoryRefreshToken] = useState(0)
   const [routingFilters, setRoutingFilters] = useState<RoutingFilters>(EMPTY_ROUTING_FILTERS)
   const [connectorFiltersOpen, setConnectorFiltersOpen] = useState(false)
   const [routingAlignmentOpen, setRoutingAlignmentOpen] = useState(false)
@@ -1035,41 +1014,43 @@ export function AnalyticsPage() {
   const routingKind: AnalyticsRoutingKindValue = view === 'multi_objective' ? 'hybrid' : 'multi_objective'
   const isDecisionView = view === 'multi_objective' || view === 'auth_rate'
 
+  // The transaction story fetches its own timeline; the panels below only load on their views.
+  const legacyQueryWindow = view === 'story' ? undefined : activeQueryWindow
   const overviewUrl =
-    activeQueryWindow
-      ? buildAnalyticsUrl('/analytics/overview', range, activeQueryWindow, undefined, routingKind)
+    legacyQueryWindow
+      ? buildAnalyticsUrl('/analytics/overview', range, legacyQueryWindow, undefined, routingKind)
       : null
   const routingUrl =
-    activeQueryWindow
-      ? buildAnalyticsUrl('/analytics/routing-stats', range, activeQueryWindow, undefined, routingKind)
+    legacyQueryWindow
+      ? buildAnalyticsUrl('/analytics/routing-stats', range, legacyQueryWindow, undefined, routingKind)
       : null
   const costSavingsUrl = (() => {
-    if (!activeQueryWindow) return null
-    const base = buildAnalyticsUrl('/analytics/cost-savings', range, activeQueryWindow, undefined, routingKind)
+    if (!legacyQueryWindow) return null
+    const base = buildAnalyticsUrl('/analytics/cost-savings', range, legacyQueryWindow, undefined, routingKind)
     if (!costCurrency) return base
     const sep = base.includes('?') ? '&' : '?'
     return `${base}${sep}currency=${encodeURIComponent(costCurrency)}`
   })()
   const filteredRoutingUrl =
-    activeQueryWindow
-      ? buildAnalyticsUrl('/analytics/routing-stats', range, activeQueryWindow, routingFilters, routingKind)
+    legacyQueryWindow
+      ? buildAnalyticsUrl('/analytics/routing-stats', range, legacyQueryWindow, routingFilters, routingKind)
       : null
   const previewTraceKey =
-    activeQueryWindow
+    legacyQueryWindow
       ? ([
           'preview-trace-analytics',
           range,
-          activeQueryWindow.start_ms,
-          activeQueryWindow.end_ms,
+          legacyQueryWindow.start_ms,
+          legacyQueryWindow.end_ms,
         ] as const)
       : null
   const previewListUrl =
-    activeQueryWindow
+    legacyQueryWindow
       ? buildPreviewTraceUrl(
           range,
           previewListPage,
           PREVIEW_LIST_PAGE_SIZE,
-          activeQueryWindow,
+          legacyQueryWindow,
         )
       : null
 
@@ -1168,8 +1149,8 @@ export function AnalyticsPage() {
     previewTrace.error?.message ||
     previewList.error?.message ||
     null
-  const loading = isDecisionView ? decisionLoading : ruleBasedLoading
-  const error = isDecisionView ? decisionError : ruleBasedError
+  const loading = view === 'story' ? false : isDecisionView ? decisionLoading : ruleBasedLoading
+  const error = view === 'story' ? null : isDecisionView ? decisionError : ruleBasedError
 
   const availableFilters: RoutingFilterOptions = {
     dimensions:
@@ -1738,6 +1719,7 @@ export function AnalyticsPage() {
   }
 
   function refreshAll() {
+    setStoryRefreshToken((value) => value + 1)
     if (range !== 'custom') {
       setPresetWindowBounds(presetWindow(range))
       return
@@ -1795,7 +1777,7 @@ export function AnalyticsPage() {
   return (
     <div className="space-y-8 px-5 sm:px-5 lg:px-8 xl:px-8">
       <div className="grid grid-cols-1 items-center gap-3 xl:grid-cols-[minmax(0,1fr)_auto]">
-        <PageHeading title="Analytics" description="Real-time multi-connector routing performance overview." />
+        <PageHeading title="Analytics" description={view === 'story' ? 'What happened to your payments, when, and why.' : 'Real-time multi-connector routing performance overview.'} />
 
         <div className="flex flex-wrap items-center gap-2 justify-self-start xl:justify-self-end">
           <SelectMenu label="View" items={visibleViewTabs} value={view} onSelect={setView} />
@@ -2192,6 +2174,8 @@ export function AnalyticsPage() {
         </CardBody>
       </Card>
         </div>
+      ) : view === 'story' ? (
+        <TransactionStory range={range} window={activeQueryWindow} refreshToken={storyRefreshToken} />
       ) : view === 'volume_commitments' ? (
         <VolumeCommitmentAnalytics />
       ) : view === 'rule_based' ? (

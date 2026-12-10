@@ -1180,3 +1180,189 @@ export interface CommitmentDashboardResponse {
   series: CommitmentSeriesResponse
   audit: CommitmentAuditResponse
 }
+
+// ── Transaction timeline (/analytics/transaction-timeline) ─────────────────────
+
+export type TimelineDimension =
+  | 'connector'
+  | 'payment_method_type'
+  | 'payment_method'
+  | 'card_network'
+  | 'currency'
+  | 'country'
+  | 'auth_type'
+  | 'sr_dimension'
+
+export interface TimelinePoint {
+  bucket_ms: number
+  value: string
+  connector: string
+  total: number
+  success: number
+  failure: number
+  pending: number
+}
+
+export interface TimelineFailureReason {
+  bucket_ms: number
+  value: string
+  connector: string
+  reason: string
+  count: number
+}
+
+export interface TimelineApproach {
+  bucket_ms: number
+  value: string
+  routing_approach: string
+  count: number
+}
+
+export interface TimelineApiError {
+  bucket_ms: number
+  route: string
+  error_code: string
+  error_message: string
+  count: number
+}
+
+export interface AnalyticsTransactionTimelineResponse {
+  merchant_id: string
+  range: string
+  dimension: TimelineDimension
+  /** The SR dimension the payments were narrowed to, if any. */
+  sr_dimension: string | null
+  start_ms: number
+  /** The window's end, or where the data stops when `truncated`. */
+  end_ms: number
+  bucket_ms: number
+  /** The range had more rows than one request reads: only complete buckets before `end_ms`. */
+  truncated: boolean
+  points: TimelinePoint[]
+  failure_reasons: TimelineFailureReason[]
+  approaches: TimelineApproach[]
+  api_errors: TimelineApiError[]
+  /** Flagged intervals of every payment (`value` null) and of each value of `dimension`. */
+  health: TimelineRowHealth[]
+  /** Payments decided up to here had outcomes recorded before outcome tracking, so they're left out. */
+  untracked_until_ms: number | null
+  /** SR dimensions with payments in the window, busiest first (ignoring the page's filters). */
+  dimensions: TimelineDimensionOption[]
+  /** Splits worth offering across all dimensions. */
+  splits: TimelineDimension[]
+}
+
+export type TimelineSeverity = 'ok' | 'notice' | 'warning' | 'critical'
+export type TimelineSignalKind = 'auth' | 'connector' | 'segment' | 'api_errors' | 'pending'
+
+/** One problem the server found in one interval. */
+export interface TimelineSignal {
+  kind: TimelineSignalKind
+  severity: TimelineSeverity
+  connector: string | null
+  value: string | null
+  /** Failed payments for approval signals, rejected requests, or pending payments. */
+  payments: number
+  approval: number | null
+  usual_approval: number | null
+  failed: number | null
+  outcomes: number | null
+  /** How much of the interval was flagged, or how long the pooled incident ran. */
+  flagged_ms: number | null
+  /** Judged over a whole merchant-wide incident because the value is thin per interval. */
+  across_incident: boolean
+  reason: string | null
+  error_code: string | null
+}
+
+export interface TimelineRowHealth {
+  value: string | null
+  buckets: { bucket_ms: number; severity: TimelineSeverity; signals: TimelineSignal[] }[]
+}
+
+export type ExplanationKind = 'concentrated' | 'everywhere' | 'no_drop' | 'insufficient_data'
+
+export interface ExplanationCondition {
+  attribute: TimelineDimension
+  value: string
+}
+
+/** How one attribute's values fared in the incident window. */
+export interface ExplanationAttribute {
+  attribute: TimelineDimension
+  degraded: string[]
+  healthy: string[]
+  /** Every judged value with its numbers, worst approval first. */
+  values: { value: string; payments: number; approval: number; usual_approval: number; degraded: boolean }[]
+}
+
+/** Why approval dropped in an incident window, against the period just before it. */
+export interface AnalyticsIncidentExplanation {
+  merchant_id: string
+  start_ms: number
+  end_ms: number
+  baseline_start_ms: number
+  baseline_end_ms: number
+  kind: ExplanationKind
+  /** Smallest set of attribute values that holds the drop (concentrated only). */
+  slice: ExplanationCondition[]
+  payments: number
+  approval: number | null
+  usual_approval: number | null
+  share_of_drop: number | null
+  /** Attributes outside the slice whose values degraded: the drop runs across them. */
+  spread: ExplanationAttribute[]
+  /** For each attribute in the slice, how its other values did. */
+  siblings: ExplanationAttribute[]
+  /** Attributes the slice can't be separated from (all its traffic had this value). */
+  confounded: ExplanationCondition[]
+  top_reason: string | null
+  /** How routing moved traffic off the slice's connector, when the slice is on one. */
+  routing: RoutingReaction | null
+  /** What the slice's failures were worth, per currency, largest excess first. */
+  impact: ExplanationImpact[]
+  /** The split asked for, and `impact` shared out over its values (adds up to `impact`). */
+  split: TimelineDimension | null
+  impact_by_value: ({ value: string } & ExplanationImpact)[]
+}
+
+export interface RoutingReaction {
+  connector: string
+  /** The minute the connector started failing. */
+  onset_ms: number
+  /** Its share of decisions, in percent, before the incident and after routing reacted. */
+  share_before: number
+  share_after: number
+  /** From onset to the end of the minute its share first halved; null if it never did. */
+  reacted_in_ms: number | null
+  moved_to: string | null
+  moved_to_share: number
+}
+
+/** An incident's failed payments in one currency, and the part beyond the usual failure rate. */
+export interface ExplanationImpact {
+  currency: string
+  payments: number
+  /** Payments whose decision recorded an amount; the amounts cover only these. */
+  priced_payments: number
+  failed_payments: number
+  excess_failed_payments: number
+  attempted_amount: number
+  failed_amount: number
+  /** Failed amount beyond the usual failure rate, after smart retries. */
+  excess_failed_amount: number
+  /** Payments whose routed attempt failed and whose smart retry succeeded, and their amount. */
+  recovered_payments: number
+  recovered_amount: number
+}
+
+/** One SR dimension (e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`) that carried payments. */
+export interface TimelineDimensionOption {
+  value: string
+  payments: number
+  /** Attributes every payment in it shares, keyed by column (`card_network`, `currency`, …). */
+  fixed: Record<string, string>
+  /** Splits worth offering inside it. */
+  splits: TimelineDimension[]
+}
+

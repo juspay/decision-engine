@@ -7,7 +7,25 @@ description: "Routing metrics, score snapshots, and operational summaries"
 
 Analytics is the operator-facing view for understanding how routing is behaving in practice.
 
-The page is split into these sections:
+The page opens on the **Transaction story** view: what happened to the merchant's payments, and when.
+
+- A bar per time bucket with the payment count. Green bars are healthy and show nothing on hover; yellow, orange and red bars mark a dip worth attention and explain it on hover (for example "adyen failing · 10% approved · Processor unavailable").
+- **Dimension** narrows the story to one SR dimension the merchant's payments were routed in, such as `ORDER_PAYMENT · CREDIT · CARD · VISA · USD`. The list comes from the dimensions decisions actually reported in the window, so it follows the merchant's SR dimension config.
+- **Split by** chooses the attribute to break payments down by (connector, dimension, card network, currency, payment method, auth type, …), with a status strip per value. Only attributes that take more than one value are offered: if no payment carries a country, Country is not listed. Without a dimension, a split compares each value across every dimension that uses it (each card network across all its dimensions).
+- Inside one dimension, **Split by Connector** shows whether it is failing on one connector or on all of them. **Split by one of its components** (card network, payment method type, currency, …) compares it with its siblings: the other components stay fixed and only that one varies, so `DEBIT · MASTERCARD · USD` split by card network shows Mastercard, Visa and Amex debit in USD. The story opens focused on the dimension's own value, and the feed names the connector when only one is failing. Only components with a sibling dimension in the window are offered.
+- **What happened** lists each incident with a link to the affected payments in Decision Audit.
+
+When the leading incident is an approval drop, the headline states its cause instead of the symptom, with a **Why** line and a **Show me** link that opens the split proving it, for example *VISA failing · 31% approved (usually 93%)* · *Why: VISA cards are being declined with “Do not honor” — on every connector and payment method type, while AMEX and MASTERCARD are normal*. The Why line answers first (what is failing, and the decline reason that grew most), then gives the evidence (where else it happens and what held up). The cause comes from [`GET /analytics/transaction-timeline/explain`](api-refs/analytics-endpoints#transaction-timeline-explain), which compares the incident with the hour(s) before it across every payment attribute and the connector, and narrows to the value whose drop the others under the same conditions don't share. It says so when no single slice stands out. The search runs even when every payment together held up, because routing that moves traffic off a failing connector keeps the overall rate up. When the cause is a connector, a **Routing** line says how success-rate routing reacted, for example *Routing moved traffic off checkout within 1 min: 95% went to worldpay (checkout had 60%, then 3%)*, or that it kept sending payments there.
+
+Under the incident's time, the headline puts a price on it in one line, for example ***$39,039 lost*** *· $1,250 recovered by retry* (hover it for what it covers, how many more payments failed than usual and what failed in all). The figure is the failed amount in the incident's window beyond what the usual failure rate predicts, so failures that would have happened anyway are not counted. Payments are counted after smart retries: a payment whose retry succeeded is not lost, and shows as *recovered by retry* instead. Its tooltip names what the figure covers (the explained slice, or the page's scope), whichever value the chart is focused on. It is per currency (others are listed beside the largest; amounts are never converted), reads the `amount` column rather than `details`, and its tooltip says so when some payments carried no amount. It is hidden when nothing failed beyond the usual rate. Each row of the list under the chart shows its share of that cost (*$9.1K lost*), from the same explain call with the split as `dimension`. The rows add up to the headline: each value's share is in proportion to its own failures beyond the slice's usual rate, so a value that did as well as usual shows none. Payment cluster rows name only the parts that differ between them; the parts every row shares are said once above the list.
+
+How payments, attempts and retries are counted:
+
+- A payment is one `payment_id`, however many `/update-gateway-score` calls report it.
+- Connectors and the chart are judged on the **routed** attempt: the latest feedback that is not a smart retry (`isSmartRetry` unset). A smart retry reports the same payment on the connector GSM suggested; counting it would credit that connector with traffic routing never sent it and hide the failure that triggered the retry.
+- The incident's cost uses each payment's **final** outcome after any retry, and counts payments whose routed attempt failed and whose retry succeeded as recovered.
+
+The other views are split into these sections:
 
 - Overview
 - Gateway Scoring

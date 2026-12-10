@@ -125,6 +125,39 @@ password = "decision_engine"
 
 There is no direct API-server write path to ClickHouse anymore. ClickHouse owns Kafka consumption through the queue tables and materialized views.
 
+### Columns queries read directly
+
+`analytics_domain_events` keeps a few fields that queries group or sum over as their own columns, so no query has to parse the much larger `details` column for them. The insert view (`analytics_domain_events_mv`) extracts each one from `details` once per event, as it writes the event:
+
+| Column | Type | From `details` | Read by |
+|---|---|---|---|
+| `sr_dimension`, `sr_dimensions` | `LowCardinality(String)` | `sr_dimension`, `sr_dimensions`: the SR dimension a decision scored in (`routing_dimension`) and its parts | the transaction story's cluster filter and cluster list |
+| `amount` | `Nullable(Float64)` | `request.paymentInfo.amount` (`/decide-gateway`), `request.dynamic_routing_request.paymentInfo.amount` (`/routing/hybrid`), `request.static_routing_request.parameters.amount.value` (rule evaluation), or the top-level `amount` of A/B-test arm events | the transaction story's business impact (explain and impact endpoints only) |
+| `is_smart_retry` | `UInt8` | `request.is_smart_retry`: 1 on the `/update-gateway-score` call reporting a smart-retry attempt | the transaction story, which judges connectors on routed attempts and counts what retries recovered |
+| `decided_at_ms` | `Int64` | `decided_at_ms` on an `/update-gateway-score` outcome: when its payment was decided. Decisions take their own `created_at_ms` | the transaction story's buckets |
+| `decided_gateway` | `LowCardinality(String)` | `decided_gateway` on an outcome: the connector `/decide` chose. Decisions take their own `gateway` | the transaction story's connector |
+| `counted_as` | `LowCardinality(String)` | `counted_as`: `success` or `failure` on the first update of a payment on a connector that takes that score lock (a failure after a success is not counted), else empty | the transaction story's success and failure counts |
+| `reverses_failure` | `UInt8` | `reverses_failure`: 1 on a counted success that follows a counted failure on the same connector | the same counts: it takes the earlier failure back |
+
+They are plain columns with a constant default (`''`, `NULL`, `0`), not `MATERIALIZED` columns. A `MATERIALIZED` column would be computed from `details` whenever an event written before the column existed is read, which costs as much as parsing `details`; with a constant default, such events simply read the default and `details` is never touched. So nothing has to be backfilled, and the trade-off is that events written before a column existed carry no value for it: no amount (no business impact for incidents from before), no smart-retry flag, and no SR dimension (those decisions never recorded one anyway).
+
+`amount` is in the request's currency, so totals must be grouped by `currency`. Summing it reads a few bytes per row instead of parsing `details` (one week of a 53k-payment merchant: about 24 MiB read instead of 282 MiB).
+
+The init scripts add the columns to an existing table with `ADD COLUMN IF NOT EXISTS`, which only changes table metadata (no data is rewritten) and is a no-op when run again. The insert view is dropped and recreated so its new `SELECT` applies; the Kafka consumer group keeps its offsets, so events produced meanwhile are read when it is back.
+
+### Counting the transaction story without a join
+
+The transaction story counts each payment once, under its decision. Joining every payment's decision to its outcomes needs memory per payment (at 10M payments a week: 860 MiB to 1.1 GiB per query, beyond a 50 MiB limit). Instead, `/update-gateway-score` stamps each outcome event with its decision, from the scoring context `/decide` stored in Redis: the decision's attributes (payment method and type, card network, currency, country, auth type, routing approach, SR dimension, amount), `decided_at_ms`, `decided_gateway`, and whether the outcome counts (`counted_as`, `reverses_failure`, from the score lock the update takes). The story then sums decisions and counted outcomes per bucket in one pass, and a payment with no counted outcome is pending. At 10M payments a week, each story query reads in 5 to 10 MiB and under half a second.
+
+- An outcome is stamped only while its payment's scoring context exists (the merchant's scoring TTL, cut to `after_success_ttl_secs` once the payment succeeds). A later outcome is recorded as `update_gateway_score_skipped` and the story leaves the payment pending.
+- A repeated outcome counts once; a success after a failure on the same connector counts as a success; a failure after a success is ignored.
+- An outcome counts as the score lock it took, not its status: a forced failure (`enforceDynamicRoutingFailure`) and a pending update past the latency threshold count as failures, as they are scored.
+- Outcomes are read up to 6 hours past a window's end. An outcome reported more than 6 hours after its decision shows as pending in a window that ended before it arrived.
+- A smart retry's outcome is credited to the decided connector as recovered.
+- A failure later undone by a success keeps its reason in `failure_reasons`.
+- Only payments routed by success rate are counted: rule-routed ones (`STATIC_ROUTING`) are left out.
+- Outcomes recorded before the stamps were deployed carry none, so the story starts from the deploy: earlier payments are not shown.
+
 ## Retention
 
 The raw analytics tables retain data for 18 months:

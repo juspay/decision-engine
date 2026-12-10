@@ -172,6 +172,10 @@ fn insert_evaluated_connectors(
 /// once, with the pieces the audit page reads: connector scores and the selection reason.
 #[derive(Serialize)]
 struct HybridRoutingSuccessDetail<'a> {
+    /// The SR dimension the dynamic decision scored in, top-level so ClickHouse copies it into
+    /// the `sr_dimension` column at insert. Absent when only static routing ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sr_dimension: Option<&'a str>,
     request: &'a HybridRoutingRequest,
     response: &'a serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +211,9 @@ struct HybridDecisionSummary {
     priority_logic_tag: Option<String>,
     #[serde(skip_serializing)]
     score_context: Option<serde_json::Value>,
+    /// The dynamic decision's SR dimension; recorded on the detail, not in the reason.
+    #[serde(skip_serializing)]
+    sr_dimension: Option<String>,
 }
 
 impl HybridDecisionSummary {
@@ -218,6 +225,7 @@ impl HybridDecisionSummary {
             static_connectors: connectors,
             priority_logic_tag: None,
             score_context: None,
+            sr_dimension: None,
         }
     }
 }
@@ -577,6 +585,7 @@ pub(crate) async fn evaluate(
                     routing_approach: dynamic_ok.routing_approach.to_string(),
                     priority_logic_tag: dynamic_ok.priority_logic_tag.clone(),
                     score_context: dynamic_ok.gateway_priority_map.clone(),
+                    sr_dimension: dynamic_ok.routing_dimension.clone(),
                     dynamic_status: "success",
                     static_connectors: static_connector_ids,
                 };
@@ -690,6 +699,7 @@ pub(crate) async fn evaluate(
                 status: Some("success".to_string()),
                 rule_name: summary.priority_logic_tag.clone(),
                 details: serialize_details(&HybridRoutingSuccessDetail {
+                    sr_dimension: summary.sr_dimension.as_deref(),
                     request: &recorded_request,
                     response: &analytics_record,
                     api_request: decide_request.as_ref(),

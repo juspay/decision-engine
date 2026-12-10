@@ -3,11 +3,12 @@ use async_trait::async_trait;
 use crate::analytics::events::{ApiEvent, DomainAnalyticsEvent};
 use crate::analytics::models::{
     AnalyticsCostSavingsResponse, AnalyticsDecisionResponse, AnalyticsGatewayScoresResponse,
-    AnalyticsLogSummariesResponse, AnalyticsOverviewResponse, AnalyticsQuery,
-    AnalyticsRoutingStatsResponse, CommitmentAnalytics, CommitmentAnalyticsQuery,
-    CommitmentImpactData, ExperimentResultsQuery, ExperimentResultsResponse,
-    ExperimentTransactionsQuery, ExperimentTransactionsResponse, PaymentAuditFilterOptions,
-    PaymentAuditQuery, PaymentAuditResponse, RoutingEventsQuery, RoutingEventsResponse,
+    AnalyticsIncidentExplanation, AnalyticsLogSummariesResponse, AnalyticsOverviewResponse,
+    AnalyticsQuery, AnalyticsRoutingStatsResponse, AnalyticsTransactionTimelineResponse,
+    CommitmentAnalytics, CommitmentAnalyticsQuery, CommitmentImpactData, ExperimentResultsQuery,
+    ExperimentResultsResponse, ExperimentTransactionsQuery, ExperimentTransactionsResponse,
+    PaymentAuditFilterOptions, PaymentAuditQuery, PaymentAuditResponse, RoutingEventsQuery,
+    RoutingEventsResponse, TimelineDimension,
 };
 use crate::error::ApiError;
 
@@ -91,6 +92,24 @@ pub trait AnalyticsReadStore: Send + Sync {
         &self,
         query: &AnalyticsQuery,
     ) -> Result<AnalyticsCostSavingsResponse, ApiError>;
+
+    /// Payments over time split by one attribute and connector, with outcomes and API errors,
+    /// optionally narrowed to one SR dimension.
+    async fn transaction_timeline(
+        &self,
+        query: &AnalyticsQuery,
+        dimension: TimelineDimension,
+        sr_dimension: Option<&str>,
+    ) -> Result<AnalyticsTransactionTimelineResponse, ApiError>;
+
+    /// Why approval dropped in `window` against the period before it, within the query's filters.
+    async fn incident_explanation(
+        &self,
+        query: &AnalyticsQuery,
+        sr_dimension: Option<&str>,
+        window: (i64, i64),
+        split: Option<TimelineDimension>,
+    ) -> Result<AnalyticsIncidentExplanation, ApiError>;
 
     async fn log_summaries(
         &self,
@@ -193,6 +212,25 @@ impl AnalyticsReadStore for UnavailableAnalyticsReadStore {
         &self,
         _query: &AnalyticsQuery,
     ) -> Result<AnalyticsCostSavingsResponse, ApiError> {
+        Err(ApiError::DatabaseError)
+    }
+
+    async fn transaction_timeline(
+        &self,
+        _query: &AnalyticsQuery,
+        _dimension: TimelineDimension,
+        _sr_dimension: Option<&str>,
+    ) -> Result<AnalyticsTransactionTimelineResponse, ApiError> {
+        Err(ApiError::DatabaseError)
+    }
+
+    async fn incident_explanation(
+        &self,
+        _query: &AnalyticsQuery,
+        _sr_dimension: Option<&str>,
+        _window: (i64, i64),
+        _split: Option<TimelineDimension>,
+    ) -> Result<AnalyticsIncidentExplanation, ApiError> {
         Err(ApiError::DatabaseError)
     }
 

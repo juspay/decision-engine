@@ -5,12 +5,14 @@ use crate::analytics::{
     cost_savings as fetch_cost_savings, decisions as fetch_decisions,
     experiment_results as fetch_experiment_results,
     experiment_transactions as fetch_experiment_transactions,
-    gateway_scores as fetch_gateway_scores, log_summaries as fetch_log_summaries,
-    overview as fetch_overview, payment_audit as fetch_payment_audit,
+    gateway_scores as fetch_gateway_scores, incident_explanation as fetch_incident_explanation,
+    log_summaries as fetch_log_summaries, overview as fetch_overview,
+    payment_audit as fetch_payment_audit,
     payment_audit_filter_options as fetch_payment_audit_filter_options,
     preview_trace as fetch_preview_trace, routing_events as fetch_routing_events,
-    routing_stats as fetch_routing_stats, AnalyticsQuery, AuthBandSpec, ExperimentResultsQuery,
-    ExperimentTransactionsQuery, PaymentAuditQuery, RoutingEventsQuery,
+    routing_stats as fetch_routing_stats, transaction_timeline as fetch_transaction_timeline,
+    AnalyticsQuery, AuthBandSpec, ExperimentResultsQuery, ExperimentTransactionsQuery,
+    PaymentAuditQuery, RoutingEventsQuery,
 };
 use crate::custom_extractors::{AuthenticatedAnalyticsContext, Json, TenantStateResolver};
 use crate::error;
@@ -54,6 +56,10 @@ pub struct AnalyticsQueryParams {
     pub connector_mismatch: Option<bool>,
     /// Payment audit only: a JSON object of routing keys or `metadata.<key>` names to values.
     pub payment_fields: Option<String>,
+    /// Transaction timeline only: the attribute to split payments by (default `connector`).
+    pub dimension: Option<String>,
+    /// Transaction timeline only: narrow to the payments decided in this SR dimension.
+    pub sr_dimension: Option<String>,
 }
 
 fn analytics_query_from_params(
@@ -138,6 +144,11 @@ pub fn serve() -> axum::Router<Arc<crate::tenant::GlobalAppState>> {
         .route("/decisions", metered!(get, decisions))
         .route("/routing-stats", metered!(get, routing_stats))
         .route("/cost-savings", metered!(get, cost_savings))
+        .route("/transaction-timeline", metered!(get, transaction_timeline))
+        .route(
+            "/transaction-timeline/explain",
+            metered!(get, transaction_timeline_explain),
+        )
         .route("/routing-events", metered!(get, routing_events))
         .route("/log-summaries", metered!(get, log_summaries))
         .route("/payment-audit", metered!(get, payment_audit))
@@ -211,6 +222,71 @@ pub async fn cost_savings(
 > {
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
     Ok(Json(fetch_cost_savings(&state, &query).await?))
+}
+
+/// The merchant's payments over time by `dimension` and connector, with their health verdict.
+pub async fn transaction_timeline(
+    TenantStateResolver(state): TenantStateResolver,
+    AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
+    Query(params): Query<AnalyticsQueryParams>,
+) -> Result<
+    Json<crate::analytics::AnalyticsTransactionTimelineResponse>,
+    error::ContainerError<error::ApiError>,
+> {
+    let dimension = timeline_dimension(&params)?;
+    let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
+    let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
+    Ok(Json(
+        fetch_transaction_timeline(&state, &query, dimension, sr_dimension).await?,
+    ))
+}
+
+/// The `dimension` param, `connector` when absent.
+fn timeline_dimension(
+    params: &AnalyticsQueryParams,
+) -> Result<crate::analytics::TimelineDimension, error::ContainerError<error::ApiError>> {
+    crate::analytics::TimelineDimension::from_query(params.dimension.as_deref()).ok_or_else(|| {
+        error::ApiError::ValidationError(
+            "dimension must be one of connector, sr_dimension, payment_method_type, \
+             payment_method, card_network, currency, country, auth_type",
+        )
+        .into()
+    })
+}
+
+/// The incident window `start_ms`..`end_ms` the explain endpoint reads.
+fn incident_window(
+    params: &AnalyticsQueryParams,
+) -> Result<(i64, i64), error::ContainerError<error::ApiError>> {
+    match (params.start_ms, params.end_ms) {
+        (Some(start_ms), Some(end_ms)) if start_ms < end_ms => Ok((start_ms, end_ms)),
+        _ => Err(error::ApiError::ValidationError(
+            "start_ms and end_ms are required, with start_ms before end_ms",
+        )
+        .into()),
+    }
+}
+
+/// Why approval dropped in the incident window, what it cost and how routing reacted.
+pub async fn transaction_timeline_explain(
+    TenantStateResolver(state): TenantStateResolver,
+    AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
+    Query(params): Query<AnalyticsQueryParams>,
+) -> Result<
+    Json<crate::analytics::AnalyticsIncidentExplanation>,
+    error::ContainerError<error::ApiError>,
+> {
+    let window = incident_window(&params)?;
+    // The page's split, when given, shares the cost out over its values.
+    let split = match params.dimension {
+        Some(_) => Some(timeline_dimension(&params)?),
+        None => None,
+    };
+    let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
+    let sr_dimension = params.sr_dimension.as_deref().map(str::trim);
+    Ok(Json(
+        fetch_incident_explanation(&state, &query, sr_dimension, window, split).await?,
+    ))
 }
 
 pub async fn log_summaries(
