@@ -146,10 +146,83 @@ pub async fn create_sample(
     Ok(id)
 }
 
+/// How long a job may stay `processing` without an update before it counts as abandoned. A running
+/// job updates `updated_at` when it is claimed and after every batch it stages.
+///
+/// shortcut: no heartbeat while a report downloads or the fit runs, so a single step longer than
+/// this would be run a second time. Re-running is safe (staged buckets are replaced, not added).
+const STALE_AFTER: time::Duration = time::Duration::minutes(30);
+
+/// How many times an abandoned job is put back in the queue. A report that takes its instance down
+/// every time it runs is failed after this, instead of taking one down every `STALE_AFTER`.
+const MAX_REQUEUES: i32 = 3;
+
+/// Sources whose report any instance can download again. A `manual` or `sample` job runs from a file
+/// only the instance that took the upload had.
+const REDOWNLOADABLE_SOURCES: [&str; 2] = ["webhook", "poll"];
+
+/// Releases the jobs whose instance stopped mid-run (a deploy, a crash), which would otherwise stay
+/// `processing` for good: a connector's re-delivery of the same notification is deduplicated, so it
+/// never makes a new job.
+///
+/// A re-downloadable job goes back to `pending`, up to `MAX_REQUEUES` times. Any other is failed
+/// with an error that says what to do. Every update is conditional on the row still being stale,
+/// so instances releasing at the same time release each job once.
+async fn release_stale(storage: &crate::storage::Storage) -> Result<(), IngestError> {
+    let now = crate::utils::date_time::now();
+    let stale = || {
+        dsl::status
+            .eq("processing".to_string())
+            .and(dsl::updated_at.lt(now - STALE_AFTER))
+    };
+    let storage_error = |e| IngestError::Storage(format!("{e:?}"));
+
+    CostIngestion::update_where(
+        storage,
+        stale()
+            .and(dsl::source.eq_any(REDOWNLOADABLE_SOURCES))
+            .and(dsl::attempts.lt(MAX_REQUEUES)),
+        (
+            dsl::status.eq("pending".to_string()),
+            dsl::attempts.eq(dsl::attempts + 1),
+            dsl::updated_at.eq(now),
+        ),
+    )
+    .await
+    .map_err(storage_error)?;
+
+    CostIngestion::update_where(
+        storage,
+        stale().and(dsl::source.eq_any(REDOWNLOADABLE_SOURCES)),
+        CostIngestionStatusUpdate {
+            status: "failed".to_string(),
+            last_error: Some(format!(
+                "interrupted before finishing {MAX_REQUEUES} times; not retried again"
+            )),
+            updated_at: now,
+        },
+    )
+    .await
+    .map_err(storage_error)?;
+
+    CostIngestion::update_where(
+        storage,
+        stale(),
+        CostIngestionStatusUpdate {
+            status: "failed".to_string(),
+            last_error: Some("interrupted before finishing; upload the report again".to_string()),
+            updated_at: now,
+        },
+    )
+    .await
+    .map_err(storage_error)?;
+    Ok(())
+}
+
 /// Claim up to `limit` pending jobs by compare-and-swapping each `pending → processing`. The CAS
 /// (`WHERE id = ? AND status = 'pending'` affecting exactly one row) makes this safe with multiple
 /// workers without `FOR UPDATE SKIP LOCKED`: a row another worker already flipped updates zero rows
-/// here and is skipped.
+/// here and is skipped. Abandoned jobs are released first (see [`release_stale`]).
 pub async fn claim_pending(limit: usize) -> Result<Vec<CostIngestion>, IngestError> {
     let app_state = get_tenant_app_state().await;
     let conn = app_state
@@ -157,6 +230,8 @@ pub async fn claim_pending(limit: usize) -> Result<Vec<CostIngestion>, IngestErr
         .get_conn()
         .await
         .map_err(|_| IngestError::Storage("db connection".to_string()))?;
+
+    release_stale(&app_state.db).await?;
 
     // Oldest-first, capped in SQL — a large backlog stays cheap and jobs are claimed in order.
     let pending: Vec<CostIngestion> = dsl::cost_ingestion

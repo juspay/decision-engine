@@ -95,6 +95,8 @@ curl --location "$BASE_URL/webhooks/settlement/merchant_demo/adyen" \
 
 The handler ACKs immediately and enqueues the report for background processing — download, parse, and re-fit all happen asynchronously in the ingest worker, so the connector always gets a fast response. A bad signature returns `401`. An unrecognized connector or a malformed payload returns `400`. A body over 64 KiB returns `413`.
 
+A connector that re-delivers the same notification gets `200` without a second job. If the instance processing a job stops before finishing (a deploy or a crash), the job shows `processing` until 30 minutes after its last progress update. The ingest worker then queues it again, up to three times, before marking it `failed`. A manual upload interrupted the same way is marked `failed` with a message to upload the report again, because its file was only on the instance that stopped.
+
 For Adyen, only `REPORT_AVAILABLE` notifications are accepted, and the report URL they carry must be an `https` URL on an `adyen.com` host. Any other event, or a URL elsewhere, returns `400`. Subscribe this endpoint to report notifications only. The download does not follow redirects.
 
 <Note>

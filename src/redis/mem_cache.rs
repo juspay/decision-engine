@@ -37,22 +37,17 @@ pub fn service_config_ttl_ms() -> u64 {
 //
 // The analytics snapshot caller (`gateway_scoring_service.rs`) deliberately
 // bypasses this cache by calling `get_score_from_redis` directly.
-//
-// Both `get` and `store` use `try_lock` (non-blocking).  On contention they
-// simply skip the cache — a missed hit costs one Redis round-trip, whereas
-// blocking a Tokio worker thread waiting for the lock costs far more.
 pub static SR_SCORE_CACHE: Lazy<TypedCache<f64>> =
     Lazy::new(|| TypedCache::new(mem_cache_config().sr_score_ttl_ms, 50_000));
 
 // ── Generic hot-path cache ────────────────────────────────────────────────────
 //
-// Strongly-typed, non-blocking TTL cache for any Clone + Send + Sync value.
+// Strongly-typed TTL cache for any Clone + Send + Sync value.
 //
 // Design properties:
-//   - `std::sync::Mutex::try_lock()` on every access — never blocks a Tokio
-//     worker thread.  Safe on single-core runtimes.
-//   - Cache miss on lock contention: caller falls back to the authoritative
-//     source rather than waiting.  Correctness is never compromised.
+//   - Every access takes a `std::sync::Mutex` and holds it without awaiting, so
+//     a request that finds it held waits nanoseconds rather than missing a
+//     value that is in memory.
 //   - Values are stored as `Arc<T>`. The Mutex is held only for a HashMap
 //     lookup + `Arc::clone` (one atomic increment — nanoseconds).  The actual
 //     `T::clone` happens after the lock is released, so large values (e.g.
@@ -61,8 +56,7 @@ pub static SR_SCORE_CACHE: Lazy<TypedCache<f64>> =
 //     same reason.
 //   - Bounded by `max_size`: a store into a full cache evicts an arbitrary
 //     entry, without scanning for an expired one.
-//   - `remove` and `clear` take the lock even under contention: an
-//     invalidation must never be skipped. Each one advances a generation, and
+//   - `remove` and `clear` advance a generation, and
 //     `get_or_load` drops a value loaded before it, so a load that raced an
 //     invalidation cannot put the stale value back.
 pub struct TypedCache<T: Clone + Send + Sync> {
@@ -134,10 +128,9 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
     /// Returns the cached value if present and within TTL.
     /// Lock is held only for the HashMap lookup + Arc::clone (nanoseconds).
     /// T::clone runs outside the lock so large values don't create contention.
-    /// Returns `None` on lock contention — caller falls back to the source.
     pub fn get(&self, key: &str) -> Option<T> {
         let arc = {
-            let data = self.data.try_lock().ok()?;
+            let data = self.lock();
             let (arc, stored_at) = data.get(key)?;
             if stored_at.elapsed() >= self.ttl {
                 return None;
@@ -148,17 +141,13 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
     }
 
     /// Stores a value. Arc allocation happens before acquiring the lock.
-    /// Silently skips on lock contention or when at capacity
-    /// with no expired entries to evict.
     pub fn store(&self, key: String, value: T) {
         self.store_if(key, value, |_| true);
     }
 
     fn store_if(&self, key: String, value: T, generation_ok: impl FnOnce(u64) -> bool) {
         let arc = Arc::new(value); // heap allocation before the lock
-        let Ok(mut data) = self.data.try_lock() else {
-            return;
-        };
+        let mut data = self.lock();
         if !generation_ok(self.generation.load(Ordering::Acquire)) {
             return;
         }
@@ -221,6 +210,46 @@ mod typed_cache_tests {
         cache.clear();
         assert_eq!(cache.get("a"), None);
         assert_eq!(cache.get("b"), None);
+    }
+
+    #[test]
+    fn readers_at_the_same_moment_all_find_the_value() {
+        let cache = std::sync::Arc::new(TypedCache::new(60_000, 10));
+        cache.store("k".to_string(), 1);
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                std::thread::spawn(move || (0..50_000).filter(|_| cache.get("k").is_none()).count())
+            })
+            .collect();
+        let misses: usize = readers
+            .into_iter()
+            .map(|reader| reader.join().expect("reader"))
+            .sum();
+        assert_eq!(misses, 0);
+    }
+
+    #[test]
+    fn writers_at_the_same_moment_all_store() {
+        let cache = std::sync::Arc::new(TypedCache::new(60_000, 10_000));
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    for i in 0..500 {
+                        cache.store(format!("{writer}:{i}"), i);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+        let stored = (0..8)
+            .flat_map(|writer| (0..500).map(move |i| format!("{writer}:{i}")))
+            .filter(|key| cache.get(key).is_some())
+            .count();
+        assert_eq!(stored, 8 * 500);
     }
 
     fn run<F: std::future::Future>(future: F) -> F::Output {

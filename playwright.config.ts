@@ -65,6 +65,9 @@ const webServer = process.env.PW_NO_WEBSERVER
           ...(process.env as Record<string, string>),
           ...CARDS_STUB_ENV,
           DECISION_ENGINE__USER_AUTH__SUPER_ADMIN_EMAILS: SUPER_ADMIN_EMAIL,
+          // This instance runs the settlement ingest worker; a short tick keeps
+          // tests/api/cost/stale-ingestion.spec.ts from waiting out the 60s default.
+          DECISION_ENGINE__COST_INGESTION__WORKER_INTERVAL_SECS: '2',
         },
       },
       {
