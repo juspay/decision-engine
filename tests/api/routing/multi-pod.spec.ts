@@ -437,6 +437,26 @@ test.describe('Routing configuration across instances (API)', () => {
       await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_rule')), { timeout: 10_000, intervals: [300] }).toBe('adyen')
     }
   })
+
+  // Each instance keeps the active rule in memory for 30s; a change on one instance must reach
+  // the other well inside that, which only the invalidation explains.
+  const PROMPTLY = { timeout: 5_000, intervals: [200] }
+
+  test('a rule deactivated on one instance stops routing on the other', async ({ api, merchant }) => {
+    const m = merchant.id
+    const rule = await api.createRoutingAlgorithm(factory.singleRoutingPayload(m, { gateway: 'adyen' }))
+    await api.raw('POST', `${POD_A}/routing/activate`, { body: { created_by: m, routing_algorithm_id: rule.body.rule_id } })
+    for (const pod of PODS) {
+      await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_rule')), PROMPTLY).toBe('adyen')
+    }
+
+    const off = await api.raw('POST', `${POD_B}/routing/deactivate`, { body: { created_by: m, routing_algorithm_id: rule.body.rule_id } })
+    expect(off.status).toBe(200)
+    // Without a rule, /decide routes by the payment's own connectors, stripe first.
+    for (const pod of PODS) {
+      await expect.poll(() => route(api, pod, m, factory.paymentId('multi_pod_rule')), PROMPTLY).toBe('stripe')
+    }
+  })
 })
 
 test.describe('Sessions across instances (API)', () => {

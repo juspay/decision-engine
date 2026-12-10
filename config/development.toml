@@ -74,15 +74,16 @@ min_volume = 20
 host = "127.0.0.1"
 port = 6379
 pool_size = 5
-reconnect_max_attempts = 5
-reconnect_delay = 5
+reconnect_max_attempts = 0 # 0 = keep retrying; startup still fails fast
+reconnect_delay = 500     # milliseconds between attempts
 use_legacy_version = false
 stream_read_count = 1
 auto_pipeline = true
 disable_auto_backpressure = false
 max_in_flight_commands = 5000
 default_command_timeout = 30
-unresponsive_timeout = 10
+unresponsive_timeout = 2         # seconds a connection may go silent before it is replaced
+unresponsive_check_interval = 1  # seconds between those checks
 max_feed_count = 200
 
 [cache]

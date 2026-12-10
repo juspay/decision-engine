@@ -983,6 +983,9 @@ export interface VolumeCommitmentView {
   contractConfigured: boolean
   /** The merchant's volume-contract routing flag. Off means nothing is steered. */
   featureEnabled: boolean
+  /** A test-cycle contract the scheduler no longer forecasts: past its 24h lifetime, or test
+   *  cycles are off here. Nothing is paced until the contract is activated again. */
+  expired: boolean
   computedAtEpochSecs?: number | null
   tolerance?: number | null
   /** Total volume the merchant expects per day, from the contract document — a declaration. */

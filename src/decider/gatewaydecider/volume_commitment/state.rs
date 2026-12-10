@@ -61,35 +61,40 @@ pub struct RedisStateStore;
 impl StateStore for RedisStateStore {
     async fn load_plan(&self, merchant_id: &str) -> Option<SteeringPlan> {
         let key = plan_key(merchant_id);
-        if let Some(cached) = PLAN_CACHE.get(&key) {
-            return cached;
-        }
+        // Misses are cached as well, so the absent-plan case stays off Redis for the TTL. A Redis
+        // failure is not cached: it is transient, and the next payment may get through.
+        PLAN_CACHE
+            .get_or_load(&key, || async {
+                let state = crate::app::get_tenant_app_state().await;
+                let raw = state
+                    .redis_conn
+                    .get_key_string(&key)
+                    .await
+                    .map_err(|_| ())?;
 
-        let state = crate::app::get_tenant_app_state().await;
-        // A Redis failure is not cached: it is transient, and the next payment may get through.
-        let raw = state.redis_conn.get_key_string(&key).await.ok()?;
-
-        // An absent key comes back as an empty string rather than an error.
-        let plan = if raw.is_empty() {
-            None
-        } else {
-            match serde_json::from_str::<SteeringPlan>(&raw) {
-                Ok(plan) => Some(plan),
-                Err(error) => {
-                    // A plan written by an incompatible build. Steering simply stops until the
-                    // next forecast overwrites it, which is the safe direction.
-                    crate::logger::error!(
-                        tag = "volume_commitment",
-                        merchant_id = merchant_id,
-                        "could not parse the stored plan: {error}"
-                    );
+                // An absent key comes back as an empty string rather than an error.
+                let plan = if raw.is_empty() {
                     None
-                }
-            }
-        };
-        // Misses are cached as well, so the absent-plan case stays off Redis for the TTL.
-        PLAN_CACHE.store(key, plan.clone());
-        plan
+                } else {
+                    match serde_json::from_str::<SteeringPlan>(&raw) {
+                        Ok(plan) => Some(plan),
+                        Err(error) => {
+                            // A plan written by an incompatible build. Steering simply stops until the
+                            // next forecast overwrites it, which is the safe direction.
+                            crate::logger::error!(
+                                tag = "volume_commitment",
+                                merchant_id = merchant_id,
+                                "could not parse the stored plan: {error}"
+                            );
+                            None
+                        }
+                    }
+                };
+                Ok::<_, ()>(plan)
+            })
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn store_plan(&self, merchant_id: &str, plan: &SteeringPlan) {
@@ -122,13 +127,13 @@ impl StateStore for RedisStateStore {
         }
 
         // Populate locally only after Redis accepted it, so the cache can never be ahead of truth.
-        PLAN_CACHE.store(key, Some(plan.clone()));
+        PLAN_CACHE.put(key, Some(plan.clone()));
     }
 
     async fn clear_plan(&self, merchant_id: &str) {
         let key = plan_key(merchant_id);
         // This pod stops at once; the others notice within the local cache TTL.
-        PLAN_CACHE.store(key.clone(), None);
+        PLAN_CACHE.put(key.clone(), None);
 
         let state = crate::app::get_tenant_app_state().await;
         if let Err(error) = state.redis_conn.delete_key(&key).await {

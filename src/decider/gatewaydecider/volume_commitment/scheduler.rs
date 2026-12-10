@@ -252,12 +252,28 @@ impl Scheduler {
     async fn read_cadences(&self) -> Vec<(String, Cadence)> {
         let mut cadences = Vec::new();
         for merchant_id in self.deps.inputs.list_active().await {
-            let Some(inputs) = self.deps.inputs.load(&merchant_id).await else {
+            let Some(inputs) = self.scheduled_inputs(&merchant_id).await else {
                 continue;
             };
             cadences.push((merchant_id, cadence_of(&inputs, &self.deps.config)));
         }
         cadences
+    }
+
+    /// A merchant's contracts, when the scheduler is to forecast them: the feature is on and
+    /// `controller::is_scheduled` admits them. The cache and `GET /schedule` both read through
+    /// here, so the inspection view lists exactly the merchants being run.
+    async fn scheduled_inputs(&self, merchant_id: &str) -> Option<CommitmentInputs> {
+        let inputs = self.deps.inputs.load(merchant_id).await?;
+        if controller::is_scheduled(&inputs, &self.deps.config, Utc::now().timestamp_millis()) {
+            return Some(inputs);
+        }
+        logger::debug!(
+            tag = "volume_commitment",
+            merchant_id = merchant_id,
+            "test cycle not scheduled: past its lifetime or test cycles are off here"
+        );
+        None
     }
 
     /// Every merchant's cadence and how long until its next forecast fires. Read live rather than
@@ -268,7 +284,7 @@ impl Scheduler {
         let mut entries = Vec::new();
 
         for merchant_id in self.deps.inputs.list_active().await {
-            let Some(inputs) = self.deps.inputs.load(&merchant_id).await else {
+            let Some(inputs) = self.scheduled_inputs(&merchant_id).await else {
                 continue;
             };
             let Cadence {

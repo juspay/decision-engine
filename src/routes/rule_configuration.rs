@@ -1,3 +1,4 @@
+use crate::analytics::{serialize_details, AnalyticsRoute, ApiFlow, EventScope, FlowType};
 use crate::auth::AuthorizedMerchant;
 use crate::custom_extractors::{Json, RequestIds, ScopedJson};
 use crate::types::merchant as ETM;
@@ -31,32 +32,23 @@ struct RuleConfigAnalyticsDetails<'a, Request, Response> {
 /// The audit event every rule-config operation records once it succeeds.
 fn record_rule_config_event<Request: Serialize, Response: Serialize>(
     ids: RequestIds,
-    flow_type: crate::analytics::FlowType,
-    route: crate::analytics::AnalyticsRoute,
+    flow_type: FlowType,
+    route: AnalyticsRoute,
     merchant: &AuthorizedMerchant,
     (request, response): (&Request, &Response),
     event_stage: &str,
 ) {
-    crate::analytics::DomainAnalyticsEvent {
-        merchant_id: Some(merchant.as_str().to_string()),
-        request_id: ids.request_id,
-        global_request_id: ids.global_request_id,
-        trace_id: ids.trace_id,
-        status: Some("success".to_string()),
-        details: crate::analytics::serialize_details(&RuleConfigAnalyticsDetails {
+    let scope =
+        EventScope::new(ApiFlow::RuleBasedRouting, route, &ids).for_merchant(merchant.as_str());
+    scope
+        .event(flow_type)
+        .status("success")
+        .details(serialize_details(&RuleConfigAnalyticsDetails {
             request,
             response,
-        }),
-        event_stage: Some(event_stage.to_string()),
-        ..crate::analytics::DomainAnalyticsEvent::new(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::RuleBasedRouting,
-                flow_type,
-            ),
-            route,
-        )
-    }
-    .emit();
+        }))
+        .stage(event_stage)
+        .emit();
 }
 
 /// The dashboard's name for each configuration, as the response messages spell it.
@@ -151,7 +143,7 @@ pub async fn create_rule_config(
     record_rule_config_event(
         ids,
         crate::analytics::refine_rule_config_create_flow_type(&payload.config),
-        crate::analytics::AnalyticsRoute::RuleConfigCreate,
+        AnalyticsRoute::RuleConfigCreate,
         &merchant,
         (&payload, &response),
         "rule_config_created",
@@ -221,7 +213,7 @@ pub async fn get_rule_config(
     record_rule_config_event(
         ids,
         crate::analytics::flow_type_for_rule_config_algorithm_get(&payload.algorithm),
-        crate::analytics::AnalyticsRoute::RuleConfigGet,
+        AnalyticsRoute::RuleConfigGet,
         &merchant,
         (&payload, &response),
         if response.config.is_some() {
@@ -274,7 +266,7 @@ pub async fn update_rule_config(
     record_rule_config_event(
         ids,
         crate::analytics::refine_rule_config_update_flow_type(&payload.config),
-        crate::analytics::AnalyticsRoute::RuleConfigUpdate,
+        AnalyticsRoute::RuleConfigUpdate,
         &merchant,
         (&payload, &response),
         "rule_config_updated",
@@ -326,7 +318,7 @@ pub async fn delete_rule_config(
     record_rule_config_event(
         ids,
         crate::analytics::flow_type_for_rule_config_algorithm_delete(&payload.algorithm),
-        crate::analytics::AnalyticsRoute::RuleConfigDelete,
+        AnalyticsRoute::RuleConfigDelete,
         &merchant,
         (&payload, &response),
         "rule_config_deleted",

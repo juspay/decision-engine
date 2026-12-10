@@ -241,10 +241,11 @@ pub struct UserAuthConfig {
     /// and a caller that omits them is a bug rather than an old build.
     #[serde(default)]
     pub require_explicit_permissions: bool,
-    /// How long (ms) a token found *not* revoked is trusted without re-reading `jwt_revoked:<jti>`
+    /// How long (ms) a token found *not* revoked is trusted without re-reading its revocation state
     /// from Redis, saving one round-trip per authenticated request. The cost is revocation latency:
-    /// a token revoked by `/auth/logout` stays usable for up to this long. Only the "not revoked"
-    /// answer is cached; a revoked token is refused and never re-admitted. `0` disables the cache.
+    /// a pod that misses the pub/sub eviction keeps a token revoked by `/auth/logout` or by a
+    /// password change or reset usable for up to this long. Only the "not revoked" answer is
+    /// cached; a revoked token is refused and never re-admitted. `0` disables the cache.
     #[serde(default)]
     pub jwt_revocation_cache_ttl_ms: u64,
     /// Two-factor authentication (TOTP) for dashboard password logins.
@@ -932,11 +933,23 @@ pub struct CacheConfig {
     pub service_config_ttl: i64,
     #[serde(default = "CacheConfig::default_invalidation_channel")]
     pub invalidation_channel: String,
+    /// Timeout of every Redis command (fred's, replacing `redis.default_command_timeout`). A
+    /// command past it fails, and its caller's fallback applies.
+    #[serde(default = "CacheConfig::default_redis_timeout_ms")]
+    pub redis_timeout_ms: u64,
 }
 
 impl CacheConfig {
     fn default_invalidation_channel() -> String {
         "decision_engine_invalidate".to_string()
+    }
+
+    fn default_redis_timeout_ms() -> u64 {
+        150
+    }
+
+    pub fn redis_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.redis_timeout_ms)
     }
 
     pub fn add_prefix(&self, key: &str) -> String {

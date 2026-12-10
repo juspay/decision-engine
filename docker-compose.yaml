@@ -532,6 +532,25 @@ services:
       retries: 5
       start_period: 5s
 
+  # A Redis of its own for the e2e instance whose Redis is paused and stopped
+  # (tests/api/platform/redis-outage.spec.ts), so the outage reaches no other instance. Started only
+  # when named, as CI does.
+  redis-outage:
+    image: redis:7-alpine
+    container_name: decision-engine-redis-outage
+    profiles:
+      - e2e
+    ports:
+      - "6380:6379"
+    networks:
+      - open-router-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
   db-migrator:
     image: mysql:8.0
     profiles:

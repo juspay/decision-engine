@@ -4,8 +4,7 @@ use crate::custom_extractors::{Json, RequestIds, ScopedJson, ScopedJsonRejection
 use crate::euclid::types::ExperimentEndpoint;
 use crate::{
     analytics::{
-        serialize_details, AnalyticsFlowContext, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent,
-        FlowType,
+        serialize_details, AnalyticsRoute, ApiFlow, DomainAnalyticsEvent, EventScope, FlowType,
     },
     decider::gatewaydecider::{
         flow_new::decider_full_payload_hs_function,
@@ -81,42 +80,17 @@ pub(crate) fn requested_routing_approach(
         .or_else(|| ranking_algorithm.map(ToString::to_string))
 }
 
-fn request_parse_error_response(error: &axum::extract::rejection::JsonRejection) -> ErrorResponse {
-    ErrorResponse {
-        status: "400".to_string(),
-        error_code: "400".to_string(),
-        error_message: "Error parsing request".to_string(),
-        priority_logic_tag: None,
-        routing_approach: None,
-        filter_wise_gateways: None,
-        error_info: UnifiedError {
-            code: "INVALID_INPUT".to_string(),
-            user_message: "Invalid request params. Please verify your input.".to_string(),
-            developer_message: crate::custom_extractors::json_rejection_message(error),
-        },
-        priority_logic_output: None,
-        is_dynamic_mga_enabled: false,
-    }
-}
-
 fn invalid_payment_method_response(developer_message: String) -> ErrorResponse {
-    ErrorResponse {
-        status: "400".to_string(),
-        error_code: "400".to_string(),
-        error_message: "Invalid payment method".to_string(),
-        priority_logic_tag: None,
-        routing_approach: None,
-        filter_wise_gateways: None,
-        error_info: UnifiedError {
-            code: "INVALID_PAYMENT_METHOD".to_string(),
-            user_message:
-                "paymentMethod and paymentMethodType are missing, swapped or do not fit together."
-                    .to_string(),
+    ErrorResponse::new(
+        "400",
+        "400",
+        "Invalid payment method",
+        UnifiedError::new(
+            "INVALID_PAYMENT_METHOD",
+            "paymentMethod and paymentMethodType are missing, swapped or do not fit together.",
             developer_message,
-        },
-        priority_logic_output: None,
-        is_dynamic_mga_enabled: false,
-    }
+        ),
+    )
 }
 
 impl IntoResponse for DecidedGateway {
@@ -127,26 +101,17 @@ impl IntoResponse for DecidedGateway {
 
 /// Runs the decider and records the request hit, the decision and any failure. Callers that
 /// already hold a parsed request use this directly; `decide_gateway` wraps it with the raw-body
-/// read and parse-failure reporting that only an HTTP entry point can do.
+/// read and parse-failure reporting that only an HTTP entry point can do. `scope` carries the
+/// request's merchant and payment IDs.
 pub(crate) async fn run_decider_with_analytics(
     payload: DomainDeciderRequestForApiCallV2,
-    x_request_id: &str,
-    global_request_id: Option<String>,
-    trace_id: Option<String>,
+    scope: &EventScope,
     cpu_start: Instant,
 ) -> Result<DecidedGateway, ErrorResponse> {
     let auth_type = payload.auth_type();
     DomainAnalyticsEvent {
-        merchant_id: Some(payload.merchant_id.clone()),
-        payment_id: Some(payload.payment_id().to_string()),
-        request_id: Some(x_request_id.to_string()),
-        global_request_id: global_request_id.clone(),
-        trace_id: trace_id.clone(),
         auth_type: auth_type.clone(),
-        ..DomainAnalyticsEvent::request_hit(
-            AnalyticsFlowContext::new(ApiFlow::DynamicRouting, FlowType::DecideGatewayRequestHit),
-            AnalyticsRoute::DecideGateway,
-        )
+        ..scope.hit(FlowType::DecideGatewayRequestHit)
     }
     .emit();
 
@@ -162,7 +127,6 @@ pub(crate) async fn run_decider_with_analytics(
             let (payment_method, payment_method_type) = payload.instrument().analytics_columns();
 
             DomainAnalyticsEvent {
-                merchant_id: Some(payload.merchant_id.clone()),
                 routing_approach: Some(routing_approach),
                 gateway: Some(decided_gateway.decided_gateway.clone()),
                 status: Some("success".to_string()),
@@ -182,10 +146,6 @@ pub(crate) async fn run_decider_with_analytics(
                         reset_approach: &decided_gateway.reset_approach,
                     },
                 }),
-                payment_id: Some(payload.payment_id().to_string()),
-                request_id: Some(x_request_id.to_string()),
-                global_request_id,
-                trace_id,
                 event_stage: Some("gateway_decided".to_string()),
                 payment_method_type,
                 payment_method,
@@ -193,13 +153,7 @@ pub(crate) async fn run_decider_with_analytics(
                 card_network: payload.card_network(),
                 currency: Some(payload.currency()),
                 country: payload.country(),
-                ..DomainAnalyticsEvent::new(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayDecision,
-                    ),
-                    AnalyticsRoute::DecideGateway,
-                )
+                ..scope.event(FlowType::DecideGatewayDecision)
             }
             .emit_decision();
             Ok(decided_gateway)
@@ -211,29 +165,16 @@ pub(crate) async fn run_decider_with_analytics(
                 e.routing_approach.as_ref(),
             );
             DomainAnalyticsEvent {
-                merchant_id: Some(payload.merchant_id.clone()),
-                payment_id: Some(payload.payment_id().to_string()),
-                request_id: Some(x_request_id.to_string()),
-                global_request_id,
-                trace_id,
                 routing_approach,
                 details: serialize_details(&DecideGatewayFailureDetail {
-                    request_id: x_request_id,
+                    request_id: scope.request_id.as_deref().unwrap_or_default(),
                     request: &payload,
                     routing_approach: e.routing_approach.as_ref(),
                     response: &e,
                 }),
                 event_stage: Some("request_failed".to_string()),
                 auth_type,
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayError,
-                    ),
-                    AnalyticsRoute::DecideGateway,
-                    e.error_code.clone(),
-                    e.error_message.clone(),
-                )
+                ..scope.refused(FlowType::DecideGatewayError, &e)
             }
             .emit();
             Err(e)
@@ -248,12 +189,16 @@ pub async fn decide_gateway(
 ) -> Result<DecidedGateway, ErrorResponse> {
     let cpu_start = Instant::now();
 
-    let RequestIds {
-        request_id,
-        global_request_id,
-        trace_id,
-    } = RequestIds::from_headers(&headers);
-    let x_request_id = request_id.unwrap_or_else(|| "unknown".to_string());
+    let ids = RequestIds::from_headers(&headers);
+    let x_request_id = ids
+        .request_id
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
+    // An absent x-request-id is recorded as "unknown".
+    let scope = EventScope {
+        request_id: Some(x_request_id.clone()),
+        ..EventScope::new(ApiFlow::DynamicRouting, AnalyticsRoute::DecideGateway, &ids)
+    };
     // Mask values by default and consolidate header diagnostics into one event.
     logger::debug!(
         tag = "DecideGateway",
@@ -279,35 +224,35 @@ pub async fn decide_gateway(
             let (error_code, error_message) = e.analytics_code_and_message();
             let analytics_stage = e.analytics_stage().to_string();
             let error_response = e.into_error_response();
-            DomainAnalyticsEvent {
-                request_id: Some(x_request_id.clone()),
-                global_request_id: global_request_id.clone(),
-                trace_id: trace_id.clone(),
-                details: serialize_details(&DecideGatewayReadFailureDetail {
-                    request_id: &x_request_id,
-                    response: &error_response,
-                }),
-                event_stage: Some(analytics_stage),
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayError,
-                    ),
-                    AnalyticsRoute::DecideGateway,
+            scope
+                .error(
+                    FlowType::DecideGatewayError,
                     error_code,
                     error_message.to_string(),
                 )
-            }
-            .emit();
+                .details(serialize_details(&DecideGatewayReadFailureDetail {
+                    request_id: &x_request_id,
+                    response: &error_response,
+                }))
+                .stage(analytics_stage)
+                .emit();
             return Err(error_response);
         }
+    };
+    // A parsed body names its merchant and payment, so even its refusal joins that payment's trail.
+    let scope = match &parsed {
+        Ok(payload) => scope.for_payment(&payload.merchant_id, payload.payment_id()),
+        Err(_) => scope,
     };
     let api_decider_request = match parsed {
         Ok(payload) => match payload.check_payment_method() {
             Ok(_) => Ok(payload),
             Err(error) => Err(invalid_payment_method_response(error.to_string())),
         },
-        Err(e) => Err(request_parse_error_response(&e)),
+        Err(e) => Err(ErrorResponse::request_parse_error(
+            "Error parsing request",
+            crate::custom_extractors::json_rejection_message(&e),
+        )),
     };
     let result = match api_decider_request {
         Ok(payload) => {
@@ -318,37 +263,18 @@ pub async fn decide_gateway(
             if !payload.payment_id().is_empty() {
                 span.record("payment_id", payload.payment_id());
             }
-            run_decider_with_analytics(
-                payload,
-                &x_request_id,
-                global_request_id,
-                trace_id,
-                cpu_start,
-            )
-            .await
+            run_decider_with_analytics(payload, &scope, cpu_start).await
         }
         Err(error_response) => {
-            DomainAnalyticsEvent {
-                request_id: Some(x_request_id.clone()),
-                global_request_id,
-                trace_id,
-                details: serialize_details(&DecideGatewayParseFailureDetail {
+            scope
+                .refused(FlowType::DecideGatewayError, &error_response)
+                .details(serialize_details(&DecideGatewayParseFailureDetail {
                     request_id: &x_request_id,
                     raw_request: masking::Secret::new(String::from_utf8_lossy(&body).into_owned()),
                     response: &error_response,
-                }),
-                event_stage: Some("request_parse_failed".to_string()),
-                ..DomainAnalyticsEvent::error(
-                    AnalyticsFlowContext::new(
-                        ApiFlow::DynamicRouting,
-                        FlowType::DecideGatewayError,
-                    ),
-                    AnalyticsRoute::DecideGateway,
-                    error_response.error_code.clone(),
-                    error_response.error_message.clone(),
-                )
-            }
-            .emit();
+                }))
+                .stage("request_parse_failed")
+                .emit();
             Err(error_response)
         }
     };

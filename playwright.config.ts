@@ -25,7 +25,16 @@ const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:8080'
 const API_BASE_URL_B = process.env.API_BASE_URL_B || 'http://localhost:8099'
 // A third instance with two-factor authentication required, for tests/api/auth/two-factor.spec.ts.
 const API_BASE_URL_2FA = process.env.API_BASE_URL_2FA || 'http://localhost:8097'
+// A fourth instance on a Redis of its own (compose's `redis-outage`), which
+// tests/api/platform/redis-outage.spec.ts pauses and stops. Started in CI; locally only with
+// PW_REDIS_OUTAGE=1, after `docker compose up -d redis-outage`.
+const API_BASE_URL_REDIS_OUTAGE = process.env.API_BASE_URL_REDIS_OUTAGE || 'http://localhost:8096'
+const REDIS_OUTAGE_PORT = process.env.REDIS_OUTAGE_PORT || '6380'
+const START_REDIS_OUTAGE_INSTANCE = !!(process.env.CI || process.env.PW_REDIS_OUTAGE)
 const UI_BASE_URL = process.env.UI_BASE_URL || 'http://localhost:5173'
+// tests/helpers/cards-stub.js, standing in for Hyperswitch's cards API for every API instance.
+const CARDS_STUB_URL = process.env.CARDS_STUB_URL || 'http://localhost:4455'
+const CARDS_STUB_ENV = { DECISION_ENGINE__HYPERSWITCH_SERVICE__BASE_URL: CARDS_STUB_URL }
 
 /**
  * Start the app processes ourselves unless something else already owns them — `run-e2e.js` boots the
@@ -34,6 +43,11 @@ const UI_BASE_URL = process.env.UI_BASE_URL || 'http://localhost:5173'
 const webServer = process.env.PW_NO_WEBSERVER
   ? undefined
   : [
+      {
+        command: `node tests/helpers/cards-stub.js ${new URL(CARDS_STUB_URL).port}`,
+        url: `${CARDS_STUB_URL}/health`,
+        reuseExistingServer: !process.env.CI,
+      },
       {
         // Built by CI's `cargo build --no-default-features --features postgres` step.
         command: './target/debug/open_router',
@@ -49,7 +63,11 @@ const webServer = process.env.PW_NO_WEBSERVER
         // Merged over process.env, so CI's other DECISION_ENGINE__ overrides still apply.
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__USER_AUTH__SUPER_ADMIN_EMAILS: SUPER_ADMIN_EMAIL,
+          // This instance runs the settlement ingest worker; a short tick keeps
+          // tests/api/cost/stale-ingestion.spec.ts from waiting out the 60s default.
+          DECISION_ENGINE__COST_INGESTION__WORKER_INTERVAL_SECS: '2',
         },
       },
       {
@@ -63,6 +81,7 @@ const webServer = process.env.PW_NO_WEBSERVER
         stderr: 'pipe' as const,
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_B).port,
           DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
           DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
@@ -82,6 +101,7 @@ const webServer = process.env.PW_NO_WEBSERVER
         stderr: 'pipe' as const,
         env: {
           ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
           DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_2FA).port,
           DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
           DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
@@ -92,6 +112,23 @@ const webServer = process.env.PW_NO_WEBSERVER
             '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
         },
       },
+      ...(START_REDIS_OUTAGE_INSTANCE ? [{
+        // The Redis-outage instance. Same database, its own Redis, no background workers.
+        command: './target/debug/open_router',
+        url: `${API_BASE_URL_REDIS_OUTAGE}/health`,
+        reuseExistingServer: !process.env.CI,
+        timeout: 180_000,
+        stdout: 'pipe' as const,
+        stderr: 'pipe' as const,
+        env: {
+          ...(process.env as Record<string, string>),
+          ...CARDS_STUB_ENV,
+          DECISION_ENGINE__SERVER__PORT: new URL(API_BASE_URL_REDIS_OUTAGE).port,
+          DECISION_ENGINE__REDIS__PORT: REDIS_OUTAGE_PORT,
+          DECISION_ENGINE__VOLUME_COMMITMENT__ENABLED: 'false',
+          DECISION_ENGINE__COST_INGESTION__WORKER_ENABLED: 'false',
+        },
+      }] : []),
       {
         command: 'npm --prefix website run dev',
         url: UI_BASE_URL,

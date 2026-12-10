@@ -1,8 +1,9 @@
 use crate::app::{get_tenant_app_state, APP_STATE};
-use crate::auth::{self, TOKEN_TYPE_HS_REDIRECT, TOKEN_TYPE_STANDARD, TOKEN_TYPE_SUPER_ADMIN_VIEW};
+use crate::auth::{self, TokenType};
 use crate::custom_extractors::Json;
 use crate::error::{self, ContainerError, ResultContainerExt, UserAuthError};
 use crate::generics::Repository;
+use crate::storage::types::{db_bool, is_set};
 use crate::storage::types::{
     MerchantAccountNew, NewUser, NewUserMerchant, User, UserEmailVerifiedUpdate, UserMerchant,
     UserMerchantIdUpdate,
@@ -12,7 +13,6 @@ use crate::types::merchant::merchant_account::load_merchant_by_merchant_id;
 use crate::utils::date_time;
 use axum::extract::Query;
 use axum::http::HeaderMap;
-use diesel::associations::HasTable;
 use diesel::{BoolExpressionMethods, ExpressionMethods};
 use error_stack::ResultExt;
 use masking::{PeekInterface, Secret};
@@ -23,6 +23,9 @@ use crate::storage::backend::schema::users::dsl;
 use crate::storage::backend::schema::user_merchants::dsl as um_dsl;
 
 const JWT_DENYLIST_PREFIX: &str = "jwt_revoked:";
+
+/// Per-user cutoff in unix seconds. Tokens issued before it are refused.
+const JWT_VALID_AFTER_PREFIX: &str = "jwt_valid_after:";
 
 /// One-time SSO handoff codes (HS → DE merchant redirect). The code — never a session token —
 /// is what travels in the redirect URL; it is single-use and short-lived.
@@ -277,14 +280,8 @@ pub async fn signup(
             password_hash,
             merchant_id: requested_merchant_id.clone(),
             role: "admin".to_string(),
-            #[cfg(feature = "mysql")]
-            is_active: 1,
-            #[cfg(feature = "postgres")]
-            is_active: true,
-            #[cfg(feature = "mysql")]
-            email_verified: 0,
-            #[cfg(feature = "postgres")]
-            email_verified: false,
+            is_active: db_bool(true),
+            email_verified: db_bool(false),
             created_at: now,
         };
 
@@ -336,14 +333,8 @@ pub async fn signup(
         password_hash,
         merchant_id: requested_merchant_id.clone(),
         role: "admin".to_string(),
-        #[cfg(feature = "mysql")]
-        is_active: 1,
-        #[cfg(feature = "postgres")]
-        is_active: true,
-        #[cfg(feature = "mysql")]
-        email_verified: 1,
-        #[cfg(feature = "postgres")]
-        email_verified: true,
+        is_active: db_bool(true),
+        email_verified: db_bool(true),
         created_at: now,
     };
 
@@ -384,7 +375,7 @@ pub async fn signup(
         &payload.email,
         requested_merchant_id.as_deref().unwrap_or(""),
         "admin",
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -439,16 +430,7 @@ pub async fn login(
         return Err(error::ContainerError::from(UserAuthError::AccountInactive));
     }
 
-    let email_verified = {
-        #[cfg(feature = "mysql")]
-        {
-            user.email_verified != 0
-        }
-        #[cfg(feature = "postgres")]
-        {
-            user.email_verified
-        }
-    };
+    let email_verified = is_set(user.email_verified);
     if global_config.user_auth.email_verification_enabled && !email_verified {
         return Err(error::ContainerError::from(UserAuthError::EmailNotVerified));
     }
@@ -491,7 +473,7 @@ pub(crate) async fn issue_session(
         &user.email,
         &active_merchant_id,
         &role,
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -523,7 +505,7 @@ pub async fn create_merchant(
     // Only a full standard account session may create a merchant. HS-redirect sessions have no
     // real user row (would attach to a phantom user); super-admin-view sessions are scoped to
     // viewing someone else's merchant and must not mint merchants under the admin's own account.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -567,7 +549,7 @@ pub async fn create_merchant(
             &claims.email,
             &merchant_id,
             "admin",
-            TOKEN_TYPE_STANDARD,
+            TokenType::Standard,
             global_config.user_auth.jwt_secret.peek(),
             global_config.user_auth.jwt_expiry_seconds,
         )
@@ -595,17 +577,8 @@ pub async fn create_merchant(
     {
         use crate::storage::backend::schema::users::dsl as u_dsl;
 
-        let conn = &app_state
-            .db
-            .get_conn()
-            .await
-            .change_error(UserAuthError::StorageError)?;
-        crate::generics::generic_update_if_present::<
-            <User as diesel::associations::HasTable>::Table,
-            UserMerchantIdUpdate,
-            _,
-        >(
-            conn,
+        User::update_where(
+            &app_state.db,
             u_dsl::user_id.eq(claims.user_id.clone()),
             UserMerchantIdUpdate {
                 merchant_id: Some(merchant_id.clone()),
@@ -624,7 +597,7 @@ pub async fn create_merchant(
         &claims.email,
         &merchant_id,
         "admin",
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -671,14 +644,11 @@ pub async fn switch_merchant(
     // A standard session moves within its DE memberships; a handed-over or super-admin-view one
     // moves within the node it was granted. Exit is unaffected by switching: it rebuilds the
     // admin's own session from the user id and the roster, neither of which a switch changes.
-    match claims.token_type.as_str() {
-        TOKEN_TYPE_STANDARD => switch_within_memberships(claims, payload, &global_config).await,
-        TOKEN_TYPE_HS_REDIRECT | TOKEN_TYPE_SUPER_ADMIN_VIEW => {
+    match claims.token_type {
+        TokenType::Standard => switch_within_memberships(claims, payload, &global_config).await,
+        TokenType::HsRedirect | TokenType::SuperAdminView => {
             switch_within_grant(claims, payload, &global_config).await
         }
-        _ => Err(error::ContainerError::from(
-            UserAuthError::UnsupportedOperation,
-        )),
     }
 }
 
@@ -700,7 +670,7 @@ async fn switch_within_memberships(
         &claims.email,
         &target.merchant_id,
         &target.role,
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -742,7 +712,7 @@ async fn switch_within_grant(
         &claims.role,
         // Kept as it was, so a super-admin view stays one — and stays able to Exit — rather than
         // turning into a handed-over session by moving inside itself.
-        &claims.token_type,
+        claims.token_type,
         Some(&grant),
         // Carried forward, so a limited session cannot switch its way into more.
         claims.perms.as_deref(),
@@ -781,6 +751,8 @@ pub struct ChangePasswordRequest {
 #[derive(Debug, Serialize)]
 pub struct ChangePasswordResponse {
     pub message: String,
+    /// Replaces the caller's token, which the change revoked along with every other session.
+    pub token: Secret<String>,
 }
 
 #[axum::debug_handler]
@@ -798,7 +770,7 @@ pub async fn change_password(
 
     // Account management requires a full standard session. A super-admin-view session acts on
     // another merchant's dashboard and must never touch the admin's own credentials from there.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -824,18 +796,12 @@ pub async fn change_password(
     let new_hash = auth::hash_password(payload.new_password.peek())
         .change_context(UserAuthError::PasswordHashingFailed)?;
 
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
+    // Revoke first so a failure leaves the old password with no sessions rather than the new
+    // password with a stolen one
+    revoke_user_sessions(&app_state, &global_config, &claims.sub).await?;
 
-    crate::generics::generic_update_if_present::<
-        <User as HasTable>::Table,
-        crate::storage::types::UserPasswordUpdate,
-        _,
-    >(
-        &conn,
+    User::update_where(
+        &app_state.db,
         dsl::user_id.eq(claims.sub),
         crate::storage::types::UserPasswordUpdate {
             password_hash: new_hash,
@@ -844,8 +810,21 @@ pub async fn change_password(
     .await
     .change_context(UserAuthError::StorageError)?;
 
+    // Issued after the cutoff, so it survives the revocation above
+    let token = auth::generate_jwt(
+        &claims.user_id,
+        &claims.email,
+        &claims.merchant_id,
+        &claims.role,
+        TokenType::Standard,
+        global_config.user_auth.jwt_secret.peek(),
+        global_config.user_auth.jwt_expiry_seconds,
+    )
+    .change_context(UserAuthError::TokenGenerationFailed)?;
+
     Ok(Json(ChangePasswordResponse {
         message: "Password updated successfully.".to_string(),
+        token: Secret::new(token),
     }))
 }
 
@@ -915,7 +894,7 @@ pub async fn invite_member(
     // Only a full standard session may manage identity. HS-redirect tokens could otherwise mint
     // persistent real accounts from a leaked short-lived token; a super-admin-view session must not
     // add members to a merchant it is merely inspecting.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -1026,14 +1005,8 @@ pub async fn invite_member(
             password_hash,
             merchant_id: None,
             role: role.clone(),
-            #[cfg(feature = "mysql")]
-            is_active: 1,
-            #[cfg(feature = "postgres")]
-            is_active: true,
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            is_active: db_bool(true),
+            email_verified: db_bool(true),
             created_at: now,
         };
 
@@ -1157,6 +1130,8 @@ pub async fn list_members(
 
 fn generate_random_password() -> String {
     use rand::Rng;
+    // thread_rng in rand 0.8 is ChaCha12 seeded and reseeded from the OS, a CSPRNG
+    // Safe for generating secrets
     let mut rng = rand::thread_rng();
     let uppercase = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let lowercase = b"abcdefghijklmnopqrstuvwxyz";
@@ -1221,6 +1196,7 @@ pub async fn logout(
                 );
             })
             .change_context(UserAuthError::StorageError)?;
+        broadcast_logout(&claims.jti).await;
     }
 
     Ok(Json(
@@ -1243,7 +1219,7 @@ pub async fn me(
     // requests it would actually be refused on never disagree.
     let permissions = claims.permissions(global_config.user_auth.require_explicit_permissions);
 
-    if claims.token_type == TOKEN_TYPE_HS_REDIRECT {
+    if claims.token_type == TokenType::HsRedirect {
         // A session handed over from Hyperswitch has no DE user behind it, so both the account
         // context and the switcher come from the tree: the scope's own ancestry, and the scopes
         // under the node the handoff granted. A profile grant yields the one scope it already sits
@@ -1287,16 +1263,13 @@ pub async fn me(
         // Roster is keyed off the signed `email` claim, not the DB row, so the check matches the
         // identity the rest of this session authorizes against.
         is_super_admin: is_super_admin(&global_config, &claims),
-        is_super_admin_view: claims.token_type == TOKEN_TYPE_SUPER_ADMIN_VIEW,
+        is_super_admin_view: claims.token_type == TokenType::SuperAdminView,
         permissions,
         email: user.email,
         merchant_id: claims.merchant_id,
         // The role the session's token carries, which is what its requests are checked against.
         role: claims.role,
-        #[cfg(feature = "mysql")]
-        email_verified: user.email_verified != 0,
-        #[cfg(feature = "postgres")]
-        email_verified: user.email_verified,
+        email_verified: is_set(user.email_verified),
         recovery_codes_remaining,
         merchants,
         hierarchy,
@@ -1358,9 +1331,9 @@ fn is_super_admin(global_config: &crate::config::GlobalConfig, claims: &auth::Jw
 
 /// The roster decision itself, taking the list rather than the whole config so it can be tested.
 fn roster_admits(roster: &[String], claims: &auth::JwtClaims) -> bool {
-    if claims.token_type != TOKEN_TYPE_STANDARD && claims.token_type != TOKEN_TYPE_SUPER_ADMIN_VIEW
-    {
-        return false;
+    match claims.token_type {
+        TokenType::Standard | TokenType::SuperAdminView => {}
+        TokenType::HsRedirect => return false,
     }
 
     !claims.email.is_empty()
@@ -1623,29 +1596,24 @@ pub async fn reset_password(
         .filter(|user_id| !user_id.is_empty())
         .ok_or(UserAuthError::InvalidResetToken)?;
 
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
+    let global_config = APP_STATE
+        .get()
+        .map(|s| s.global_config.clone())
+        .ok_or(UserAuthError::StorageError)?;
+
+    // A reset is how a compromised account is recovered, so it ends every existing session
+    revoke_user_sessions(&app_state, &global_config, &user_id).await?;
 
     // The reset link only ever goes to the address on the account, and the token above is
     // single-use, so reaching this point proves the caller reads that mailbox — the same proof
     // the verification link asks for. Settling both here is what lets someone whose verification
     // token lapsed get back in: they reset, and the account is verified by the act of resetting.
-    let rows_updated = crate::generics::generic_update_if_present::<
-        <User as HasTable>::Table,
-        crate::storage::types::UserPasswordResetUpdate,
-        _,
-    >(
-        &conn,
+    let rows_updated = User::update_where(
+        &app_state.db,
         dsl::user_id.eq(user_id.clone()),
         crate::storage::types::UserPasswordResetUpdate {
             password_hash: new_hash,
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await
@@ -1685,24 +1653,11 @@ pub async fn verify_email(
         .filter(|user_id| !user_id.is_empty())
         .ok_or(UserAuthError::InvalidVerificationToken)?;
 
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
-
-    let rows_updated = crate::generics::generic_update_if_present::<
-        <User as HasTable>::Table,
-        UserEmailVerifiedUpdate,
-        _,
-    >(
-        &conn,
+    let rows_updated = User::update_where(
+        &app_state.db,
         dsl::user_id.eq(user_id.clone()),
         UserEmailVerifiedUpdate {
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await
@@ -1750,20 +1705,28 @@ pub async fn verify_jwt_not_revoked(
 
     let app_state = get_tenant_app_state().await;
     let deny_key = format!("{}{}", JWT_DENYLIST_PREFIX, claims.jti);
-    // EXISTS answers absent with `false`, so only a failed Redis call reaches the error arm.
-    match app_state.redis_conn.key_exists(&deny_key).await {
-        // On the denylist: refused, and never cached.
-        Ok(true) => return Err(ContainerError::from(UserAuthError::InvalidToken)),
-        // Confirmed absent from the denylist — the only answer worth remembering.
-        Ok(false) => {
+    let valid_after_key = format!("{}{}", JWT_VALID_AFTER_PREFIX, claims.sub);
+    // Absent keys answer `false` and `None`, so only a failed Redis call reaches the error arm.
+    let (denied, valid_after) = tokio::join!(
+        app_state.redis_conn.key_exists(&deny_key),
+        app_state.redis_conn.get_key_opt::<u64>(&valid_after_key),
+    );
+    match (denied, valid_after) {
+        // Logged out, or issued before the user's sessions were revoked. Refused and never cached.
+        (Ok(true), _) => return Err(ContainerError::from(UserAuthError::InvalidToken)),
+        (Ok(false), Ok(Some(cutoff))) if claims.iat < cutoff => {
+            return Err(ContainerError::from(UserAuthError::InvalidToken));
+        }
+        // Confirmed live on both counts, the only answer worth remembering.
+        (Ok(false), Ok(_)) => {
             if cache_ttl_ms > 0 {
                 jwt_live_cache(cache_ttl_ms).store(claims.jti.clone(), true);
             }
         }
-        // Denylist unreadable: the token may have been revoked, so it is refused until the
-        // denylist can be read again.
-        Err(err) => {
-            crate::logger::warn!(error = ?err, "JWT denylist unreadable; refusing the session");
+        // Either check unreadable. The token may have been revoked, so it is refused until
+        // Redis answers again.
+        (Err(err), _) | (_, Err(err)) => {
+            crate::logger::warn!(error = ?err, "JWT revocation state unreadable; refusing the session");
             return Err(ContainerError::from(UserAuthError::SessionCheckUnavailable));
         }
     }
@@ -1771,13 +1734,87 @@ pub async fn verify_jwt_not_revoked(
     Ok(claims)
 }
 
+/// Ends every session `user_id` holds now by refusing tokens issued before this second.
+async fn revoke_user_sessions(
+    app_state: &crate::app::TenantAppState,
+    global_config: &crate::config::GlobalConfig,
+    user_id: &str,
+) -> Result<(), ContainerError<UserAuthError>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .change_error(UserAuthError::StorageError)?
+        .as_secs();
+    let user_auth = &global_config.user_auth;
+    // Outlives every token issued before now
+    let ttl = user_auth
+        .jwt_expiry_seconds
+        .max(user_auth.hs_redirect_jwt_expiry_seconds)
+        .max(1);
+    let key = format!("{}{}", JWT_VALID_AFTER_PREFIX, user_id);
+    app_state
+        .redis_conn
+        .set_key_with_ttl(&key, now, i64::try_from(ttl).unwrap_or(i64::MAX))
+        .await
+        .inspect_err(|error| {
+            crate::logger::error!(?error, "Could not revoke the user's existing sessions");
+        })
+        .change_context(UserAuthError::StorageError)?;
+    broadcast_sessions_revoked(user_id).await;
+    Ok(())
+}
+
+static JWT_LIVE_CACHE: std::sync::OnceLock<crate::redis::mem_cache::TypedCache<bool>> =
+    std::sync::OnceLock::new();
+
 /// Tokens seen as not revoked, keyed by `jti`. Built on the first call, so the TTL is whatever
 /// config held then — config is read once per process and never changes at runtime. Capacity is
 /// sized for the concurrent sessions one process serves; entries expire on their own.
 fn jwt_live_cache(ttl_ms: u64) -> &'static crate::redis::mem_cache::TypedCache<bool> {
-    static CACHE: std::sync::OnceLock<crate::redis::mem_cache::TypedCache<bool>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| crate::redis::mem_cache::TypedCache::new(ttl_ms, 50_000))
+    JWT_LIVE_CACHE.get_or_init(|| crate::redis::mem_cache::TypedCache::new(ttl_ms, 50_000))
+}
+
+/// Forget that `jti` was live on this pod. A no-op while the cache is unused.
+pub(crate) fn evict_live_session(jti: &str) {
+    if let Some(cache) = JWT_LIVE_CACHE.get() {
+        cache.remove(jti);
+    }
+}
+
+/// Forget every session seen live on this pod. A no-op while the cache is unused.
+pub(crate) fn clear_live_sessions() {
+    if let Some(cache) = JWT_LIVE_CACHE.get() {
+        cache.clear();
+    }
+}
+
+/// Whether this process caches live sessions, and so has copies other pods must drop.
+fn live_cache_enabled() -> bool {
+    APP_STATE
+        .get()
+        .is_some_and(|state| state.global_config.user_auth.jwt_revocation_cache_ttl_ms > 0)
+}
+
+/// Drop a logged-out session from every pod's live cache. Best effort, the cache TTL is the
+/// backstop.
+async fn broadcast_logout(jti: &str) {
+    evict_live_session(jti);
+    if live_cache_enabled() {
+        crate::redis::invalidation::publish(crate::redis::invalidation::CacheKind::JwtRevoked(
+            jti.to_string(),
+        ))
+        .await;
+    }
+}
+
+/// Drop a user's sessions from every pod's live cache. Best effort, as `broadcast_logout`.
+async fn broadcast_sessions_revoked(user_id: &str) {
+    clear_live_sessions();
+    if live_cache_enabled() {
+        crate::redis::invalidation::publish(
+            crate::redis::invalidation::CacheKind::SessionsRevoked(user_id.to_string()),
+        )
+        .await;
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1996,7 +2033,7 @@ pub async fn exchange_merchant_token(
         &email,
         &merchant_id,
         "admin",
-        TOKEN_TYPE_HS_REDIRECT,
+        TokenType::HsRedirect,
         Some(&grant),
         perms.as_deref(),
         global_config.user_auth.jwt_secret.peek().as_str(),
@@ -2040,7 +2077,7 @@ pub async fn enter_merchant(
 
     // Entry is only from a full standard session. A view session must Exit first — re-entering from
     // one would strand the admin with no way back to their own session.
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -2066,7 +2103,7 @@ pub async fn enter_merchant(
         &claims.email,
         &payload.merchant_id,
         "admin",
-        TOKEN_TYPE_SUPER_ADMIN_VIEW,
+        TokenType::SuperAdminView,
         Some(&grant),
         // Named rather than left absent, exactly as `generate_jwt` does, so the reading never
         // depends on the explicit-permissions flag for a session Decision Engine issued.
@@ -2102,7 +2139,7 @@ pub async fn exit_merchant(
 
     let claims = verify_jwt_not_revoked(token, global_config.user_auth.jwt_secret.peek()).await?;
 
-    if claims.token_type != TOKEN_TYPE_SUPER_ADMIN_VIEW {
+    if claims.token_type != TokenType::SuperAdminView {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -2132,7 +2169,7 @@ pub async fn exit_merchant(
         &user.email,
         &home_merchant_id,
         &role,
-        TOKEN_TYPE_STANDARD,
+        TokenType::Standard,
         global_config.user_auth.jwt_secret.peek(),
         global_config.user_auth.jwt_expiry_seconds,
     )
@@ -2208,7 +2245,7 @@ pub async fn lookup_merchants(
 
     let claims = verify_jwt_not_revoked(token, global_config.user_auth.jwt_secret.peek()).await?;
 
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(error::ContainerError::from(
             UserAuthError::UnsupportedOperation,
         ));
@@ -2419,14 +2456,14 @@ mod tests {
         }
     }
 
-    fn claims_for(token_type: &str, email: &str) -> auth::JwtClaims {
+    fn claims_for(token_type: TokenType, email: &str) -> auth::JwtClaims {
         auth::JwtClaims {
             sub: "u1".to_string(),
             user_id: "u1".to_string(),
             email: email.to_string(),
             merchant_id: "pro_1".to_string(),
             role: "admin".to_string(),
-            token_type: token_type.to_string(),
+            token_type,
             jti: "jti".to_string(),
             exp: 0,
             iat: 0,
@@ -2472,7 +2509,7 @@ mod tests {
         let roster = vec!["admin@example.com".to_string()];
         assert!(!roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_HS_REDIRECT, "admin@example.com")
+            &claims_for(TokenType::HsRedirect, "admin@example.com")
         ));
     }
 
@@ -2481,17 +2518,17 @@ mod tests {
         let roster = vec!["admin@example.com".to_string()];
         assert!(roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "admin@example.com")
+            &claims_for(TokenType::Standard, "admin@example.com")
         ));
         // A view session is already inside the feature and needs the roster re-checked to Exit.
         assert!(roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_SUPER_ADMIN_VIEW, "admin@example.com")
+            &claims_for(TokenType::SuperAdminView, "admin@example.com")
         ));
         // Emails are not case-sensitive.
         assert!(roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "Admin@Example.COM")
+            &claims_for(TokenType::Standard, "Admin@Example.COM")
         ));
     }
 
@@ -2500,16 +2537,16 @@ mod tests {
         let roster = vec!["admin@example.com".to_string()];
         assert!(!roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "someone@example.com")
+            &claims_for(TokenType::Standard, "someone@example.com")
         ));
         assert!(!roster_admits(
             &roster,
-            &claims_for(TOKEN_TYPE_STANDARD, "")
+            &claims_for(TokenType::Standard, "")
         ));
         // An empty roster admits nobody, however the session was issued.
         assert!(!roster_admits(
             &[],
-            &claims_for(TOKEN_TYPE_STANDARD, "admin@example.com")
+            &claims_for(TokenType::Standard, "admin@example.com")
         ));
     }
 

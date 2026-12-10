@@ -1,27 +1,12 @@
+use crate::app::get_tenant_app_state;
 use crate::error::ApiError;
 use crate::generics::Repository;
-use serde::{Deserialize, Serialize};
-// use db::eulermeshimpl::meshConfig;
-// use db::mesh::internal;
-// use eulerhs::prelude::*;
-use crate::app::get_tenant_app_state;
+use crate::storage::backend::schema::card_info::dsl;
 use crate::storage::types::CardInfo as DBCardInfo;
 use crate::types::card::card_type::{to_card_type, CardType};
 use crate::types::card::isin::{to_isin, Isin};
-// use types::utils::dbconfig::getEulerDbConf;
-// use juspay::extra::parsing::{Parsed, Step, around, parseField, project, liftPure};
-// use juspay::extra::text::emptyTextAsNothing;
-// use juspay::extra::secret::SecretContext;
-// use eulerhs::extra::combinators::toDomainAll;
-// use eulerhs::language::MonadFlow;
-// use control::category;
-// use data::reflection::Given;
-// use ghc::typelits::KnownSymbol;
-// use named::*;
-// use optics::core::review;
-// use sequelize::{Clause, Term};
-use crate::storage::backend::schema::card_info::dsl;
 use diesel::*;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
 pub struct CardInfo {
@@ -65,39 +50,6 @@ impl TryFrom<DBCardInfo> for CardInfo {
 
 // #TOD implement db calls
 
-// pub async fn getDBCardInfoByIsin(
-//     isin: Isin,
-// ) -> Result<Option<DB::CardInfo>, MeshError> {
-//     let dbConf = getEulerDbConf::<DB::CardInfoT>().await?;
-//     findOneRow(
-//         dbConf,
-//         meshConfig(),
-//         vec![Clause::Is(DB::cardIsin, Term::Eq(review(isinText, isin)))],
-//     )
-//     .await
-// }
-
-// pub async fn get_feature_by_name(
-//     app_state: &crate::app::TenantAppState,
-//     feature_name: &str,
-// ) -> Option<Feature> {
-//     // Try to find the feature using diesel
-//     match crate::generics::generic_find_one_optional::<
-//         <DBFeature as HasTable>::Table,
-//         _,
-//         DBFeature
-//     >(
-//         &app_state.db,
-//         dsl::name.eq(feature_name.to_owned()),
-//     )
-//     .await
-//     {
-//         Ok(Some(db_feature)) => Some(db_feature.into()),
-//         Ok(None) => None,
-//         Err(_) => None, // Silently handle any errors by returning None
-//     }
-// }
-
 // implement get_card_info__by_isin
 
 pub async fn getCardInfoByIsin(isin: Isin) -> Option<CardInfo> {
@@ -137,44 +89,3 @@ pub async fn getAllCardInfoByIsins(isin_list: Vec<Isin>) -> Vec<CardInfo> {
 }
 
 // --done
-
-// pub async fn getCardInfoByIsin(
-//     isin: Isin,
-// ) -> Option<CardInfo> {
-//     let dbRes = getDBCardInfoByIsin(isin).await;
-//     toDomainAll(
-//         dbRes,
-//         parseCardInfo,
-//         named::function_name("getCardInfoByIsin"),
-//         named::parser_name("parseCardInfo"),
-//     )
-//     .await
-// }
-
-// pub async fn getDBAllCardInfoByIsins(
-//     isinList: Vec<Isin>,
-// ) -> Result<Vec<DB::CardInfo>, MeshError> {
-//     let dbConf = getEulerDbConf::<DB::CardInfoT>().await?;
-//     findAllRows(
-//         dbConf,
-//         meshConfig(),
-//         vec![Clause::Is(
-//             DB::cardIsin,
-//             Term::In(isinList.iter().map(|isin| review(isinText, isin)).collect()),
-//         )],
-//     )
-//     .await
-// }
-
-// pub async fn getAllCardInfoByIsins(
-//     isinList: Vec<Isin>,
-// ) -> Vec<CardInfo> {
-//     let dbRes = getDBAllCardInfoByIsins(isinList).await;
-//     toDomainAll(
-//         dbRes,
-//         parseCardInfo,
-//         named::function_name("getAllCardInfoByIsins"),
-//         named::parser_name("parseCardInfo"),
-//     )
-//     .await
-// }

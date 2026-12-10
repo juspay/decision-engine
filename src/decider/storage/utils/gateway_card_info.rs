@@ -7,12 +7,9 @@ use crate::storage::types::{
 };
 use crate::types::gateway_card_info::GatewayCardInfo;
 // use types::utils::dbconfig::get_euler_db_conf;
-use crate::types::merchant::id::merchant_pid_to_text;
-// use juspay::extra::parsing::{Parsed, Step, around, lift_pure, mandated, parse_field, project};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
 use crate::storage::backend::schema::gateway_card_info::dsl;
 use crate::storage::backend::schema::merchant_gateway_card_info::dsl as m_dsl;
+use crate::types::merchant::id::merchant_pid_to_text;
 use crate::types::merchant::merchant_account::MerchantAccount;
 use diesel::*;
 use std::clone::Clone;
@@ -79,21 +76,16 @@ pub async fn get_supported_gateway_card_info_for_bins(
         Ok(records) => records,
         Err(err) => {
             logger::error!("parseGatewayCardInfo: {:?}", err);
-            return Err(ErrorResponse {
-                status: "500".to_string(),
-                error_code: "INTERNAL_SERVER_ERROR".to_string(),
-                error_message: "Internal Server Error".to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: "INTERNAL_SERVER_ERROR".to_string(),
-                    user_message: "Internal Server Error.".to_string(),
-                    developer_message: "record parsing failed.".to_string(),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            });
+            return Err(ErrorResponse::new(
+                "500",
+                "INTERNAL_SERVER_ERROR",
+                "Internal Server Error",
+                UnifiedError::new(
+                    "INTERNAL_SERVER_ERROR",
+                    "Internal Server Error.",
+                    "record parsing failed.",
+                ),
+            ));
         }
     };
     Ok(parsed_gci_records)

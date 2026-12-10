@@ -18,6 +18,7 @@
 //! A signed-in user can replace their recovery codes (`recovery-codes`); `/auth/me` reports how
 //! many are left.
 
+use crate::storage::types::db_bool;
 use axum::http::HeaderMap;
 use diesel::{BoolExpressionMethods, ExpressionMethods};
 use error_stack::ResultExt;
@@ -25,7 +26,7 @@ use masking::{PeekInterface, Secret};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{get_tenant_app_state, TenantAppState, APP_STATE};
-use crate::auth::{self, two_factor, TOKEN_TYPE_STANDARD};
+use crate::auth::{self, two_factor, TokenType};
 use crate::config::{GlobalConfig, TwoFactorMode};
 use crate::custom_extractors::Json;
 use crate::error::{ContainerError, ResultContainerExt, UserAuthError};
@@ -213,23 +214,11 @@ pub async fn confirm_email(
     }
 
     // Opening the link proves the mailbox, the same proof signup verification asks for.
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
-    crate::generics::generic_update_if_present::<
-        <User as diesel::associations::HasTable>::Table,
-        UserEmailVerifiedUpdate,
-        _,
-    >(
-        &conn,
+    User::update_where(
+        &app_state.db,
         dsl::user_id.eq(user.user_id.clone()),
         UserEmailVerifiedUpdate {
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await
@@ -292,17 +281,8 @@ pub async fn enable_totp(
 
     // Only an account with no secret is enrolled, so two flows racing to the end cannot leave the
     // user holding recovery codes that the other one overwrote.
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
-    let rows = crate::generics::generic_update_if_present::<
-        <User as diesel::associations::HasTable>::Table,
-        UserTwoFactorUpdate,
-        _,
-    >(
-        &conn,
+    let rows = User::update_where(
+        &app_state.db,
         dsl::user_id
             .eq(user.user_id.clone())
             .and(dsl::totp_secret.is_null()),
@@ -458,7 +438,7 @@ async fn session_user(
 ) -> Result<User> {
     let token = extract_bearer_token(headers)?;
     let claims = verify_jwt_not_revoked(token, global_config.user_auth.jwt_secret.peek()).await?;
-    if claims.token_type != TOKEN_TYPE_STANDARD {
+    if claims.token_type != TokenType::Standard {
         return Err(UserAuthError::UnsupportedOperation.into());
     }
     load_user(app_state, &claims.user_id).await
@@ -684,17 +664,8 @@ async fn spend_recovery_code(
     };
 
     // Written only over the list just read, so a code cannot be spent twice by racing requests.
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
-    let rows = crate::generics::generic_update_if_present::<
-        <User as diesel::associations::HasTable>::Table,
-        UserTwoFactorUpdate,
-        _,
-    >(
-        &conn,
+    let rows = User::update_where(
+        &app_state.db,
         dsl::user_id
             .eq(user.user_id.clone())
             .and(dsl::totp_recovery_codes.eq(stored_json)),
@@ -729,18 +700,9 @@ async fn update_two_factor(
     user_id: &str,
     update: UserTwoFactorUpdate,
 ) -> Result<()> {
-    let conn = app_state
-        .db
-        .get_conn()
+    User::update_where(&app_state.db, dsl::user_id.eq(user_id.to_owned()), update)
         .await
-        .change_error(UserAuthError::StorageError)?;
-    crate::generics::generic_update_if_present::<
-        <User as diesel::associations::HasTable>::Table,
-        UserTwoFactorUpdate,
-        _,
-    >(&conn, dsl::user_id.eq(user_id.to_owned()), update)
-    .await
-    .change_context(UserAuthError::StorageError)?;
+        .change_context(UserAuthError::StorageError)?;
     Ok(())
 }
 

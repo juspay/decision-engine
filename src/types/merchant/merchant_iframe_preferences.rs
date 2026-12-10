@@ -1,16 +1,10 @@
-use serde::{Deserialize, Serialize};
-// use db::euler_mesh_impl::mesh_config;
-// use db::mesh::internal::find_one_row;
-// use eulerhs::types::MeshError;
 use crate::app::get_tenant_app_state;
 use crate::generics::Repository;
 use crate::logger;
 use crate::storage::types::MerchantIframePreferences as DBMerchantIframePreferences;
+use serde::{Deserialize, Serialize};
 // use types::utils::dbconfig::get_euler_db_conf;
 use crate::types::merchant::id::{to_merchant_id, MerchantId};
-// use juspay::extra::parsing::{Parsed, Step, defaulting, lift_pure, mandated, non_negative, parse_field, project};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
 use std::option::Option;
 use std::string::String;
 // use named::Named;
@@ -60,29 +54,6 @@ impl From<DBMerchantIframePreferences> for MerchantIframePreferences {
 }
 
 //  #TOD implement db calls
-
-// pub fn getMerchantIPrefsByMIdDB(
-//     m_id: MerchantId,
-// ) -> impl MonadFlow<Option<DB::MerchantIframePreferences>> {
-//     let db_conf = get_euler_db_conf::<DB::MerchantIframePreferencesT>();
-//     find_one_row(
-//         db_conf,
-//         mesh_config,
-//         vec![Named::Is(DB::merchantId, Named::Eq(review(merchantIdText, m_id)))],
-//     )
-// }
-
-// pub fn getMerchantIPrefsByMId(
-//     m_id: MerchantId,
-// ) -> impl MonadFlow<Option<MerchantIframePreferences>> {
-//     let res = getMerchantIPrefsByMIdDB(m_id);
-//     to_domain_all(
-//         res,
-//         parseMerchantIframePreferences,
-//         Named::function_name("getMerchantIPrefsByMId"),
-//         Named::parser_name("parseMerchantIframePreferences"),
-//     )
-// }
 
 pub async fn getMerchantIPrefsByMId(m_id: String) -> Option<MerchantIframePreferences> {
     // Query the database using find_optional with Diesel

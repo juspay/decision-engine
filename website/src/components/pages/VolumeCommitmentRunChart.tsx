@@ -23,6 +23,7 @@ import {
   pctOfGoal,
   toMajorUnits,
   isTestCycle as isTestCycleOf,
+  EXPIRED_HINT,
 } from './volumeCommitmentChartBits'
 
 /**
@@ -220,6 +221,12 @@ function StatusBadge({ row }: { row: Row }) {
       return <Badge variant="green">On pace</Badge>
     case 'missed':
       return <Badge variant="gray">Missed</Badge>
+    case 'expired':
+      return (
+        <span title={EXPIRED_HINT}>
+          <Badge variant="gray">Expired</Badge>
+        </span>
+      )
     default:
       return <Badge variant="gray">Pending forecast</Badge>
   }
@@ -431,7 +438,9 @@ export function VolumeCommitmentRunChart({
               ? live.steering
                 ? 'steering'
                 : 'on_pace'
-              : 'pending'
+              : view.pacing?.expired
+                ? 'expired'
+                : 'pending'
       // The gate that denied this commitment most often. One reason, not a tally: the row is a
       // line of text, and the dominant gate is the one that explains the zero.
       let noSteerReason: string | undefined
@@ -469,7 +478,7 @@ export function VolumeCommitmentRunChart({
         blockedBy,
       }
     })
-  }, [pacing.data, connectors, tally, colorFor, cycleOver])
+  }, [pacing.data, view.pacing?.expired, connectors, tally, colorFor, cycleOver])
 
   const statusFor = useCallback(
     (name: string): PacingStatus => rows.find((r) => r.name === name)?.status ?? 'pending',

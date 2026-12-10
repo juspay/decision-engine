@@ -1,18 +1,9 @@
-use serde::{Deserialize, Serialize};
-// use db::eulermeshimpl::meshConfig;
-// use db::mesh::internal::*;
-// use eulerhs::language::MonadFlow;
-// use eulerhs::prelude::*;
-// use eulerhs::extra::combinators::toDomainAll;
 use crate::app::get_tenant_app_state;
 use crate::generics::Repository;
-use crate::storage::types::TokenBinInfo as DBTokenBinInfo;
-// use types::utils::dbconfig::getEulerDbConf;
-// use juspay::extra::parsing::{Parsed, Step, parseField, project};
-// use named::*;
-// use sequelize::{Clause::Is, Term::In};
 use crate::storage::backend::schema::token_bin_info::dsl;
+use crate::storage::types::TokenBinInfo as DBTokenBinInfo;
 use diesel::*;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TokenBinInfo {
@@ -36,30 +27,12 @@ impl From<DBTokenBinInfo> for TokenBinInfo {
 
 // #TOD implement db calls
 
-// pub async fn getDBAllTokenBinInfoByTokenBins<M: MonadFlow>(
-//     tokenBins: Vec<String>,
-// ) -> M::Result<Result<Vec<DB::TokenBinInfo>, MeshError>> {
-//     let dbConf = getEulerDbConf::<DB::TokenBinInfoT>().await?;
-//     findAllRows(dbConf, meshConfig(), vec![Is(DB::tokenBin, In(tokenBins))]).await
-// }
-
-// pub async fn getAllTokenBinInfoByTokenBins<M: MonadFlow>(
-//     tokenBins: Vec<String>,
-// ) -> M::Result<Vec<TokenBinInfo>> {
-//     let dbRes = getDBAllTokenBinInfoByTokenBins::<M>(tokenBins).await?;
-//     toDomainAll(
-//         dbRes,
-//         parseTokenBinInfo,
-//         named! { function_name: "getAllTokenBinInfoByTokenBins" },
-//         named! { parser_name: "parseTokenBinInfo" },
-//     )
-// }
-
-pub async fn getAllTokenBinInfoByTokenBins(token_bins: Vec<String>) -> Vec<TokenBinInfo> {
-    // Perform database query using Diesel's find_all
+/// The rows for `token_bins`; `Err` when the database did not answer.
+pub async fn find_all_by_token_bins(
+    token_bins: Vec<String>,
+) -> Result<Vec<TokenBinInfo>, crate::generics::MeshError> {
     let app_state = get_tenant_app_state().await;
-    match DBTokenBinInfo::find_all(&app_state.db, dsl::token_bin.eq_any(token_bins)).await {
-        Ok(db_results) => db_results.into_iter().map(From::from).collect(),
-        Err(_) => Vec::new(), // Silently handle any errors by returning an empty vec
-    }
+    DBTokenBinInfo::find_all(&app_state.db, dsl::token_bin.eq_any(token_bins))
+        .await
+        .map(|db_results| db_results.into_iter().map(From::from).collect())
 }

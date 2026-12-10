@@ -10,15 +10,9 @@ use crate::storage::types::{
 // use types::utils::dbconfig::get_euler_db_conf;
 // use types::locker::id::{LockerId, to_locker_id};
 use crate::app::get_tenant_app_state;
-use crate::redis::mem_cache::GLOBAL_CACHE;
-use crate::types::merchant::id::{to_merchant_id, to_merchant_pid, MerchantId, MerchantPId};
-// use juspay::extra::parsing::{Parsed, Step, around, defaulting, lift_pure, mandated, non_negative, parse_field, project};
-// use juspay::extra::secret::SecretContext;
-// use juspay::extra::nonemptytext::non_empty;
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::{MonadFlow, log_error, throw_exception, get_option_local, TenantConfigObj, TenantConfig};
-// use eulerhs::prelude::{bool, from_maybe, when};
+use crate::redis::mem_cache::{service_config_ttl_ms, TypedCache};
 use crate::storage::backend::schema::merchant_account::dsl;
+use crate::types::merchant::id::{to_merchant_id, to_merchant_pid, MerchantId, MerchantPId};
 use diesel::associations::HasTable;
 use diesel::*;
 use masking::Secret;
@@ -54,11 +48,6 @@ pub struct MerchantAccount {
     pub useCodeForGatewayPriority: bool,
     // #[serde(rename = "internalHashKey")]
     pub internalHashKey: Option<Secret<String>>,
-    // #[serde(rename = "lockerId")]
-    // pub lockerId: Option<LockerId>,
-    // #[serde(rename = "tokenLockerId")]
-    // pub tokenLockerId: Option<String>,
-    // #[serde(rename = "userId")]
     pub userId: Option<i64>,
     // #[serde(rename = "secondaryMerchantAccountId")]
     pub secondaryMerchantAccountId: Option<MerchantPId>,
@@ -203,42 +192,7 @@ impl TryFrom<DBMerchantAccount> for MerchantAccount {
     }
 }
 
-// pub fn compare_tenant_ids<T: MonadFlow>(
-//     tenant_acct_id_from_req: String,
-//     m_tenant_account_id_from_db: Option<String>,
-//     m_id: String,
-// ) -> T {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
-// pub fn check_if_tenant_id_in_context_m<T: MonadFlow>(
-//     either_macc_m: Result<Option<DB::MerchantAccount>, MeshError>,
-// ) -> T {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
-// pub fn get_tenant_account_id<T: MonadFlow>() -> T {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
 // #TOD implement db calls
-
-// pub fn get_by_merchant_id_db<T: MonadFlow>(
-//     merchant_id: MerchantId,
-// ) -> Result<Option<DB::MerchantAccount>, MeshError> {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
-
-// pub fn load_merchant_by_merchant_id<T: MonadFlow>(
-//     merchant_id: MerchantId,
-// ) -> Option<MerchantAccount> {
-//     // Placeholder implementation
-//     unimplemented!()
-// }
 
 /// The account of a merchant the request is authorized for. `None` for one that was never created:
 /// a service caller may name any merchant.
@@ -248,13 +202,18 @@ pub async fn load_authorized(
     load_merchant_by_merchant_id(merchant.as_str().to_string()).await
 }
 
-fn cache_key(merchant_id: &str) -> String {
-    format!("merchant_acct_{merchant_id}")
-}
+/// Merchant accounts this process loaded, by merchant id. Only found accounts are kept.
+static MERCHANT_ACCOUNT_MEMORY: once_cell::sync::Lazy<TypedCache<MerchantAccount>> =
+    once_cell::sync::Lazy::new(|| TypedCache::new(service_config_ttl_ms(), 50_000));
 
 /// Drop this process's cached copy of a merchant account.
 pub(crate) fn evict_cached(merchant_id: &str) {
-    let _ = GLOBAL_CACHE.remove(&cache_key(merchant_id));
+    MERCHANT_ACCOUNT_MEMORY.remove(merchant_id);
+}
+
+/// Drop every merchant account this process holds.
+pub(crate) fn clear_cached() {
+    MERCHANT_ACCOUNT_MEMORY.clear();
 }
 
 /// Drop the cached account here and on every other pod.
@@ -267,27 +226,21 @@ async fn invalidate_cached(merchant_id: &str) {
 }
 
 pub async fn load_merchant_by_merchant_id(merchant_id: String) -> Option<MerchantAccount> {
-    let cache_key = cache_key(&merchant_id);
-
-    if let Ok(cached) = GLOBAL_CACHE.get::<MerchantAccount>(&cache_key) {
-        return Some(cached);
-    }
-
-    let app_state = get_tenant_app_state().await;
-    let result =
-        match DBMerchantAccount::find_all(&app_state.db, dsl::merchant_id.eq(merchant_id)).await {
-            Ok(mut db_results) => db_results
-                .pop()
-                .and_then(|db_merchant| MerchantAccount::try_from(db_merchant).ok()),
-            Err(_) => None,
-        };
-
-    if let Some(ref merchant) = result {
-        let ttl = app_state.config.cache_config.service_config_ttl as u64;
-        let _ = GLOBAL_CACHE.store(cache_key, merchant.clone(), Some(ttl));
-    }
-
-    result
+    MERCHANT_ACCOUNT_MEMORY
+        .get_or_load(&merchant_id, || async {
+            let app_state = get_tenant_app_state().await;
+            DBMerchantAccount::find_optional(
+                &app_state.db,
+                dsl::merchant_id.eq(merchant_id.clone()),
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|db_merchant| MerchantAccount::try_from(db_merchant).ok())
+            .ok_or(())
+        })
+        .await
+        .ok()
 }
 
 pub async fn insert_merchant_account<T>(

@@ -112,23 +112,50 @@ Controls rate limiting on the delete APIs. `request_count` requests allowed per 
 service_config_redis_prefix = "DE_service_config_"
 service_config_ttl = 300    # Redis TTL for service config entries, in seconds
 invalidation_channel = "decision_engine_invalidate"  # optional, this is the default
+redis_timeout_ms = 150      # optional, this is the default
 ```
+
+`redis_timeout_ms` is the client's timeout for every Redis command, on the pool and on the pub/sub clients that carry cache invalidations. A command past it fails like any Redis error, so a stalled connection cannot turn a request into a `504`. It replaces `redis.default_command_timeout`. During an outage a request waits this long for each of its Redis calls in turn (up to about 8 for a merchant with a rule, an A/B experiment and every feature on), so keep that total under `server.routing_request_timeout_ms`. Each caller keeps its usual fallback:
+
+| Call | Fallback |
+|---|---|
+| Service config, routing rule, experiment slot, card brand, token BIN | Read from the database |
+| Cache writes and deletes | Skipped; rewritten on the next miss. A value a read found in the database is written to Redis in the background, so a read waits for Redis once per key |
+| API-key cache read | Checked in the database |
+| JWT denylist check | Session refused |
+| Routing scores (SR v3, elimination, SR v2 defaults and metric entries) | Decision refused ([details](#when-routing-scores-are-unavailable)) |
+| Scoring context write (`/decide-gateway`) | Skipped; the payment's score update finds no context |
+| A/B routed-payment record | Skipped; the outcome is not counted |
+| Volume-commitment plan | Payment not steered |
+| Hypersense token | Fresh token requested; not cached |
+
+The first score read that fails ends scoring: the error is returned up to the decider, so no further score reads run and no score is cached or written from a default.
 
 #### Cross-pod cache invalidation
 
-Each pod keeps merchant accounts and cost models in memory. When one pod changes them, it updates its own copy and publishes a message on the Redis pub/sub channel `invalidation_channel`. Every other pod listens on that channel and drops or rebuilds its copy:
+Each pod keeps merchant accounts, cost models, and active routing rules and experiments in memory. When one pod changes them, it updates its own copy and publishes a message on the Redis pub/sub channel `invalidation_channel`. Every other pod listens on that channel and drops or rebuilds its copy:
 
 | Change | What the other pods do |
 |---|---|
 | Merchant account created, updated or deleted | Evict their cached account |
 | Cost models refitted (report upload or delete, ingest worker, invoice, connector-fee override) | Rebuild that merchant's models from ClickHouse |
 | Service config written (for example `/rule/*` SR config, `/config-sr-dimension`, merchant feature toggles, `/gateway-score/reset`, SR auto-calibration) | Drop their in-memory copy, so the next read takes the new value from Redis |
+| Routing rule or experiment activated, deactivated, updated or deleted, or an A/B variant or experiment stopped | Drop their copies of that merchant's active rules and experiments |
+| Session logged out, or a user's password changed or reset (only when `jwt_revocation_cache_ttl_ms` is above `0`) | Drop that session, or every cached session, from the live-session cache |
 
-Publishing is best effort. If Redis is unavailable, the write still succeeds and the other pods fall back to the existing TTLs (`service_config_ttl` for accounts and service configs, the 5-minute cost-model refresh). Deployments that share a Redis but must stay separate (for example, two environments) should each set their own `invalidation_channel`.
+Publishing is best effort. If Redis is unavailable, the write still succeeds and the other pods fall back to the existing TTLs (`service_config_ttl` for accounts and service configs, the 5-minute cost-model refresh, 30 seconds for routing rules). Deployments that share a Redis but must stay separate (for example, two environments) should each set their own `invalidation_channel`.
 
-Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs and merchant accounts and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
+Pub/sub keeps no backlog, so a pod misses whatever is published while its subscriber connection is down. After every reconnect, a pod subscribes again (retrying until Redis accepts) and then drops all cached service configs, merchant accounts, routing rules and live sessions and rebuilds its cost models, so it never acts on a change it was not told about. It does the same when a burst of messages overflows its buffer.
 
 The metric `cache_invalidations_total{kind, outcome}` counts published, failed and applied invalidations, and flushes (`kind="all"`, `outcome` `flushed_after_reconnect` or `flushed_after_lag`).
+
+#### In-memory routing caches
+
+Each pod keeps what a routing call reads in memory, so a steady stream of payments reads it from Redis or the database once per period:
+
+- **Hyperswitch card info:** per BIN, for 1 hour (see [Hyperswitch service](#hyperswitch-service)).
+- **Token BIN:** a card BIN is checked against `token_bin_info` once per 5 minutes, including the answer "not a token BIN" that most BINs get. A row added to `token_bin_info` applies within 5 minutes. A database error is not kept.
+- **Active routing rule and experiment:** per merchant, for 30 seconds. A change made through the API applies on every pod at once, through the invalidation above; the 30 seconds only bound how long a pod that missed the message keeps the old rule.
 
 ### Gateway scoring context TTL
 
@@ -224,6 +251,34 @@ port = 6379
 
 Redis is required — it's used for caching routing config and service config. For Docker, use the service name as host.
 
+#### Recovering from a failover
+
+```toml
+[redis]
+reconnect_max_attempts = 0       # 0 = keep retrying
+reconnect_delay = 500            # milliseconds between attempts
+unresponsive_timeout = 2         # seconds a connection may go silent before it is replaced
+unresponsive_check_interval = 1  # seconds between those checks
+```
+
+These are the shipped values. A connection that waits more than `unresponsive_timeout` seconds for a reply is closed and reopened, and reconnects keep retrying every `reconnect_delay` milliseconds until Redis answers. Point `host` at the primary endpoint's DNS name, so a reconnect after a failover reaches the new primary. With a limited `reconnect_max_attempts`, a connection that runs out of attempts stays closed until the process restarts.
+
+Each pooled connection logs its errors, unresponsive periods and reconnects under the tag `redis_connection`.
+
+#### When routing scores are unavailable
+
+Routing scores live only in Redis. A score read has three outcomes:
+
+| Outcome | Routing |
+|---|---|
+| Score present | Used |
+| Key absent | Default score (no history yet; SR v3 uses 1.0) |
+| Redis error or timeout | Decision refused |
+
+A refused decision returns `503` with `error_code` `scores_unavailable` and `error_info.code` `SCORES_UNAVAILABLE`; the caller routes with its own fallback. Only score reads refuse a decision; other Redis reads keep the fallbacks above. `/decide` instead falls back to the rule's connectors when it has them. Logs: `redis_score_unavailable` for refusals, `redis_score_undecodable` for a stored score that does not decode (treated as absent).
+
+A Redis that lost its data looks like every score is absent, so routing runs on default scores with no error. Alert on the Redis key count and evictions to catch it.
+
 ### Auth
 
 ```toml
@@ -237,12 +292,14 @@ jwt_revocation_cache_ttl_ms = 0
 Use a strong, random `jwt_secret` — 32+ characters recommended. Set `email_verification_enabled = true` if you've wired an email provider.
 
 `jwt_revocation_cache_ttl_ms` caches "this token is not revoked" in memory, so authenticated
-requests skip the JWT denylist read in Redis for that many milliseconds. The cost is that
-**a logged-out session keeps working until the window expires**. Only the confirmed
-"not revoked" answer is cached — a denylisted token is refused. When the denylist cannot be
-read, a session not already in the cache is refused with `503` until Redis answers again, so an
-outage can't revive a revoked session. Token expiry (`exp`) is unaffected.
-`0` (the default) reads Redis on every request; `1000` bounds revocation to a second.
+requests skip the revocation reads in Redis for that many milliseconds. A logout, password change
+or password reset drops the affected sessions from every pod's cache over `invalidation_channel`.
+That message is best effort, so **a pod that misses it keeps a revoked session working until the
+window expires**. Only the confirmed "not revoked" answer is cached — a revoked token is refused.
+When the revocation state cannot be read, a session not already in the cache is refused with
+`503` until Redis answers again, so an outage can't revive a revoked session. Token expiry
+(`exp`) is unaffected. `0` (the default) reads Redis on every request; `1000` bounds revocation
+to a second.
 
 ### Two-factor authentication
 
@@ -358,7 +415,7 @@ tenant_id = "public"
 
 Decision Engine calls Hyperswitch as a merchant, with `api_key` and `x-tenant-id`, for:
 
-- **Card info:** `GET {base_url}/cards/{bin}` fills in a payment's card attributes from its BIN.
+- **Card info:** `GET {base_url}/cards/{bin}` fills in a payment's card attributes from its BIN. Each pod keeps the answer for a BIN, including "unknown BIN" (404), for 1 hour, so only the first payment for a BIN in that window waits on Hyperswitch. A failed call is not kept.
 - **GSM rules**, when `[gsm] hyperswitch_lookup = true`: `POST {base_url}/gsm/get`.
 
 The section was named `[card_info_service]`, and that name is still read. `base_url` must be Hyperswitch's root, not the cards endpoint it used to name (`…/api`, not `…/api/cards`). `api_key` can be a managed secret (see [Secrets Management](#secrets-management)).

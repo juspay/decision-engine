@@ -24,8 +24,11 @@ const READ_ONLY_POST_ROUTES: &[&str] = &[
     // POST alias for Hyperswitch.
     "/routing/list/active/:merchant_id",
     "/routing/evaluate",
+    "/routing/evaluate/batch",
     "/rule/get",
     "/merchant-account/:merchant_id/seed-costs/simulate",
+    "/merchant-account/:merchant_id/connectors/:connector/report/validate-headers",
+    "/merchant-account/:merchant_id/connectors/:connector/report/preview",
 ];
 
 /// The permission a request needs.

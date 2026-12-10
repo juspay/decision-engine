@@ -25,7 +25,7 @@ impl AuthContext {
     pub fn from_jwt(claims: &super::JwtClaims, require_explicit_permissions: bool) -> Self {
         Self {
             merchant_id: claims.merchant_id.clone(),
-            auth_kind: if claims.token_type == super::TOKEN_TYPE_HS_REDIRECT {
+            auth_kind: if claims.token_type == super::TokenType::HsRedirect {
                 AuthKind::HsRedirect
             } else {
                 AuthKind::Jwt

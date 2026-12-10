@@ -13,9 +13,9 @@ pub mod gsm;
 pub mod health;
 pub mod hierarchy;
 pub mod hybrid_routing;
+pub(crate) mod incoming_api_log;
 pub mod invoice_upload;
 pub mod merchant_account_config;
-pub mod profile_connectors;
 pub mod report_upload;
 pub mod rule_configuration;
 // Admin API for a merchant's scoring-context TTL.

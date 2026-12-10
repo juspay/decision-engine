@@ -1,14 +1,23 @@
 use crate::app::{get_tenant_app_state, TenantAppState};
+use crate::decider::gatewaydecider::utils::mask_secret_option;
 use crate::decider::network_decider;
 use crate::euclid::{ast::ValueType, types::RoutingRequest};
 use crate::redis::feature::RedisCompressionConfigCombined;
+use crate::types::card as ETCa;
 use crate::types::country::country_iso::CountryISO2;
 use crate::types::currency::Currency;
+use crate::types::merchant as ETM;
+use crate::types::merchant::id::MerchantId;
 use crate::types::money::internal as ETMo;
+use crate::types::order as ETO;
 use crate::types::order::udfs::UDFs;
+use crate::types::order_metadata_v2 as ETOMV2;
 use crate::types::payment_instrument::{InstrumentError, PaymentInstrument};
 use crate::types::transaction::id as ETId;
+use crate::types::txn_details::types as ETTD;
 use crate::types::txn_details::types::TxnObjectType;
+use crate::types::txn_offer_detail as ETTOD;
+use crate::types::txn_offer_info as ETTOI;
 use masking::{PeekInterface, Secret};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -19,21 +28,6 @@ use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
 use time::{OffsetDateTime, PrimitiveDateTime};
-// use eulerhs::prelude::*;
-// use eulerhs::language::MonadFlow;
-// use juspay::extra::secret::SecretContext;
-// use data::reflection::Given;
-// use data::time::{UTCTime, LocalTime};
-// use unsafe_coerce::unsafeCoerce;
-use crate::decider::gatewaydecider::utils::mask_secret_option;
-use crate::types::card as ETCa;
-use crate::types::merchant as ETM;
-use crate::types::merchant::id::MerchantId;
-use crate::types::order as ETO;
-use crate::types::order_metadata_v2 as ETOMV2;
-use crate::types::txn_details::types as ETTD;
-use crate::types::txn_offer_detail as ETTOD;
-use crate::types::txn_offer_info as ETTOI;
 // use utils::framework::capture as Capture;
 use crate::types::gateway_routing_input as ETGRI;
 // use eulerhs::language as L;
@@ -792,20 +786,6 @@ pub struct MetricsStreamKeyShard(String, i32);
 pub struct MetricsStreamKey(String);
 
 // # TODO - Implement RedisKey for MetricsStreamKeyShard
-// impl RC::RedisKey for MetricsStreamKeyShard {
-//     fn get_key(&self) -> String {
-//         let MetricsStreamKeyShard(txnUuid, shardNumber) = self;
-//         let slot = unsafe { std::mem::transmute::<_, u16>(L::key_to_slot(txnUuid.as_bytes())) };
-//         let shardStream = slot % (*shardNumber as u16);
-//         format!("routing_etl{{shard-{}}}", shardStream)
-//     }
-// }
-
-// impl RC::RedisKey for MetricsStreamKey {
-//     fn get_key(&self) -> String {
-//         self.0.clone()
-//     }
-// }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -984,17 +964,6 @@ pub struct ApiMerchantAccount {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiMerchantAccount
-// impl A::FromJSON for ApiMerchantAccount {
-//     fn parse_json(value: A::Value) -> Result<Self, A::Error> {
-//         A::generic_parse_json(A::default_options().field_label_modifier(|x| if x == "merchantZip" { "zip" } else { x }), value)
-//     }
-// }
-
-// impl A::ToJSON for ApiMerchantAccount {
-//     fn to_json(&self) -> A::Value {
-//         A::generic_to_json(A::default_options().field_label_modifier(|x| if x == "merchantZip" { "zip" } else { x }), self)
-//     }
-// }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiTxnDetail {
@@ -1049,31 +1018,6 @@ pub struct ApiTxnDetail {
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiTxnDetail
 
-// impl A::FromJSON for ApiTxnDetail {
-//     fn parse_json(value: A::Value) -> Result<Self, A::Error> {
-//         A::generic_parse_json(A::default_options().field_label_modifier(|x| if x == "txnType" { "type" } else { x }), value)
-//     }
-// }
-
-// impl A::ToJSON for ApiTxnDetail {
-//     fn to_json(&self) -> A::Value {
-//         A::generic_to_json(A::default_options().field_label_modifier(|x| if x == "txnType" { "type" } else { x }), self)
-//     }
-// }
-
-// impl Capture::Requireable for ApiTxnDetail {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiTxnDetail not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiOrderMetadataV2 {
     pub id: Option<String>,
@@ -1093,18 +1037,6 @@ pub struct ApiOrderMetadataV2 {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiOrderMetadataV2
-// impl Capture::Requireable for ApiOrderMetadataV2 {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiOrderMetadataV2 not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiTxnCardInfo {
@@ -1132,18 +1064,6 @@ pub struct ApiTxnCardInfo {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiTxnCardInfo
-// impl Capture::Requireable for ApiTxnCardInfo {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiTxnCardInfo not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
 
 /// The legacy decider request carries its merchant in three places; all of them must agree with
 /// the session.
@@ -1615,18 +1535,6 @@ pub struct ApiOrderReference {
 }
 
 // #TODO - Implement A::FromJSON and A::ToJSON for ApiOrderReference
-// impl Capture::Requireable for ApiOrderReference {
-//     fn from_url() -> Result<Self, Capture::Error> {
-//         Err(Capture::CustomError("fromURL instance for ApiOrderReference not implemented".to_string()))
-//     }
-
-//     fn from_json(value: A::Value) -> Result<Self, Capture::Error> {
-//         match A::from_json(value) {
-//             Ok(a) => Ok(a),
-//             Err(err) => Err(Capture::CustomError(err.to_string())),
-//         }
-//     }
-// }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SrV3InputConfig {
@@ -1681,6 +1589,20 @@ pub struct UnifiedError {
     pub developer_message: String,
 }
 
+impl UnifiedError {
+    pub fn new(
+        code: impl Into<String>,
+        user_message: impl Into<String>,
+        developer_message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            user_message: user_message.into(),
+            developer_message: developer_message.into(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub status: String,
@@ -1692,6 +1614,67 @@ pub struct ErrorResponse {
     pub error_info: UnifiedError,
     pub priority_logic_output: Option<GatewayPriorityLogicOutput>,
     pub is_dynamic_mga_enabled: bool,
+}
+
+impl ErrorResponse {
+    /// An error with no routing decision behind it: no priority logic, approach or gateways to report.
+    pub fn new(
+        status: impl Into<String>,
+        error_code: impl Into<String>,
+        error_message: impl Into<String>,
+        error_info: UnifiedError,
+    ) -> Self {
+        Self {
+            status: status.into(),
+            error_code: error_code.into(),
+            error_message: error_message.into(),
+            priority_logic_tag: None,
+            routing_approach: None,
+            filter_wise_gateways: None,
+            error_info,
+            priority_logic_output: None,
+            is_dynamic_mga_enabled: false,
+        }
+    }
+
+    /// 400 for a request body that does not parse; `developer_message` says why.
+    pub fn request_parse_error(error_message: &str, developer_message: String) -> Self {
+        Self::new(
+            "400",
+            "400",
+            error_message,
+            UnifiedError::new(
+                "INVALID_INPUT",
+                "Invalid request params. Please verify your input.",
+                developer_message,
+            ),
+        )
+    }
+
+    /// 503 `SCORES_UNAVAILABLE`: a routing score could not be read, so no decision is made and
+    /// the caller routes with its own fallback.
+    pub fn scores_unavailable(is_dynamic_mga_enabled: bool) -> Self {
+        crate::logger::error!(
+            tag = "redis_score_unavailable",
+            action = "decision_refused",
+            "Refusing the routing decision: a routing score could not be read"
+        );
+        let message =
+            "Routing scores are temporarily unavailable; route this payment with a fallback.";
+        Self {
+            is_dynamic_mga_enabled,
+            ..Self::new(
+                "503",
+                "scores_unavailable",
+                message,
+                UnifiedError::new(
+                    "SCORES_UNAVAILABLE",
+                    "Routing scores are temporarily unavailable.",
+                    message,
+                ),
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2366,6 +2349,35 @@ pub enum ConfigSource {
     MerchantDefault,
     ServiceConfig,
     REDIS,
+}
+
+/// SR1, SR2 and N for elimination v2, with the dimension they were found for and their source.
+#[derive(Debug)]
+pub struct EliminationV2Inputs {
+    pub sr1: f64,
+    pub sr2: f64,
+    pub n: f64,
+    pub n_prime: Option<f64>,
+    pub payment_method_type: Option<String>,
+    pub payment_method: Option<String>,
+    pub txn_object_type: Option<String>,
+    pub source: ConfigSource,
+}
+
+impl EliminationV2Inputs {
+    /// Values that hold for every dimension of the merchant.
+    pub fn for_all_dimensions(sr1: f64, sr2: f64, n: f64, source: ConfigSource) -> Self {
+        Self {
+            sr1,
+            sr2,
+            n,
+            n_prime: None,
+            payment_method_type: None,
+            payment_method: None,
+            txn_object_type: None,
+            source,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -58,7 +58,9 @@ use crate::types::merchant::id as Merchant;
 
 use crate::merchant_config_util as MCU;
 
-use crate::decider::gatewaydecider::types::{GatewayScoringData, ScoreKeyType};
+use crate::decider::gatewaydecider::types::{
+    EliminationV2Inputs, GatewayScoringData, ScoreKeyType,
+};
 
 use crate::utils as CUTILS;
 
@@ -90,9 +92,6 @@ pub async fn updateKeyScoreForKeysFromConsumer(
             // let gateway = txn_detail.gateway.unwrap_or_else(|| "".to_string());
             let hard_key_ttl = getTTLForKey(score_key_type).await;
             let timestamp = CUTILS::get_current_date_in_millis();
-            // let should_enforce_kv_redis = isFeatureEnabled(C::GatewayScoreThirdDimensionTtl.get_key(), merchant_id, C::kvRedis()).await;
-            // let should_disable_fallback = isFeatureEnabled(C::SrScoreRedisFallbackLookupDisable.get_key(), merchant_id, C::kvRedis()).await;
-            // let m_cached_gateway_score: Option<CachedGatewayScore> = readFromCacheWithFallback(should_enforce_kv_redis, should_disable_fallback, key);
             let m_cached_gateway_score = readGatewayScoreFromRedis(&key).await;
             let gw_score_to_be_updated: CachedGatewayScore = match m_cached_gateway_score {
                 None => getNewCachedGatewayScore(
@@ -744,50 +743,6 @@ pub async fn readGatewayScoreFromRedis(key: &str) -> Option<CachedGatewayScore> 
         .ok()
 }
 
-// pub async fn readFromCacheWithFallback<T>(
-//     enforce_kv_redis: bool,
-//     disable_fallback: bool,
-//     key: str,
-// ) -> Option<T> {
-//     if enforce_kv_redis {
-//         let m_kv_val =   getCachedVal(C.ecRedis, C.ecRedis2, &key)
-//         let app_state = get_tenant_app_state().await;
-//         app_state.redis_conn.get_key(&key, type_name)
-//         app_state.(&key, str).await;
-//         match m_kv_val {
-//             Some(kv_val) => Some(kv_val),
-//             None => {
-//                 if disable_fallback {
-//                     None
-//                 } else {
-//                     getCachedVal(C.ecRedis, C.ecRedis2, &key)
-//                 }
-//             }
-//         }
-//     } else {
-//         let m_ec_val = getCachedVal(C.ecRedis, C.ecRedis2, &key);
-//         match m_ec_val {
-//             Some(ec_val) => Some(ec_val),
-//             None => {
-//                 if disable_fallback {
-//                     None
-//                 } else {
-//                     getCachedVal(C.kvRedis, C.kvRedis2, &key)
-//                 }
-//             }
-//         }
-//     }
-// }
-
-// Original Haskell function: getMerchantScore
-// pub fn getMerchantScore(
-//     merchant_id: str,
-//     merchants_array: Vec<MerchantScoringDetails>,
-// ) -> Option<f64> {
-//     let details = merchants_array.into_iter().find(|msd| msd.merchantId == merchant_id)?;
-//     Some(details.score)
-// }
-
 // Original Haskell function: eliminationV2RewardFactor
 pub async fn eliminationV2RewardFactor(
     merchant_id: &str,
@@ -812,10 +767,6 @@ pub async fn eliminationV2RewardFactor(
     let error_tag = "Gateway Decider Input Decode Error";
     let m_gateway_success_rate_merchant_input =
         decode_and_log_error(error_tag, &merch_acc.gatewaySuccessRateBasedDeciderInput);
-    // let m_gateway_success_rate_merchant_input: Option<ETGRI::GatewaySuccessRateBasedRoutingInput> = decodeAndLogError(
-    //     "Gateway Decider Input Decode Error",
-    //     &BSL::from_slice(&TE::encode_utf8(&merch_acc.gateway_success_rate_based_decider_input.unwrap_or_default())),
-    // );
 
     // let txn_card_info = EulerTransforms::transform_ectxncard_info_to_eulertxncard_info(txn_card_info);
     // let txn_detail = EulerTransforms::transform_ectxn_detail_to_euler_txn_detail(txn_detail);
@@ -828,28 +779,39 @@ pub async fn eliminationV2RewardFactor(
         is_gri_enabled_for_elimination,
         gateway_reference_id.clone(),
     )
-    .await;
+    .await
+    // A failed read counts as not found.
+    .unwrap_or_default();
 
     match sr1_and_sr2_and_n {
-        Some((sr1, sr2, n, n_, m_pmt, m_pm, m_txn_object_type, source)) => {
+        Some(EliminationV2Inputs {
+            sr1,
+            sr2,
+            n,
+            n_prime,
+            payment_method_type,
+            payment_method,
+            txn_object_type,
+            source,
+        }) => {
             logger::info!(
                     "CALCULATING_ALPHA:SR1_SR2_N_PMT_PM_TXNOBJECTTYPE_CONFIGSOURCE {} {} {} {:?} {} {} {} {:?}",
                     sr1,
                     sr2,
                     n,
-                    n_,
-                    m_pmt.unwrap_or_else(|| "Nothing".to_string()),
-                    m_pm.unwrap_or_else(|| "Nothing".to_string()),
-                    m_txn_object_type.unwrap_or_else(|| "Nothing".to_string()),
+                    n_prime,
+                    payment_method_type.as_deref().unwrap_or("Nothing"),
+                    payment_method.as_deref().unwrap_or("Nothing"),
+                    txn_object_type.as_deref().unwrap_or("Nothing"),
                     source,
                 );
+            let alpha = calculate_alpha(sr1, sr2, n, n_prime);
             logger::info!(
                 action = "calculateAlpha",
                 tag = "ALPHA_VALUE",
-                alpha_value = calculate_alpha(sr1, sr2, n, n_),
+                alpha_value = alpha,
             );
-
-            Some(calculate_alpha(sr1, sr2, n, n_))
+            Some(alpha)
         }
         None => {
             logger::info!("ELIMINATION_V2_VALUES_NOT_FOUND:ALPHA:PMT_PM_TXNOBJECTTYPE_SOURCEOBJECT {:?} {:?} {:?} {:?}",
@@ -909,56 +871,5 @@ pub fn isKeyOutage(scoreKeyType: ScoreKeyType) -> bool {
     scoreKeyType == ScoreKeyType::OutageGlobalKey || scoreKeyType == ScoreKeyType::OutageMerchantKey
 }
 
-// Original Haskell function: filterAndTransformOutageKeys
-// pub fn filterAndTransformOutageKeys(
-//     txn_detail: TxnDetail,
-//     updated_scores: Vec<((ScoreKeyType, String), CachedGatewayScore)>,
-// ) -> Vec<(GatewayScoringKeyType, CachedGatewayScore)> {
-//     let outage_scores: Vec<_> = updated_scores
-//         .into_iter()
-//         .filter(|((score_key_type, _), _)| isKeyOutage(score_key_type))
-//         .collect();
-
-//     let transformed_scores: Vec<_> = outage_scores
-//         .into_iter()
-//         .map(|(key_type, score)| {
-//             let transformed_key = transformOutageKey(key_type, txn_detail);
-//             (transformed_key, score)
-//         })
-//         .collect();
-
 //     transformed_scores
-// }
-
-// Original Haskell function: transformOutageKey
-// pub fn transformOutageKey(
-//     key_type: (ScoreKeyType, String),
-//     txn_detail: TxnDetail,
-// ) -> GatewayScoringKeyType {
-//     let (score_key_type, key) = key_type;
-//     let ttl = getTTLForKey(score_key_type);
-//     GatewayScoringKeyType {
-//         key: Some(key),transformOutageKey
-//         ttl: Some(ttl),
-//         downThreshold: None,
-//         eliminationMaxCount: None,
-//         dimension: None,
-//         merchantId: txn_detail.merchantId,
-//         gateway: txn_detail.gateway.unwrap_or_else(|| "".to_string()),
-//         authType: None,
-//         cardBin: None,
-//         cardIssuerBankName: None,
-//         paymentMethodType: None,
-//         paymentMethod: None,
-//         sourceObject: None,
-//         paymentSource: None,
-//         cardType: None,
-//         keyType: if isGlobalKey(score_key_type) {
-//             KeyType::Global
-//         } else {
-//             KeyType::Merchant
-//         },
-//         scoreType: ScoreType::Outage,
-//         softTTL: None,
-//     }
 // }

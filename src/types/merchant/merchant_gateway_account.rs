@@ -1,18 +1,11 @@
+use crate::app::get_tenant_app_state;
 use crate::error::ApiError;
 use crate::generics::Repository;
+use crate::storage::types::{BitBool, MerchantGatewayAccount as DBMerchantGatewayAccount};
 use masking::Secret;
 use serde::{Deserialize, Serialize};
-// use eulerhs::types::{MeshError};
-// use db::eulermeshimpl::mesh_config;
-// use db::mesh::internal::find_all_rows;
-use crate::app::get_tenant_app_state;
-use crate::storage::types::{BitBool, MerchantGatewayAccount as DBMerchantGatewayAccount};
 // use types::utils::dbconfig::get_euler_db_conf;
 use crate::types::merchant::id::{to_merchant_id, MerchantId};
-// use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, lift_either, lift_pure, mandated, parse_field, project, secret};
-// use juspay::extra::secret::{Secret, SecretContext};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
 use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
@@ -21,21 +14,6 @@ use std::vec::Vec;
 use crate::storage::backend::schema::merchant_gateway_account::dsl;
 use diesel::*;
 use std::fmt::Debug;
-
-// #[derive(Debug, PartialEq, Serialize, Deserialize)]
-// pub struct EulerAccountDetails {
-//     #[serde(rename = "merchantId")]
-//     pub merchantId: MerchantId,
-//     #[serde(rename = "checksumKey")]
-//     pub checksumKey: String,
-// }
-
-// pub fn to_euler_account_details(ctx: &Text) -> Result<EulerAccountDetails, ParsingErrorType> {
-//     match serde_json::from_str::<EulerAccountDetails>(ctx) {
-//         Ok(res) => Ok(res),
-//         Err(err) => Err(ParsingErrorType::Other(format!("{:?}", err))),
-//     }
-// }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SupportedPaymentFlows {
@@ -136,69 +114,6 @@ impl TryFrom<DBMerchantGatewayAccount> for MerchantGatewayAccount {
 }
 
 // #TOD Implement DB calls
-
-// getEnabledMgasByMerchantIdDB :: (MonadFlow m, HasCallStack) =>
-//   MerchantId -> m (Either MeshError [DB.MerchantGatewayAccount])
-// getEnabledMgasByMerchantIdDB mid = do
-//   dbConf <- getEulerDbConf @DB.MerchantGatewayAccountT
-//   findAllRows dbConf meshConfig
-//     [And
-//     [ Is DB.merchantId (Eq $ review merchantIdText mid)
-//     , Or [ Is DB.disabled (Eq $ Just False)
-//            , Is DB.disabled (Eq Nothing)]
-//     ]]
-
-// getEnabledMgasByMerchantId :: (MonadFlow m, HasCallStack) =>
-//   MerchantId -> m [MerchantGatewayAccount]
-// getEnabledMgasByMerchantId mid = do
-//   res <- getEnabledMgasByMerchantIdDB mid
-//   toDomainAll
-//     res
-//     parseMerchantGatewayAccount
-//     ! #function_name "getEnabledMgasByMerchantId"
-//     ! #parser_name "parseMerchantGatewayAccount"
-
-// getEnabledMgasByMerchantIdAndRefIdDB :: (MonadFlow m, HasCallStack) =>
-//   MerchantId -> [MgaReferenceId] -> m (Either MeshError [DB.MerchantGatewayAccount])
-// getEnabledMgasByMerchantIdAndRefIdDB mid mgaRefId = do
-//   dbConf <- getEulerDbConf @DB.MerchantGatewayAccountT
-//   let refIds = fmap (\ refId -> unMgaReferenceId refId) mgaRefId
-//   findAllRows dbConf meshConfig
-//     [And
-//       [ Is DB.merchantId (Eq $ review merchantIdText mid)
-//       , Or [ Is DB.disabled (Eq $ Just False)
-//           , Is DB.disabled (Eq Nothing)]
-//       , Or [ Is DB.referenceId (In $ Just <$> refIds)
-//           , Is DB.referenceId (Eq Nothing)]
-//       ]]
-
-// getEnabledMgasByMerchantIdAndRefId :: (MonadFlow m, HasCallStack) =>
-//   MerchantId -> [MgaReferenceId]-> m [MerchantGatewayAccount]
-// getEnabledMgasByMerchantIdAndRefId mid refIds = do
-//   res <- getEnabledMgasByMerchantIdAndRefIdDB mid refIds
-//   toDomainAll
-//     res
-//     parseMerchantGatewayAccount
-//     ! #function_name "getEnabledMgasByMerchantIdAndRefId"
-//     ! #parser_name "parseMerchantGatewayAccount"
-
-// #[derive(Debug, PartialEq, Serialize, Deserialize)]
-// pub struct ShouldUseV2LinkAndPay {
-//     #[serde(rename = "shouldUseV2LinkAndPay")]
-//     pub shouldUseV2LinkAndPay: String,
-// }
-
-// #[derive(Debug, PartialEq, Serialize, Deserialize)]
-// pub struct IsPowerWallet {
-//     #[serde(rename = "powerWallet")]
-//     pub powerWallet: String,
-// }
-
-// #[derive(Debug, PartialEq, Serialize, Deserialize)]
-// pub struct IsMandateEnabled {
-//     #[serde(rename = "subscription")]
-//     pub subscription: String,
-// }
 
 pub async fn getEnabledMgasByMerchantId(mid: String) -> Vec<MerchantGatewayAccount> {
     // Call the DB function and handle results using Diesel

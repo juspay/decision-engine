@@ -1,14 +1,7 @@
 use crate::app::get_tenant_app_state;
 use crate::generics::Repository;
-use crate::storage::types::EmiBankCode as DBEmiBankCode;
-use time::PrimitiveDateTime;
-// use db::storageprelude::LocalTime;
-// use eulerhs::language::MonadFlow;
-// use eulerhs::extra::combinators::to_domain_all;
-// use types::utils::dbconfig::get_euler_db_conf;
-// use db::eulermeshimpl::mesh_config;
-// use sequelize::{Clause, Term, Where};
 use crate::storage::backend::schema::emi_bank_code::dsl;
+use crate::storage::types::EmiBankCode as DBEmiBankCode;
 use diesel::*;
 use serde::{Deserialize, Serialize};
 use std::clone::Clone;
@@ -17,6 +10,7 @@ use std::fmt::Debug;
 use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
+use time::PrimitiveDateTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbcPId {
@@ -63,23 +57,3 @@ pub async fn findEmiBankCodeByEMIBank(bank_name: &str) -> Vec<DBEmiBankCode> {
 }
 
 // #TOD implement db calls --done
-
-// pub async fn findEmiBankCodeDB(
-//     where_clause: Where<DB::EmiBankCodeT>,
-// ) -> Result<Vec<DB::EmiBankCode>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::EmiBankCodeT>().await?;
-//     find_all_rows(db_conf, mesh_config(), where_clause).await
-// }
-
-// pub async fn findEmiBankCodeByEMIBank(
-//     bank_name: String,
-// ) -> Result<Vec<EmiBankCode>, MeshError> {
-//     let where_clause = vec![Clause::Is(DB::emiBank, Term::Eq(bank_name))];
-//     let either_emi_bank_code = findEmiBankCodeDB(where_clause).await;
-//     to_domain_all(
-//         either_emi_bank_code,
-//         parseEmiBankCode,
-//         "findEmiBankCodeByEMIBank",
-//         "parseEmiBankCode",
-//     )
-// }

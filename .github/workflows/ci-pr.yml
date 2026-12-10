@@ -178,6 +178,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2.7.7
       - name: Run unit tests
         run: cargo test
+      # Each of these starts its own redis-server and stops it mid-test, so they are ignored by a
+      # plain `cargo test` and run here by name.
+      - name: Install redis-server
+        run: sudo apt-get install -y redis-server
+      - name: Run Redis outage tests
+        run: >-
+          cargo test -- --ignored --exact
+          redis::commands::tests::get_key_opt_tells_missing_from_unanswered
+          redis::connection_events::tests::pool_recovers_from_a_silent_and_a_replaced_server
 
   frontend-typecheck:
     name: Frontend Type Check
@@ -287,9 +296,9 @@ jobs:
       - name: Start datastores
         run: |
           COMPOSE_PROFILES= docker compose --profile postgres-ghcr --profile analytics-clickhouse \
-            up -d postgresql redis kafka kafka-init clickhouse mailpit
+            up -d postgresql redis redis-outage kafka kafka-init clickhouse mailpit
           COMPOSE_PROFILES= docker compose --profile postgres-ghcr --profile analytics-clickhouse \
-            up -d --wait postgresql redis kafka clickhouse mailpit
+            up -d --wait postgresql redis redis-outage kafka clickhouse mailpit
 
       - name: Apply database schema
         run: just migrate-pg
