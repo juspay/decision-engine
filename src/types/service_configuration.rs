@@ -152,31 +152,18 @@ pub async fn compare_and_update_config(
     let values = ServiceConfigurationUpdate {
         value: value.clone(),
     };
-    let conn = &app_state
-        .db
-        .get_conn()
-        .await
-        .map_err(|_| crate::generics::MeshError::DatabaseConnectionError)?;
     let updated = match expected {
         Some(expected) => {
-            crate::generics::generic_update_if_present::<
-                <ServiceConfiguration as HasTable>::Table,
-                ServiceConfigurationUpdate,
-                _,
-            >(
-                conn,
+            ServiceConfiguration::update_where(
+                &app_state.db,
                 dsl::name.eq(name.clone()).and(dsl::value.eq(expected)),
                 values,
             )
             .await?
         }
         None => {
-            crate::generics::generic_update_if_present::<
-                <ServiceConfiguration as HasTable>::Table,
-                ServiceConfigurationUpdate,
-                _,
-            >(
-                conn,
+            ServiceConfiguration::update_where(
+                &app_state.db,
                 dsl::name.eq(name.clone()).and(dsl::value.is_null()),
                 values,
             )
@@ -197,16 +184,7 @@ pub async fn compare_and_update_config(
 pub async fn delete_config(name: String) -> Result<(), crate::generics::MeshError> {
     let app_state = get_tenant_app_state().await;
 
-    let conn = &app_state
-        .db
-        .get_conn()
-        .await
-        .map_err(|_| crate::generics::MeshError::DatabaseConnectionError)?;
-    crate::generics::generic_delete::<<ServiceConfiguration as HasTable>::Table, _>(
-        conn,
-        dsl::name.eq(name.clone()),
-    )
-    .await?;
+    ServiceConfiguration::delete_where(&app_state.db, dsl::name.eq(name.clone())).await?;
 
     evict_service_config(name).await;
     Ok(())

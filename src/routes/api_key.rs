@@ -3,6 +3,7 @@ use crate::auth;
 use crate::custom_extractors::{Json, MerchantFromPath, ScopedJson};
 use crate::error::{self, ApiKeyError};
 use crate::storage::api_keys;
+use crate::storage::types::{db_bool, is_set};
 use crate::storage::types::{MerchantApiKey, MerchantApiKeyNew};
 use crate::utils::date_time;
 use axum::extract::Path;
@@ -50,10 +51,7 @@ impl From<MerchantApiKey> for ApiKeyListItem {
             key_prefix: k.key_prefix,
             merchant_id: k.merchant_id,
             description: k.description,
-            #[cfg(feature = "mysql")]
-            is_active: k.is_active != 0,
-            #[cfg(feature = "postgres")]
-            is_active: k.is_active,
+            is_active: is_set(k.is_active),
             created_at: k.created_at,
         }
     }
@@ -177,10 +175,7 @@ pub async fn mint_api_key(
         key_hash,
         key_prefix: key_prefix.clone(),
         description: description.clone(),
-        #[cfg(feature = "mysql")]
-        is_active: 1,
-        #[cfg(feature = "postgres")]
-        is_active: true,
+        is_active: db_bool(true),
         created_at: now,
     };
 

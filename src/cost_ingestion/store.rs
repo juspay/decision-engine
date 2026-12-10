@@ -9,13 +9,11 @@
 use crate::generics::Repository;
 use async_bb8_diesel::AsyncRunQueryDsl;
 use chrono::Datelike;
-use diesel::associations::HasTable;
 use diesel::*;
 
 use crate::storage::backend::schema::cost_ingestion::dsl;
 
 use crate::app::get_tenant_app_state;
-use crate::generics;
 use crate::storage::types::{
     CostIngestion, CostIngestionNew, CostIngestionOutcomeUpdate, CostIngestionProgressUpdate,
     CostIngestionStatusUpdate,
@@ -86,7 +84,7 @@ pub async fn enqueue_pending(
         report_ref: report_ref.to_string(),
         status: "pending".to_string(),
     };
-    generics::generic_insert::<<CostIngestion as HasTable>::Table, _>(&app_state.db, new)
+    CostIngestion::insert(&app_state.db, new)
         .await
         .map_err(|e| IngestError::Storage(e.to_string()))?;
     Ok(true)
@@ -114,7 +112,7 @@ pub async fn create_manual(
         report_ref: report_ref.to_string(),
         status: "processing".to_string(),
     };
-    generics::generic_insert::<<CostIngestion as HasTable>::Table, _>(&app_state.db, new)
+    CostIngestion::insert(&app_state.db, new)
         .await
         .map_err(|e| IngestError::Storage(e.to_string()))?;
     Ok(id)
@@ -142,7 +140,7 @@ pub async fn create_sample(
         report_ref: report_ref.to_string(),
         status: "processing".to_string(),
     };
-    generics::generic_insert::<<CostIngestion as HasTable>::Table, _>(&app_state.db, new)
+    CostIngestion::insert(&app_state.db, new)
         .await
         .map_err(|e| IngestError::Storage(e.to_string()))?;
     Ok(id)
@@ -170,17 +168,17 @@ const REDOWNLOADABLE_SOURCES: [&str; 2] = ["webhook", "poll"];
 /// A re-downloadable job goes back to `pending`, up to `MAX_REQUEUES` times. Any other is failed
 /// with an error that says what to do. Every update is conditional on the row still being stale,
 /// so instances releasing at the same time release each job once.
-async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), IngestError> {
+async fn release_stale(storage: &crate::storage::Storage) -> Result<(), IngestError> {
     let now = crate::utils::date_time::now();
     let stale = || {
         dsl::status
             .eq("processing".to_string())
             .and(dsl::updated_at.lt(now - STALE_AFTER))
     };
-    let storage = |e| IngestError::Storage(format!("{e:?}"));
+    let storage_error = |e| IngestError::Storage(format!("{e:?}"));
 
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        conn,
+    CostIngestion::update_where(
+        storage,
         stale()
             .and(dsl::source.eq_any(REDOWNLOADABLE_SOURCES))
             .and(dsl::attempts.lt(MAX_REQUEUES)),
@@ -191,10 +189,10 @@ async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), I
         ),
     )
     .await
-    .map_err(storage)?;
+    .map_err(storage_error)?;
 
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        conn,
+    CostIngestion::update_where(
+        storage,
         stale().and(dsl::source.eq_any(REDOWNLOADABLE_SOURCES)),
         CostIngestionStatusUpdate {
             status: "failed".to_string(),
@@ -205,10 +203,10 @@ async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), I
         },
     )
     .await
-    .map_err(storage)?;
+    .map_err(storage_error)?;
 
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        conn,
+    CostIngestion::update_where(
+        storage,
         stale(),
         CostIngestionStatusUpdate {
             status: "failed".to_string(),
@@ -217,7 +215,7 @@ async fn release_stale(conn: &crate::storage::backend::PoolConn) -> Result<(), I
         },
     )
     .await
-    .map_err(storage)?;
+    .map_err(storage_error)?;
     Ok(())
 }
 
@@ -233,7 +231,7 @@ pub async fn claim_pending(limit: usize) -> Result<Vec<CostIngestion>, IngestErr
         .await
         .map_err(|_| IngestError::Storage("db connection".to_string()))?;
 
-    release_stale(&conn).await?;
+    release_stale(&app_state.db).await?;
 
     // Oldest-first, capped in SQL — a large backlog stays cheap and jobs are claimed in order.
     let pending: Vec<CostIngestion> = dsl::cost_ingestion
@@ -247,13 +245,8 @@ pub async fn claim_pending(limit: usize) -> Result<Vec<CostIngestion>, IngestErr
     let now = crate::utils::date_time::now();
     let mut claimed = Vec::new();
     for row in pending.into_iter() {
-        let conn = app_state
-            .db
-            .get_conn()
-            .await
-            .map_err(|_| IngestError::Storage("db connection".to_string()))?;
-        let won = generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-            &conn,
+        let won = CostIngestion::update_where(
+            &app_state.db,
             dsl::id
                 .eq(row.id.clone())
                 .and(dsl::status.eq("pending".to_string())),
@@ -275,13 +268,8 @@ pub async fn claim_pending(limit: usize) -> Result<Vec<CostIngestion>, IngestErr
 /// Bump the staged-row counter the dashboard polls for progress.
 pub async fn update_progress(id: &str, staged_rows: i64) -> Result<(), IngestError> {
     let app_state = get_tenant_app_state().await;
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .map_err(|_| IngestError::Storage("db connection".to_string()))?;
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        &conn,
+    CostIngestion::update_where(
+        &app_state.db,
         dsl::id.eq(id.to_string()),
         CostIngestionProgressUpdate {
             staged_rows,
@@ -296,11 +284,6 @@ pub async fn update_progress(id: &str, staged_rows: i64) -> Result<(), IngestErr
 /// Mark a job `completed` and record its full outcome for history.
 pub async fn mark_completed(id: &str, c: &Completion) -> Result<(), IngestError> {
     let app_state = get_tenant_app_state().await;
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .map_err(|_| IngestError::Storage("db connection".to_string()))?;
     let update = CostIngestionOutcomeUpdate {
         status: "completed".to_string(),
         staged_rows: c.staged_rows,
@@ -316,26 +299,17 @@ pub async fn mark_completed(id: &str, c: &Completion) -> Result<(), IngestError>
         good_clusters: c.good_clusters,
         updated_at: crate::utils::date_time::now(),
     };
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        &conn,
-        dsl::id.eq(id.to_string()),
-        update,
-    )
-    .await
-    .map_err(|e| IngestError::Storage(format!("{e:?}")))?;
+    CostIngestion::update_where(&app_state.db, dsl::id.eq(id.to_string()), update)
+        .await
+        .map_err(|e| IngestError::Storage(format!("{e:?}")))?;
     Ok(())
 }
 
 /// Mark a job `failed`, recording the error for operators / the dashboard.
 pub async fn mark_failed(id: &str, error: &str) -> Result<(), IngestError> {
     let app_state = get_tenant_app_state().await;
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .map_err(|_| IngestError::Storage("db connection".to_string()))?;
-    generics::generic_update_if_present::<<CostIngestion as HasTable>::Table, _, _>(
-        &conn,
+    CostIngestion::update_where(
+        &app_state.db,
         dsl::id.eq(id.to_string()),
         CostIngestionStatusUpdate {
             status: "failed".to_string(),
@@ -395,13 +369,8 @@ pub async fn delete(
 ) -> Result<bool, IngestError> {
     let merchant_id = merchant.as_str();
     let app_state = get_tenant_app_state().await;
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .map_err(|_| IngestError::Storage("db connection".to_string()))?;
-    let n = generics::generic_delete::<<CostIngestion as HasTable>::Table, _>(
-        &conn,
+    let n = CostIngestion::delete_where(
+        &app_state.db,
         dsl::id
             .eq(id.to_string())
             .and(dsl::merchant_id.eq(merchant_id.to_string())),

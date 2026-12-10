@@ -13,6 +13,7 @@ pub mod gsm;
 pub mod health;
 pub mod hierarchy;
 pub mod hybrid_routing;
+pub(crate) mod incoming_api_log;
 pub mod invoice_upload;
 pub mod merchant_account_config;
 pub mod report_upload;

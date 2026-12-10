@@ -456,6 +456,37 @@ pub struct MerchantGatewayPaymentMethodFlow {
     pub gateway_bank_code: Option<String>,
 }
 
+/// A flag in Decision Engine's own tables (users, merchant API keys): `TINYINT(1)` on MySQL,
+/// `BOOLEAN` on Postgres. Euler's `BIT(1)` columns use [`BitBool`] instead.
+#[cfg(feature = "mysql")]
+pub type DbBool = i8;
+#[cfg(feature = "postgres")]
+pub type DbBool = bool;
+
+/// The stored form of `value`: `1`/`0` on MySQL.
+pub fn db_bool(value: bool) -> DbBool {
+    #[cfg(feature = "mysql")]
+    {
+        i8::from(value)
+    }
+    #[cfg(feature = "postgres")]
+    {
+        value
+    }
+}
+
+/// Whether a stored flag is set. On MySQL any non-zero value is, as it always has been.
+pub fn is_set(flag: DbBool) -> bool {
+    #[cfg(feature = "mysql")]
+    {
+        flag != 0
+    }
+    #[cfg(feature = "postgres")]
+    {
+        flag
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, FromSqlRow, AsExpression, Serialize)]
 #[cfg_attr(feature = "mysql", diesel(sql_type = Bit))]
 #[cfg_attr(feature = "postgres", diesel(sql_type = Bool))]
@@ -766,10 +797,7 @@ pub struct MerchantApiKey {
     pub key_hash: String,
     pub key_prefix: String,
     pub description: Option<String>,
-    #[cfg(feature = "mysql")]
-    pub is_active: i8,
-    #[cfg(feature = "postgres")]
-    pub is_active: bool,
+    pub is_active: DbBool,
     pub created_at: PrimitiveDateTime,
 }
 
@@ -781,20 +809,14 @@ pub struct MerchantApiKeyNew {
     pub key_hash: String,
     pub key_prefix: String,
     pub description: Option<String>,
-    #[cfg(feature = "mysql")]
-    pub is_active: i8,
-    #[cfg(feature = "postgres")]
-    pub is_active: bool,
+    pub is_active: DbBool,
     pub created_at: PrimitiveDateTime,
 }
 
 #[derive(Debug, Clone, AsChangeset)]
 #[diesel(table_name = schema::merchant_api_keys)]
 pub struct MerchantApiKeyRevoke {
-    #[cfg(feature = "mysql")]
-    pub is_active: i8,
-    #[cfg(feature = "postgres")]
-    pub is_active: bool,
+    pub is_active: DbBool,
 }
 
 #[derive(Debug, Clone, Identifiable, Queryable, Serialize, Deserialize)]
@@ -806,14 +828,8 @@ pub struct User {
     pub password_hash: String,
     pub merchant_id: Option<String>,
     pub role: String,
-    #[cfg(feature = "mysql")]
-    pub is_active: i8,
-    #[cfg(feature = "postgres")]
-    pub is_active: bool,
-    #[cfg(feature = "mysql")]
-    pub email_verified: i8,
-    #[cfg(feature = "postgres")]
-    pub email_verified: bool,
+    pub is_active: DbBool,
+    pub email_verified: DbBool,
     pub created_at: PrimitiveDateTime,
     /// The TOTP seed, sealed by `auth::two_factor::TwoFactorKeys`. Present exactly when the user has
     /// enrolled in two-factor authentication.
@@ -824,14 +840,7 @@ pub struct User {
 
 impl User {
     pub fn is_active(&self) -> bool {
-        #[cfg(feature = "mysql")]
-        {
-            self.is_active != 0
-        }
-        #[cfg(feature = "postgres")]
-        {
-            self.is_active
-        }
+        is_set(self.is_active)
     }
 }
 
@@ -843,14 +852,8 @@ pub struct NewUser {
     pub password_hash: String,
     pub merchant_id: Option<String>,
     pub role: String,
-    #[cfg(feature = "mysql")]
-    pub is_active: i8,
-    #[cfg(feature = "postgres")]
-    pub is_active: bool,
-    #[cfg(feature = "mysql")]
-    pub email_verified: i8,
-    #[cfg(feature = "postgres")]
-    pub email_verified: bool,
+    pub is_active: DbBool,
+    pub email_verified: DbBool,
     pub created_at: PrimitiveDateTime,
 }
 
@@ -882,10 +885,7 @@ pub struct UserMerchantIdUpdate {
 #[derive(AsChangeset, Debug)]
 #[diesel(table_name = schema::users)]
 pub struct UserEmailVerifiedUpdate {
-    #[cfg(feature = "mysql")]
-    pub email_verified: i8,
-    #[cfg(feature = "postgres")]
-    pub email_verified: bool,
+    pub email_verified: DbBool,
 }
 
 #[derive(AsChangeset, Debug)]
@@ -900,10 +900,7 @@ pub struct UserPasswordUpdate {
 #[diesel(table_name = schema::users)]
 pub struct UserPasswordResetUpdate {
     pub password_hash: String,
-    #[cfg(feature = "mysql")]
-    pub email_verified: i8,
-    #[cfg(feature = "postgres")]
-    pub email_verified: bool,
+    pub email_verified: DbBool,
 }
 
 /// Enrolls (`Some(Some(..))`), clears (`Some(None)`) or leaves alone (`None`) each two-factor column.

@@ -3,6 +3,7 @@ use crate::auth::{self, TokenType};
 use crate::custom_extractors::Json;
 use crate::error::{self, ContainerError, ResultContainerExt, UserAuthError};
 use crate::generics::Repository;
+use crate::storage::types::{db_bool, is_set};
 use crate::storage::types::{
     MerchantAccountNew, NewUser, NewUserMerchant, User, UserEmailVerifiedUpdate, UserMerchant,
     UserMerchantIdUpdate,
@@ -12,7 +13,6 @@ use crate::types::merchant::merchant_account::load_merchant_by_merchant_id;
 use crate::utils::date_time;
 use axum::extract::Query;
 use axum::http::HeaderMap;
-use diesel::associations::HasTable;
 use diesel::{BoolExpressionMethods, ExpressionMethods};
 use error_stack::ResultExt;
 use masking::{PeekInterface, Secret};
@@ -280,14 +280,8 @@ pub async fn signup(
             password_hash,
             merchant_id: requested_merchant_id.clone(),
             role: "admin".to_string(),
-            #[cfg(feature = "mysql")]
-            is_active: 1,
-            #[cfg(feature = "postgres")]
-            is_active: true,
-            #[cfg(feature = "mysql")]
-            email_verified: 0,
-            #[cfg(feature = "postgres")]
-            email_verified: false,
+            is_active: db_bool(true),
+            email_verified: db_bool(false),
             created_at: now,
         };
 
@@ -339,14 +333,8 @@ pub async fn signup(
         password_hash,
         merchant_id: requested_merchant_id.clone(),
         role: "admin".to_string(),
-        #[cfg(feature = "mysql")]
-        is_active: 1,
-        #[cfg(feature = "postgres")]
-        is_active: true,
-        #[cfg(feature = "mysql")]
-        email_verified: 1,
-        #[cfg(feature = "postgres")]
-        email_verified: true,
+        is_active: db_bool(true),
+        email_verified: db_bool(true),
         created_at: now,
     };
 
@@ -442,16 +430,7 @@ pub async fn login(
         return Err(error::ContainerError::from(UserAuthError::AccountInactive));
     }
 
-    let email_verified = {
-        #[cfg(feature = "mysql")]
-        {
-            user.email_verified != 0
-        }
-        #[cfg(feature = "postgres")]
-        {
-            user.email_verified
-        }
-    };
+    let email_verified = is_set(user.email_verified);
     if global_config.user_auth.email_verification_enabled && !email_verified {
         return Err(error::ContainerError::from(UserAuthError::EmailNotVerified));
     }
@@ -598,17 +577,8 @@ pub async fn create_merchant(
     {
         use crate::storage::backend::schema::users::dsl as u_dsl;
 
-        let conn = &app_state
-            .db
-            .get_conn()
-            .await
-            .change_error(UserAuthError::StorageError)?;
-        crate::generics::generic_update_if_present::<
-            <User as diesel::associations::HasTable>::Table,
-            UserMerchantIdUpdate,
-            _,
-        >(
-            conn,
+        User::update_where(
+            &app_state.db,
             u_dsl::user_id.eq(claims.user_id.clone()),
             UserMerchantIdUpdate {
                 merchant_id: Some(merchant_id.clone()),
@@ -830,19 +800,9 @@ pub async fn change_password(
     // password with a stolen one
     revoke_user_sessions(&app_state, &global_config, &claims.sub).await?;
 
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
-
-    crate::generics::generic_update_if_present::<
-        <User as HasTable>::Table,
-        crate::storage::types::UserPasswordUpdate,
-        _,
-    >(
-        &conn,
-        dsl::user_id.eq(claims.sub.clone()),
+    User::update_where(
+        &app_state.db,
+        dsl::user_id.eq(claims.sub),
         crate::storage::types::UserPasswordUpdate {
             password_hash: new_hash,
         },
@@ -1045,14 +1005,8 @@ pub async fn invite_member(
             password_hash,
             merchant_id: None,
             role: role.clone(),
-            #[cfg(feature = "mysql")]
-            is_active: 1,
-            #[cfg(feature = "postgres")]
-            is_active: true,
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            is_active: db_bool(true),
+            email_verified: db_bool(true),
             created_at: now,
         };
 
@@ -1315,10 +1269,7 @@ pub async fn me(
         merchant_id: claims.merchant_id,
         // The role the session's token carries, which is what its requests are checked against.
         role: claims.role,
-        #[cfg(feature = "mysql")]
-        email_verified: user.email_verified != 0,
-        #[cfg(feature = "postgres")]
-        email_verified: user.email_verified,
+        email_verified: is_set(user.email_verified),
         recovery_codes_remaining,
         merchants,
         hierarchy,
@@ -1653,29 +1604,16 @@ pub async fn reset_password(
     // A reset is how a compromised account is recovered, so it ends every existing session
     revoke_user_sessions(&app_state, &global_config, &user_id).await?;
 
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
-
     // The reset link only ever goes to the address on the account, and the token above is
     // single-use, so reaching this point proves the caller reads that mailbox — the same proof
     // the verification link asks for. Settling both here is what lets someone whose verification
     // token lapsed get back in: they reset, and the account is verified by the act of resetting.
-    let rows_updated = crate::generics::generic_update_if_present::<
-        <User as HasTable>::Table,
-        crate::storage::types::UserPasswordResetUpdate,
-        _,
-    >(
-        &conn,
+    let rows_updated = User::update_where(
+        &app_state.db,
         dsl::user_id.eq(user_id.clone()),
         crate::storage::types::UserPasswordResetUpdate {
             password_hash: new_hash,
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await
@@ -1715,24 +1653,11 @@ pub async fn verify_email(
         .filter(|user_id| !user_id.is_empty())
         .ok_or(UserAuthError::InvalidVerificationToken)?;
 
-    let conn = app_state
-        .db
-        .get_conn()
-        .await
-        .change_error(UserAuthError::StorageError)?;
-
-    let rows_updated = crate::generics::generic_update_if_present::<
-        <User as HasTable>::Table,
-        UserEmailVerifiedUpdate,
-        _,
-    >(
-        &conn,
+    let rows_updated = User::update_where(
+        &app_state.db,
         dsl::user_id.eq(user_id.clone()),
         UserEmailVerifiedUpdate {
-            #[cfg(feature = "mysql")]
-            email_verified: 1,
-            #[cfg(feature = "postgres")]
-            email_verified: true,
+            email_verified: db_bool(true),
         },
     )
     .await

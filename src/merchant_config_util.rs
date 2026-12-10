@@ -4,7 +4,6 @@
 use josekit::Value;
 
 use crate::{
-    app::get_tenant_app_state,
     decider::{
         configs::env_vars::enable_merchant_config_entity_lookup,
         gatewaydecider::constants::MerchantConfigEntityLevelLookupCutover,
@@ -12,7 +11,7 @@ use crate::{
     logger,
     redis::{
         cache::findByNameFromRedis,
-        mem_cache::{mem_cache_config, TypedCache, GLOBAL_CACHE},
+        mem_cache::{mem_cache_config, service_config_ttl_ms, TypedCache},
         types::ServiceConfigKey,
     },
     types::{
@@ -68,6 +67,29 @@ pub async fn getMerchantConfigEntityLevelLookupConfig() -> Option<PfMcConfig> {
     }
 }
 
+/// Whether a merchant has payment flows enabled, as this process last read it, by
+/// `mc_pf_*` key.
+static MERCHANT_PAYMENT_FLOW_MEMORY: Lazy<TypedCache<bool>> =
+    Lazy::new(|| TypedCache::new(service_config_ttl_ms(), 50_000));
+
+/// `key`'s cached answer, or `read`'s, kept for the service-config TTL.
+async fn cached_answer<F>(key: &str, read: impl FnOnce() -> F) -> bool
+where
+    F: std::future::Future<Output = bool>,
+{
+    MERCHANT_PAYMENT_FLOW_MEMORY
+        .get_or_load(key, || async {
+            Ok::<_, std::convert::Infallible>(read().await)
+        })
+        .await
+        .unwrap_or_else(|never| match never {})
+}
+
+/// Drops every payment-flow answer this process holds.
+pub(crate) fn clear_cached_payment_flows() {
+    MERCHANT_PAYMENT_FLOW_MEMORY.clear();
+}
+
 // Original Haskell function: isMerchantEnabledForPaymentFlows
 pub async fn isMerchantEnabledForPaymentFlows(
     merchant_id: MerchantPId,
@@ -75,32 +97,21 @@ pub async fn isMerchantEnabledForPaymentFlows(
 ) -> bool {
     let flow_texts: Vec<String> = payment_flows.iter().map(payment_flows_to_text).collect();
     let cache_key = format!("mc_pf_arr_{}_{}", merchant_id.0, flow_texts.join("_"));
-
-    if let Ok(cached) = GLOBAL_CACHE.get::<bool>(&cache_key) {
-        return cached;
-    }
-
-    let mc_arr = load_merchant_config_by_mpid_category_and_name(
-        merchant_id,
-        config_category_to_text(ConfigCategory::PaymentFlow),
-        flow_texts.join(","),
-    )
-    .await;
-    let is_valid_length = mc_arr.iter().count() == payment_flows.len();
-    let are_all_pfs_enabled = mc_arr.iter().all(|mc| mc.status == ConfigStatus::ENABLED);
-    if !is_valid_length {
-        logMerConfigLengthMisMatchError(flow_texts, mc_arr.into_iter().collect());
-    }
-    let result = is_valid_length && are_all_pfs_enabled;
-
-    let ttl = get_tenant_app_state()
-        .await
-        .config
-        .cache_config
-        .service_config_ttl as u64;
-    let _ = GLOBAL_CACHE.store(cache_key, result, Some(ttl));
-
-    result
+    cached_answer(&cache_key, || async {
+        let mc_arr = load_merchant_config_by_mpid_category_and_name(
+            merchant_id,
+            config_category_to_text(ConfigCategory::PaymentFlow),
+            flow_texts.join(","),
+        )
+        .await;
+        let is_valid_length = mc_arr.iter().count() == payment_flows.len();
+        let are_all_pfs_enabled = mc_arr.iter().all(|mc| mc.status == ConfigStatus::ENABLED);
+        if !is_valid_length {
+            logMerConfigLengthMisMatchError(flow_texts, mc_arr.into_iter().collect());
+        }
+        is_valid_length && are_all_pfs_enabled
+    })
+    .await
 }
 
 // Original Haskell function: isPaymentFlowEnabledForMerchant
@@ -110,31 +121,17 @@ pub async fn isPaymentFlowEnabledForMerchant(
 ) -> bool {
     let config_name = payment_flows_to_text(&payment_flow);
     let cache_key = format!("mc_pf_{}_{}", merchant_p_id.0, config_name);
-
-    if let Ok(cached) = GLOBAL_CACHE.get::<bool>(&cache_key) {
-        return cached;
-    }
-
-    let config_category = config_category_to_text(ConfigCategory::PaymentFlow);
-    let config_status = config_status_to_text(ConfigStatus::ENABLED);
-
-    let result = load_merchant_config_by_mpid_category_name_and_status(
-        merchant_p_id,
-        config_category,
-        config_name,
-        config_status,
-    )
-    .await
-    .is_some();
-
-    let ttl = get_tenant_app_state()
+    cached_answer(&cache_key, || async {
+        load_merchant_config_by_mpid_category_name_and_status(
+            merchant_p_id,
+            config_category_to_text(ConfigCategory::PaymentFlow),
+            config_name,
+            config_status_to_text(ConfigStatus::ENABLED),
+        )
         .await
-        .config
-        .cache_config
-        .service_config_ttl as u64;
-    let _ = GLOBAL_CACHE.store(cache_key, result, Some(ttl));
-
-    result
+        .is_some()
+    })
+    .await
 }
 
 // // Original Haskell function: logMerConfigLengthMisMatchError

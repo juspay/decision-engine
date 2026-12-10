@@ -1,22 +1,31 @@
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::MemCacheConfig;
 
 /// Populated once from `GlobalConfig` before the server starts serving requests.
 static MEM_CACHE_CONFIG: OnceLock<MemCacheConfig> = OnceLock::new();
+/// `cache_config.service_config_ttl`, in milliseconds: how long a process keeps a service config,
+/// a merchant account or a payment-flow answer it read.
+static SERVICE_CONFIG_TTL_MS: OnceLock<u64> = OnceLock::new();
 
 /// Called from `main()` immediately after the config is loaded.
 /// Must be called before the first request is served.
-pub fn init(config: MemCacheConfig) {
+pub fn init(config: MemCacheConfig, service_config_ttl_secs: i64) {
     let _ = MEM_CACHE_CONFIG.set(config);
+    let _ = SERVICE_CONFIG_TTL_MS.set(u64::try_from(service_config_ttl_secs).unwrap_or(0) * 1000);
 }
 
 pub fn mem_cache_config() -> &'static MemCacheConfig {
     MEM_CACHE_CONFIG.get_or_init(MemCacheConfig::default)
+}
+
+/// The TTL for caches of database-backed configuration; 5 minutes until `init` runs.
+pub fn service_config_ttl_ms() -> u64 {
+    *SERVICE_CONFIG_TTL_MS.get_or_init(|| 300_000)
 }
 
 // ── SR V3 score cache ─────────────────────────────────────────────────────────
@@ -28,70 +37,17 @@ pub fn mem_cache_config() -> &'static MemCacheConfig {
 //
 // The analytics snapshot caller (`gateway_scoring_service.rs`) deliberately
 // bypasses this cache by calling `get_score_from_redis` directly.
-//
-// Both `get` and `store` use `try_lock` (non-blocking).  On contention they
-// simply skip the cache — a missed hit costs one Redis round-trip, whereas
-// blocking a Tokio worker thread waiting for the lock costs far more.
-pub static SR_SCORE_CACHE: Lazy<SrScoreCache> =
-    Lazy::new(|| SrScoreCache::new(mem_cache_config().sr_score_ttl_ms, 50_000));
-
-pub struct SrScoreCache {
-    data: std::sync::Mutex<HashMap<String, (f64, Instant)>>,
-    ttl: Duration,
-    max_size: usize,
-}
-
-impl SrScoreCache {
-    pub fn new(ttl_ms: u64, max_size: usize) -> Self {
-        Self {
-            data: std::sync::Mutex::new(HashMap::new()),
-            ttl: Duration::from_millis(ttl_ms),
-            max_size,
-        }
-    }
-
-    /// Returns the cached score for `key` if it was stored within the TTL window.
-    /// Returns `None` on contention — the caller falls back to Redis.
-    pub fn get(&self, key: &str) -> Option<f64> {
-        let data = self.data.try_lock().ok()?;
-        if let Some(&(score, stored_at)) = data.get(key) {
-            if stored_at.elapsed() < self.ttl {
-                return Some(score);
-            }
-        }
-        None
-    }
-
-    /// Stores a score. Silently skips on lock contention or when at capacity
-    /// with no expired entries to evict.
-    pub fn store(&self, key: String, score: f64) {
-        let Ok(mut data) = self.data.try_lock() else {
-            return;
-        };
-        if data.len() >= self.max_size {
-            let ttl = self.ttl;
-            let evict_key = data
-                .iter()
-                .find(|(_, (_, stored_at))| stored_at.elapsed() >= ttl)
-                .map(|(k, _)| k.clone())
-                .or_else(|| data.keys().next().cloned());
-            if let Some(k) = evict_key {
-                data.remove(&k);
-            }
-        }
-        data.insert(key, (score, Instant::now()));
-    }
-}
+pub static SR_SCORE_CACHE: Lazy<TypedCache<f64>> =
+    Lazy::new(|| TypedCache::new(mem_cache_config().sr_score_ttl_ms, 50_000));
 
 // ── Generic hot-path cache ────────────────────────────────────────────────────
 //
-// Strongly-typed, non-blocking TTL cache for any Clone + Send + Sync value.
+// Strongly-typed TTL cache for any Clone + Send + Sync value.
 //
-// Design properties (same non-blocking contract as SrScoreCache):
-//   - `std::sync::Mutex::try_lock()` on every access — never blocks a Tokio
-//     worker thread.  Safe on single-core runtimes.
-//   - Cache miss on lock contention: caller falls back to the authoritative
-//     source rather than waiting.  Correctness is never compromised.
+// Design properties:
+//   - Every access takes a `std::sync::Mutex` and holds it without awaiting, so
+//     a request that finds it held waits nanoseconds rather than missing a
+//     value that is in memory.
 //   - Values are stored as `Arc<T>`. The Mutex is held only for a HashMap
 //     lookup + `Arc::clone` (one atomic increment — nanoseconds).  The actual
 //     `T::clone` happens after the lock is released, so large values (e.g.
@@ -100,8 +56,7 @@ impl SrScoreCache {
 //     same reason.
 //   - Bounded by `max_size`: a store into a full cache evicts an arbitrary
 //     entry, without scanning for an expired one.
-//   - `remove` and `clear` take the lock even under contention: an
-//     invalidation must never be skipped. Each one advances a generation, and
+//   - `remove` and `clear` advance a generation, and
 //     `get_or_load` drops a value loaded before it, so a load that raced an
 //     invalidation cannot put the stale value back.
 pub struct TypedCache<T: Clone + Send + Sync> {
@@ -132,12 +87,21 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
         if let Some(value) = self.get(key) {
             return Ok(value);
         }
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.generation();
         let value = load().await?;
-        self.store_if(key.to_string(), value.clone(), |current| {
-            current == generation
-        });
+        self.store_unless_changed(key.to_string(), value.clone(), generation);
         Ok(value)
+    }
+
+    /// Read before loading a value; pass it to `store_unless_changed` when the load ends.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Stores a value loaded after `generation` was read, unless an entry was removed, the cache
+    /// cleared or a value `put` since then (the loaded value may predate that change).
+    pub fn store_unless_changed(&self, key: String, value: T, generation: u64) {
+        self.store_if(key, value, |current| current == generation);
     }
 
     /// Drops `key`, waiting for the lock if it is held.
@@ -164,10 +128,9 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
     /// Returns the cached value if present and within TTL.
     /// Lock is held only for the HashMap lookup + Arc::clone (nanoseconds).
     /// T::clone runs outside the lock so large values don't create contention.
-    /// Returns `None` on lock contention — caller falls back to the source.
     pub fn get(&self, key: &str) -> Option<T> {
         let arc = {
-            let data = self.data.try_lock().ok()?;
+            let data = self.lock();
             let (arc, stored_at) = data.get(key)?;
             if stored_at.elapsed() >= self.ttl {
                 return None;
@@ -178,20 +141,30 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
     }
 
     /// Stores a value. Arc allocation happens before acquiring the lock.
-    /// Silently skips on lock contention or when at capacity
-    /// with no expired entries to evict.
     pub fn store(&self, key: String, value: T) {
         self.store_if(key, value, |_| true);
     }
 
     fn store_if(&self, key: String, value: T, generation_ok: impl FnOnce(u64) -> bool) {
         let arc = Arc::new(value); // heap allocation before the lock
-        let Ok(mut data) = self.data.try_lock() else {
-            return;
-        };
+        let mut data = self.lock();
         if !generation_ok(self.generation.load(Ordering::Acquire)) {
             return;
         }
+        self.insert(&mut data, key, arc);
+    }
+
+    /// Stores a value this process just wrote to its source, waiting for the lock if it is held, so
+    /// the old value is never left behind. Advances the generation, so a load that started before
+    /// the write cannot put the old value back.
+    pub fn put(&self, key: String, value: T) {
+        let arc = Arc::new(value);
+        let mut data = self.lock();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.insert(&mut data, key, arc);
+    }
+
+    fn insert(&self, data: &mut HashMap<String, (Arc<T>, Instant)>, key: String, value: Arc<T>) {
         // Any entry makes room: an expired one already reads as a miss, so looking for one first
         // would only hold the lock longer.
         if data.len() >= self.max_size && !data.contains_key(&key) {
@@ -199,175 +172,7 @@ impl<T: Clone + Send + Sync> TypedCache<T> {
                 data.remove(&evict);
             }
         }
-        data.insert(key, (arc, Instant::now()));
-    }
-}
-
-// Global in-memory cache instance
-pub static GLOBAL_CACHE: Lazy<Registry> = Lazy::new(|| Registry::new(1000));
-
-/// In-memory key–value cache with optional TTL expiration and simple eviction.
-///
-/// ## Eviction Strategy
-///
-/// The cache enforces a maximum capacity (`max_size`).  
-/// Eviction happens during `store()` when the cache is full **after removing expired entries**.
-///
-/// The strategy works in two phases:
-///
-/// 1. **Lazy Expiration Cleanup**
-///    - Expired keys (based on `expires_at`) are removed during `store()` and `get()`.
-///    - No background thread is used for cleanup — expiration is checked only on access.
-///
-/// 2. **Size-Based Eviction**
-///    - If the cache is still full after removing expired entries, the cache removes the
-///      *oldest inserted key*.  
-///      (The implementation relies on the ordering of `HashMap::keys().next()` which effectively
-///      removes an arbitrary older entry — simple FIFO-like eviction, not LRU.)
-
-#[derive(Debug)]
-pub struct Registry {
-    data: Arc<RwLock<HashMap<String, CacheEntry>>>,
-    max_size: usize,
-}
-
-#[derive(Debug, Clone)]
-struct CacheEntry {
-    value: serde_json::Value,
-    expires_at: Option<Instant>,
-}
-
-impl Registry {
-    pub fn new(max_size: usize) -> Self {
-        Self {
-            data: Arc::new(RwLock::new(HashMap::new())),
-            max_size,
-        }
-    }
-
-    pub fn get<T>(&self, key: &str) -> Result<T, String>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        {
-            let data = self
-                .data
-                .read()
-                .map_err(|e| format!("Read lock error: {}", e))?;
-
-            if let Some(entry) = data.get(key) {
-                // Check if entry has expired
-                if let Some(expires_at) = entry.expires_at {
-                    if Instant::now() > expires_at {
-                        // Entry expired, need to remove it (drop read lock first)
-                        drop(data);
-                    } else {
-                        // Entry is valid, return it
-                        return serde_json::from_value(entry.value.clone())
-                            .map_err(|e| format!("Deserialization error: {}", e));
-                    }
-                } else {
-                    // No expiration, return it
-                    return serde_json::from_value(entry.value.clone())
-                        .map_err(|e| format!("Deserialization error: {}", e));
-                }
-            } else {
-                return Err("Key not found".to_string());
-            }
-        }
-
-        // If we get here, the entry was expired and we need to remove it
-        let mut data = self
-            .data
-            .write()
-            .map_err(|e| format!("Write lock error: {}", e))?;
-
-        // Double-check the entry is still there and expired
-        if let Some(entry) = data.get(key) {
-            if let Some(expires_at) = entry.expires_at {
-                if Instant::now() > expires_at {
-                    data.remove(key);
-                    return Err("Key expired".to_string());
-                }
-                // If not expired anymore, return the value
-                return serde_json::from_value(entry.value.clone())
-                    .map_err(|e| format!("Deserialization error: {}", e));
-            }
-        }
-
-        Err("Key not found".to_string())
-    }
-
-    /// Inserts a value in the cache, applying TTL and eviction rules.
-    ///
-    /// - Expired entries are removed first.
-    /// - If capacity is still exceeded, the oldest remaining entry is evicted.
-    pub fn store<T>(&self, key: String, value: T, ttl_seconds: Option<u64>) -> Result<(), String>
-    where
-        T: serde::Serialize,
-    {
-        let mut data = self
-            .data
-            .write()
-            .map_err(|e| format!("Write lock error: {}", e))?;
-
-        // Remove expired entries and enforce max size
-        self.cleanup_expired(&mut data);
-
-        if data.len() >= self.max_size {
-            // Remove oldest entry (simple eviction policy)
-            if let Some(oldest_key) = data.keys().next().cloned() {
-                data.remove(&oldest_key);
-            }
-        }
-
-        let json_value =
-            serde_json::to_value(value).map_err(|e| format!("Serialization error: {}", e))?;
-
-        let expires_at = ttl_seconds.map(|ttl| Instant::now() + Duration::from_secs(ttl));
-
-        data.insert(
-            key,
-            CacheEntry {
-                value: json_value,
-                expires_at,
-            },
-        );
-
-        Ok(())
-    }
-
-    fn cleanup_expired(&self, data: &mut HashMap<String, CacheEntry>) {
-        let now = Instant::now();
-        data.retain(|_, entry| {
-            if let Some(expires_at) = entry.expires_at {
-                now <= expires_at
-            } else {
-                true
-            }
-        });
-    }
-
-    pub fn remove(&self, key: &str) -> Result<(), String> {
-        let mut data = self
-            .data
-            .write()
-            .map_err(|e| format!("Write lock error: {}", e))?;
-        data.remove(key);
-        Ok(())
-    }
-
-    pub fn size(&self) -> usize {
-        self.data.read().unwrap().len()
-    }
-
-    pub fn clear(&self) -> Result<(), String> {
-        let mut data = self
-            .data
-            .write()
-            .map_err(|e| format!("Write lock error: {}", e))?;
-        data.clear();
-        Ok(())
+        data.insert(key, (value, Instant::now()));
     }
 }
 
@@ -405,6 +210,46 @@ mod typed_cache_tests {
         cache.clear();
         assert_eq!(cache.get("a"), None);
         assert_eq!(cache.get("b"), None);
+    }
+
+    #[test]
+    fn readers_at_the_same_moment_all_find_the_value() {
+        let cache = std::sync::Arc::new(TypedCache::new(60_000, 10));
+        cache.store("k".to_string(), 1);
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                std::thread::spawn(move || (0..50_000).filter(|_| cache.get("k").is_none()).count())
+            })
+            .collect();
+        let misses: usize = readers
+            .into_iter()
+            .map(|reader| reader.join().expect("reader"))
+            .sum();
+        assert_eq!(misses, 0);
+    }
+
+    #[test]
+    fn writers_at_the_same_moment_all_store() {
+        let cache = std::sync::Arc::new(TypedCache::new(60_000, 10_000));
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    for i in 0..500 {
+                        cache.store(format!("{writer}:{i}"), i);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+        let stored = (0..8)
+            .flat_map(|writer| (0..500).map(move |i| format!("{writer}:{i}")))
+            .filter(|key| cache.get(key).is_some())
+            .count();
+        assert_eq!(stored, 8 * 500);
     }
 
     fn run<F: std::future::Future>(future: F) -> F::Output {
@@ -449,5 +294,14 @@ mod typed_cache_tests {
         }));
         assert_eq!(loaded, Ok(2));
         assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn a_value_read_before_a_put_does_not_replace_it() {
+        let cache = TypedCache::new(60_000, 10);
+        let generation = cache.generation();
+        cache.put("k".to_string(), 2);
+        cache.store_unless_changed("k".to_string(), 1, generation);
+        assert_eq!(cache.get("k"), Some(2));
     }
 }

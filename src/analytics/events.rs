@@ -95,6 +95,46 @@ impl DomainAnalyticsEvent {
         }
     }
 
+    pub fn stage(self, event_stage: impl Into<String>) -> Self {
+        Self {
+            event_stage: Some(event_stage.into()),
+            ..self
+        }
+    }
+
+    pub fn gateway(self, gateway: impl Into<String>) -> Self {
+        Self {
+            gateway: Some(gateway.into()),
+            ..self
+        }
+    }
+
+    pub fn status(self, status: impl Into<String>) -> Self {
+        Self {
+            status: Some(status.into()),
+            ..self
+        }
+    }
+
+    /// `details` is what [`serialize_details`] returns: `None` when it could not serialize.
+    pub fn details(self, details: Option<String>) -> Self {
+        Self { details, ..self }
+    }
+
+    /// Fills each ID the event leaves empty from `scope`.
+    pub fn in_scope(self, scope: &EventScope) -> Self {
+        Self {
+            merchant_id: self.merchant_id.or_else(|| scope.merchant_id.clone()),
+            payment_id: self.payment_id.or_else(|| scope.payment_id.clone()),
+            request_id: self.request_id.or_else(|| scope.request_id.clone()),
+            global_request_id: self
+                .global_request_id
+                .or_else(|| scope.global_request_id.clone()),
+            trace_id: self.trace_id.or_else(|| scope.trace_id.clone()),
+            ..self
+        }
+    }
+
     /// A request that reached its handler.
     pub fn request_hit(flow: AnalyticsFlowContext, route: AnalyticsRoute) -> Self {
         Self {
@@ -315,5 +355,125 @@ mod tests {
         let parsed = Uuid::parse_str(&event_id).expect("event id should be a valid uuid");
 
         assert_eq!(parsed.get_version(), Some(Version::SortRand));
+    }
+}
+
+/// What every analytics event of one request shares: its API flow and route, the request's own
+/// IDs from its headers, and its merchant and payment once the body names them.
+#[derive(Debug, Clone)]
+pub struct EventScope {
+    pub api_flow: ApiFlow,
+    pub route: AnalyticsRoute,
+    pub merchant_id: Option<String>,
+    pub payment_id: Option<String>,
+    pub request_id: Option<String>,
+    pub global_request_id: Option<String>,
+    pub trace_id: Option<String>,
+}
+
+impl EventScope {
+    pub fn new(
+        api_flow: ApiFlow,
+        route: AnalyticsRoute,
+        ids: &crate::custom_extractors::RequestIds,
+    ) -> Self {
+        Self {
+            api_flow,
+            route,
+            merchant_id: None,
+            payment_id: None,
+            request_id: ids.request_id.clone(),
+            global_request_id: ids.global_request_id.clone(),
+            trace_id: ids.trace_id.clone(),
+        }
+    }
+
+    pub fn for_merchant(&self, merchant_id: &str) -> Self {
+        Self {
+            merchant_id: Some(merchant_id.to_string()),
+            ..self.clone()
+        }
+    }
+
+    pub fn for_payment(&self, merchant_id: &str, payment_id: &str) -> Self {
+        Self {
+            payment_id: Some(payment_id.to_string()),
+            ..self.for_merchant(merchant_id)
+        }
+    }
+
+    fn flow(&self, flow_type: FlowType) -> AnalyticsFlowContext {
+        AnalyticsFlowContext::new(self.api_flow, flow_type)
+    }
+
+    /// An event of `flow_type` with this request's IDs.
+    pub fn event(&self, flow_type: FlowType) -> DomainAnalyticsEvent {
+        DomainAnalyticsEvent::new(self.flow(flow_type), self.route).in_scope(self)
+    }
+
+    /// See [`DomainAnalyticsEvent::request_hit`].
+    pub fn hit(&self, flow_type: FlowType) -> DomainAnalyticsEvent {
+        DomainAnalyticsEvent::request_hit(self.flow(flow_type), self.route).in_scope(self)
+    }
+
+    /// See [`DomainAnalyticsEvent::error`].
+    pub fn error(
+        &self,
+        flow_type: FlowType,
+        error_code: String,
+        error_message: String,
+    ) -> DomainAnalyticsEvent {
+        DomainAnalyticsEvent::error(self.flow(flow_type), self.route, error_code, error_message)
+            .in_scope(self)
+    }
+
+    /// An error event for the `error_response` the request is answered with.
+    pub fn refused(
+        &self,
+        flow_type: FlowType,
+        error_response: &crate::decider::gatewaydecider::types::ErrorResponse,
+    ) -> DomainAnalyticsEvent {
+        self.error(
+            flow_type,
+            error_response.error_code.clone(),
+            error_response.error_message.clone(),
+        )
+    }
+
+    /// See [`DomainAnalyticsEvent::rule_evaluation_preview`].
+    pub fn preview(&self, flow_type: FlowType) -> DomainAnalyticsEvent {
+        DomainAnalyticsEvent::rule_evaluation_preview(self.flow(flow_type)).in_scope(self)
+    }
+}
+
+#[cfg(test)]
+mod event_scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_fills_only_the_ids_an_event_leaves_empty() {
+        let ids = crate::custom_extractors::RequestIds {
+            request_id: Some("req".to_string()),
+            global_request_id: None,
+            trace_id: Some("trace".to_string()),
+        };
+        let scope = EventScope::new(ApiFlow::DynamicRouting, AnalyticsRoute::DecideGateway, &ids)
+            .for_payment("merchant", "payment");
+        let event = DomainAnalyticsEvent {
+            request_id: Some("own".to_string()),
+            ..DomainAnalyticsEvent::new(
+                AnalyticsFlowContext::new(
+                    ApiFlow::DynamicRouting,
+                    FlowType::DecideGatewayRequestHit,
+                ),
+                AnalyticsRoute::DecideGateway,
+            )
+        }
+        .in_scope(&scope);
+        assert_eq!(event.merchant_id.as_deref(), Some("merchant"));
+        assert_eq!(event.payment_id.as_deref(), Some("payment"));
+        assert_eq!(event.request_id.as_deref(), Some("own"));
+        assert_eq!(event.trace_id.as_deref(), Some("trace"));
+        assert_eq!(event.global_request_id, None);
     }
 }
