@@ -14,7 +14,24 @@ This chart bootstraps a [Decision Engine](https://github.com/juspay/decision-eng
 
 ## Required Secrets
 
-The chart's config ships placeholder values for the admin secret and the JWT signing key, and the deployment refuses to start on them. Set `DECISION_ENGINE__ADMIN_SECRET__SECRET` and `DECISION_ENGINE__USER_AUTH__JWT_SECRET` through `extraEnvVars` before installing.
+The application refuses to start on the placeholder admin secret and JWT signing key in its shipped config. Each one comes from the first of these that is set:
+
+| Source | When to use |
+|---|---|
+| `extraEnvVars` (`DECISION_ENGINE__ADMIN_SECRET__SECRET`, `DECISION_ENGINE__USER_AUTH__JWT_SECRET`) | Values already managed elsewhere, such as KMS-encrypted ones |
+| `decisionEngine.secrets.existingSecret` | A Secret you create, with the keys `admin-secret`, `jwt-secret` and `hyperswitch-api-key` (the last may be empty) |
+| `decisionEngine.secrets.adminSecret` / `jwtSecret` | Plain values. They end up in your values files and the Helm release history |
+| Nothing set | The chart generates a random value into `<release>-decision-engine-secrets` |
+
+The generated values are read back from the cluster on `helm upgrade`, so they survive it.
+
+Read a generated admin secret back for `x-admin-secret` calls:
+
+```bash
+kubectl get secret <release>-decision-engine-secrets -o jsonpath='{.data.admin-secret}' | base64 -d
+```
+
+The chart's Secret holds only the keys the container reads from it, and is not created when `extraEnvVars` supplies all of them.
 
 ## Installing the Chart
 
@@ -64,12 +81,12 @@ Then, to install the chart with the release name `my-release`:
 helm install my-release .
 ```
 
-To pin a specific on-prem image version (for example `v1.4.35`):
+To pin a specific on-prem image version (for example `nightly-2026.12.09`):
 
 ```bash
 helm install my-release . \
   --set image.repository=ghcr.io/juspay/decision-engine/postgres \
-  --set image.version=v1.4.35 \
+  --set image.version=nightly-2026.12.09 \
   --set image.pullPolicy=Always
 ```
 
@@ -195,7 +212,7 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 | `autoscaling.targetCPUUtilizationPercentage` | Average CPU utilization (of requests) the HPA scales to | `80` |
 | `autoscaling.targetMemoryUtilizationPercentage` | Average memory utilization the HPA scales to; unset means CPU only | unset |
 | `image.repository`  | Decision Engine image repository                                                      | `ghcr.io/juspay/decision-engine/postgres` |
-| `image.version`         | Decision Engine image tag. Also the git tag the migration Job pulls migrations from, so keep it on a released `vX.Y.Z` | `v1.4.35`       |
+| `image.version`         | Decision Engine image tag. Also the git tag the migration Job pulls migrations from, so keep it on a published tag such as a nightly `nightly-YYYY.MM.DD` | `nightly-2026.12.09` |
 | `image.pullPolicy`  | Decision Engine image pull policy                                                     | `Always`        |
 | `imagePullSecrets`  | Image pull secrets                                                                    | `[]`            |
 | `nameOverride`      | Override the name of the chart                                                        | `""`            |
@@ -223,6 +240,12 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 | `decisionEngine.cache.tti`                 | Cache TTI in seconds                                       | `7200`          |
 | `decisionEngine.cache.maxCapacity`         | Cache maximum capacity                                     | `5000`          |
 | `decisionEngine.secrets.openRouterPrivateKey` | Open Router private key                                  | `""`            |
+| `decisionEngine.secrets.adminSecret`       | Admin secret for `x-admin-secret` calls. Empty generates a random one. See [Required Secrets](#required-secrets) | `""` |
+| `decisionEngine.secrets.jwtSecret`         | JWT signing secret. Empty generates a random one | `""` |
+| `decisionEngine.secrets.existingSecret`    | Secret with the keys `admin-secret`, `jwt-secret` and `hyperswitch-api-key` (may be empty). When set the chart creates no Secret | `""` |
+| `decisionEngine.hyperswitchService.apiKey` | Hyperswitch API key for BIN enrichment on the routing path and the GSM lookup. Empty skips every call to Hyperswitch | `""` |
+| `decisionEngine.hyperswitchService.baseUrl` | Hyperswitch base URL including `/api`. Empty keeps the config file value | `""` |
+| `decisionEngine.hyperswitchService.tenantId` | Tenant sent to Hyperswitch in `x-tenant-id`. Empty keeps the config file value | `""` |
 | `decisionEngine.secrets.secretsManager`    | Secrets manager                                            | `"no_encryption"` |
 | `decisionEngine.secrets.awsKms.keyId`      | AWS KMS key ID. Only sent when `secretsManager` is not `no_encryption` | `""`            |
 | `decisionEngine.secrets.awsKms.region`     | AWS KMS region. Only sent when `secretsManager` is not `no_encryption` | `""`            |
@@ -285,9 +308,9 @@ The chart can wire Decision Engine to external Kafka and ClickHouse analytics in
 
 | Name                                    | Description                                                | Value           |
 |-----------------------------------------|------------------------------------------------------------|-----------------|
-| `groovyRunner.enabled`                  | Deploy Groovy Runner                                       | `true`          |
+| `groovyRunner.enabled`                  | Deploy the Groovy Runner. When false, the Decision Engine no longer waits for it or gets its host and token, and merchants that use priority logic scripts fall back to the default priority | `true` |
 | `groovyRunner.image.repository`         | Groovy Runner image repository                             | `"ghcr.io/juspay/decision-engine/groovy-runner"` |
-| `groovyRunner.image.version`                | Groovy Runner image tag                                    | `"v1.4.35"`   |
+| `groovyRunner.image.version`                | Groovy Runner image tag                                    | `"nightly-2026.12.09"` |
 | `groovyRunner.image.pullPolicy`         | Groovy Runner image pull policy                            | `"Always"`      |
 | `groovyRunner.service.port`             | Groovy Runner service port                                 | `8085`          |
 | `groovyRunner.resources`                | Groovy Runner resources                                    | `{}`            |

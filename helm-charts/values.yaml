@@ -14,7 +14,7 @@ image:
   repository: ghcr.io/juspay/decision-engine/postgres
   pullPolicy: Always
   # Also used as the git tag for migrations; use a released tag.
-  version: "v1.4.35"
+  version: "nightly-2026.12.09"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -133,10 +133,25 @@ decisionEngine:
     maxCapacity: 5000
   secrets:
     openRouterPrivateKey: ""
+    # Admin secret for x-admin-secret calls and the JWT signing secret. Empty generates a random
+    # value, kept across helm upgrade.
+    adminSecret: ""
+    jwtSecret: ""
+    # Secret with the keys admin-secret, jwt-secret and hyperswitch-api-key (which may be empty).
+    # When set the chart creates no Secret of its own.
+    existingSecret: ""
     secretsManager: "no_encryption"
     awsKms:
       keyId: "us-west-2"
       region: "abc"
+  # Hyperswitch, called for BIN enrichment on the routing path and for the GSM lookup.
+  hyperswitchService:
+    # Empty skips every call to Hyperswitch. The shipped config carries a placeholder key that would
+    # otherwise send those calls to integ.hyperswitch.io.
+    apiKey: ""
+    # Base URL including /api, e.g. http://<hyperswitch-router>/api. Empty keeps the config file value.
+    baseUrl: ""
+    tenantId: ""
   apiClient:
     clientIdleTimeout: 90
     poolMaxIdlePerHost: 10
@@ -245,7 +260,7 @@ groovyRunner:
     existingSecretKey: "token"
   image:
     repository: "ghcr.io/juspay/decision-engine/groovy-runner"
-    version: "v1.4.35"
+    version: "nightly-2026.12.09"
     pullPolicy: "Always"
   service:
     port: 8085

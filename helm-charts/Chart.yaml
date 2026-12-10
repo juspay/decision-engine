@@ -3,7 +3,7 @@ name: decision-engine
 description: A Helm chart for the Decision Engine with PostgreSQL and Redis support
 type: application
 version: 0.2.0
-appVersion: "v1.4.35"
+appVersion: "nightly-2026.12.09"
 dependencies:
   - name: postgresql
     version: 15.5.38
