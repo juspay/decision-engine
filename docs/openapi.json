@@ -2767,42 +2767,6 @@
         }
       }
     },
-    "/health/diagnostics": {
-      "get": {
-        "operationId": "healthDiagnostics",
-        "tags": [
-          "Health"
-        ],
-        "summary": "Diagnostics",
-        "description": "Database diagnostics for local and deployment troubleshooting.",
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DiagnosticsResponse"
-                }
-              }
-            }
-          }
-        },
-        "parameters": [
-          {
-            "name": "x-tenant-id",
-            "in": "header",
-            "required": true,
-            "description": "Tenant to resolve. The shipped config files define only the \"public\" tenant. No fallback — omitting this fails with TE_03.",
-            "schema": {
-              "type": "string",
-              "default": "public"
-            },
-            "example": "public"
-          }
-        ]
-      }
-    },
     "/health/ready": {
       "get": {
         "operationId": "healthReady",
@@ -7817,52 +7781,6 @@
             "description": "Map of routing-key name to its metadata.",
             "additionalProperties": {
               "$ref": "#/components/schemas/RoutingKeyConfig"
-            }
-          }
-        }
-      },
-      "DiagnosticsResponse": {
-        "type": "object",
-        "properties": {
-          "key_custodian_locked": {
-            "type": "boolean",
-            "example": false
-          },
-          "database": {
-            "type": "object",
-            "properties": {
-              "database_connection": {
-                "type": "string",
-                "enum": [
-                  "Working",
-                  "Failing"
-                ],
-                "example": "Working"
-              },
-              "database_read": {
-                "type": "string",
-                "enum": [
-                  "Working",
-                  "Failing"
-                ],
-                "example": "Working"
-              },
-              "database_write": {
-                "type": "string",
-                "enum": [
-                  "Working",
-                  "Failing"
-                ],
-                "example": "Working"
-              },
-              "database_delete": {
-                "type": "string",
-                "enum": [
-                  "Working",
-                  "Failing"
-                ],
-                "example": "Working"
-              }
             }
           }
         }

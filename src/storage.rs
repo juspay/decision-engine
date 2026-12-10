@@ -1,4 +1,4 @@
-use crate::error::{self, ContainerError};
+use crate::error;
 
 #[cfg(feature = "mysql")]
 use crate::config::Database;
@@ -26,7 +26,6 @@ use masking::PeekInterface;
 pub mod api_keys;
 pub mod backend;
 pub mod consts;
-pub mod db;
 #[cfg(feature = "mysql")]
 pub mod schema;
 #[cfg(feature = "postgres")]
@@ -138,11 +137,6 @@ fn pool_max_size(configured: Option<usize>) -> u32 {
         .and_then(|size| u32::try_from(size).ok())
         .filter(|size| *size > 0)
         .unwrap_or(DEFAULT_POOL_MAX_SIZE)
-}
-
-pub(crate) trait TestInterface {
-    type Error;
-    async fn test(&self) -> Result<(), ContainerError<Self::Error>>;
 }
 
 /// Build the `postgres://` connection URL shared by every PostgreSQL pool.

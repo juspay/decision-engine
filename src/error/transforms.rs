@@ -1,21 +1,3 @@
-error_transform!(super::StorageError => super::TestDBError);
-impl<'a> From<&'a super::StorageError> for super::TestDBError {
-    fn from(value: &'a super::StorageError) -> Self {
-        match value {
-            super::StorageError::DBPoolError | super::StorageError::PoolClientFailure => {
-                Self::DBError
-            }
-            super::StorageError::FindError => Self::DBReadError,
-            super::StorageError::InsertError => Self::DBWriteError,
-            super::StorageError::DeleteError => Self::DBDeleteError,
-            super::StorageError::DecryptionError
-            | super::StorageError::EncryptionError
-            | super::StorageError::NotFoundError => Self::UnknownError,
-            super::StorageError::InitializationError => Self::UnknownError,
-        }
-    }
-}
-
 error_transform!(super::StorageError => super::FingerprintDBError);
 impl<'a> From<&'a super::StorageError> for super::FingerprintDBError {
     fn from(value: &'a super::StorageError) -> Self {
@@ -64,19 +46,6 @@ impl<'a> From<&'a super::FingerprintDBError> for super::ApiError {
 }
 
 // -- API Error --
-
-error_transform!(super::TestDBError => super::ApiError);
-impl<'a> From<&'a super::TestDBError> for super::ApiError {
-    fn from(value: &'a super::TestDBError) -> Self {
-        match value {
-            super::TestDBError::DBError => Self::DatabaseError,
-            super::TestDBError::UnknownError => Self::UnknownError,
-            super::TestDBError::DBWriteError => Self::DatabaseInsertFailed("TestFailed"),
-            super::TestDBError::DBReadError => Self::RetrieveDataFailed("Test Failed"),
-            super::TestDBError::DBDeleteError => Self::DatabaseDeleteFailed("Test Failed"),
-        }
-    }
-}
 
 error_transform!(super::CryptoError => super::ApiError);
 impl<'a> From<&'a super::CryptoError> for super::ApiError {
