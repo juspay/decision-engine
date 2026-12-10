@@ -237,8 +237,7 @@ pub async fn load(
     builder.add_group_by("arm");
     builder.add_order_by(OrderClause::asc("arm"));
 
-    let client = crate::analytics::clickhouse::guard::spilling_join(client);
-    let rows = fetch_all::<ArmRow>(builder.build(&client)).await?;
+    let rows = fetch_all::<ArmRow>(builder.build(client)).await?;
     Ok(build_response(query, &rows))
 }
 

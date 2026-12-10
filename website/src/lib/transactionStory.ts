@@ -555,17 +555,6 @@ export function explanationText(explanation: AnalyticsIncidentExplanation): Expl
   }
 }
 
-/** An amount in its currency, whole units; a code Intl doesn't know is shown after the number. */
-export function formatMoney(amount: number, currency: string): string {
-  const rounded = Math.round(amount)
-  if (!currency) return rounded.toLocaleString()
-  try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: 0 }).format(rounded)
-  } catch {
-    return `${rounded.toLocaleString()} ${currency}`
-  }
-}
-
 export interface ImpactSummary {
   /** The lead figure: failed amount beyond the usual rate, in the largest currency. */
   amount: string
@@ -592,28 +581,16 @@ export function impactSummary(explanation: AnalyticsIncidentExplanation, pageSco
       ? explanation.slice.map((condition) => displayDimensionValue(condition.attribute, condition.value)).join(' on ')
       : pageScope
   return {
-    amount: formatMoney(lead.excess_failed_amount, lead.currency),
-    others: costly.slice(1).map((entry) => formatMoney(entry.excess_failed_amount, entry.currency)),
-    recovered: Math.round(recovered) > 0 ? `${formatMoney(recovered, lead.currency)} recovered by retry` : null,
+    amount: formatCurrencyValue(lead.excess_failed_amount, lead.currency),
+    others: costly.slice(1).map((entry) => formatCurrencyValue(entry.excess_failed_amount, entry.currency)),
+    recovered: Math.round(recovered) > 0 ? `${formatCurrencyValue(recovered, lead.currency)} recovered by retry` : null,
     explain: [
       `Lost on ${scope}: what failed beyond the usual failure rate, after smart retries.`,
-      `${extra.toLocaleString()} more failed payment${extra === 1 ? '' : 's'} than usual; ${formatMoney(lead.failed_amount, lead.currency)} failed in all.`,
+      `${extra.toLocaleString()} more failed payment${extra === 1 ? '' : 's'} than usual; ${formatCurrencyValue(lead.failed_amount, lead.currency)} failed in all.`,
       priced < payments ? `Amount known for ${priced.toLocaleString()} of ${payments.toLocaleString()} payments.` : null,
     ]
       .filter(Boolean)
       .join(' '),
-  }
-}
-
-/** Short money for a row: $9.1k, €950. */
-export function formatMoneyShort(amount: number, currency: string): string {
-  const rounded = Math.round(amount)
-  if (Math.abs(rounded) < 1000) return formatMoney(rounded, currency)
-  try {
-    if (!currency) throw new Error('no currency')
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency, notation: 'compact', maximumFractionDigits: 1 }).format(rounded)
-  } catch {
-    return `${new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(rounded)}${currency ? ` ${currency}` : ''}`
   }
 }
 
@@ -627,7 +604,7 @@ export function valueLosses(entries: ({ value: string } & ExplanationImpact)[]):
   const losses = new Map<string, string>()
   for (const [value, costs] of byValue) {
     const sorted = [...costs].sort((a, b) => b.excess_failed_amount - a.excess_failed_amount)
-    const lead = formatMoneyShort(sorted[0].excess_failed_amount, sorted[0].currency)
+    const lead = formatCurrencyCompact(sorted[0].excess_failed_amount, sorted[0].currency)
     losses.set(value, sorted.length > 1 ? `${lead} +${sorted.length - 1}` : lead)
   }
   return losses
@@ -641,4 +618,30 @@ export function routingText(routing: RoutingReaction): string {
   }
   const target = routing.moved_to ? `: ${pct(routing.moved_to_share)} went to ${routing.moved_to}` : ''
   return `Routing moved traffic off ${connector} within ${formatShortDuration(routing.reacted_in_ms)}${target} (${connector} had ${pct(before)}, then ${pct(after)})`
+}
+
+export function formatCurrencyValue(value: number, currency: string): string {
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency,
+      currencyDisplay: 'narrowSymbol',
+      maximumFractionDigits: 2,
+    }).format(value)
+  } catch {
+    return `${value.toFixed(2)} ${currency}`
+  }
+}
+
+export function formatCurrencyCompact(value: number, currency: string): string {
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency,
+      notation: 'compact',
+      maximumFractionDigits: 2,
+    }).format(value)
+  } catch {
+    return `${value.toFixed(0)} ${currency}`
+  }
 }

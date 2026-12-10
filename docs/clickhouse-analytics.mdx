@@ -125,17 +125,7 @@ password = "decision_engine"
 
 There is no direct API-server write path to ClickHouse anymore. ClickHouse owns Kafka consumption through the queue tables and materialized views.
 
-### Query memory limits
-
-Analytics reads attach these per-query settings so a shared ClickHouse is not pushed past its memory limit:
-
-| Setting | Value | Applies to |
-|---|---|---|
-| `max_threads` | `2` | every analytics read |
-| `max_bytes_before_external_group_by` | `20000000` | every analytics read |
-| `max_bytes_before_external_sort` | `20000000` | every analytics read |
-| `join_algorithm` | `partial_merge` | reads that join per-payment subqueries (A/B test results) |
-| `max_bytes_in_join` | `20000000` | the same joins; past it the join spills to disk |
+### Columns queries read directly
 
 `analytics_domain_events` keeps a few fields that queries group or sum over as their own columns, so no query has to parse the much larger `details` column for them. The insert view (`analytics_domain_events_mv`) extracts each one from `details` once per event, as it writes the event:
 
@@ -167,8 +157,6 @@ The transaction story counts each payment once, under its decision. Joining ever
 - A failure later undone by a success keeps its reason in `failure_reasons`.
 - Only payments routed by success rate are counted: rule-routed ones (`STATIC_ROUTING`) are left out.
 - Outcomes recorded before the stamps were deployed carry none, so the story starts from the deploy: earlier payments are not shown.
-
-A user whose profile has `readonly=1` refuses per-query settings, so Decision Engine sends none (it logs a warning at startup). Put the same values on that user's server-side profile instead; without the join settings, those joins hold one in-memory row per payment in the window.
 
 ## Retention
 

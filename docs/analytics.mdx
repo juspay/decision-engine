@@ -25,10 +25,6 @@ How payments, attempts and retries are counted:
 - Connectors and the chart are judged on the **routed** attempt: the latest feedback that is not a smart retry (`isSmartRetry` unset). A smart retry reports the same payment on the connector GSM suggested; counting it would credit that connector with traffic routing never sent it and hide the failure that triggered the retry.
 - The incident's cost uses each payment's **final** outcome after any retry, and counts payments whose routed attempt failed and whose retry succeeded as recovered.
 
-A value too thin to flag interval by interval (one or two payments each, typically because routing moved traffic away from it) is also judged across each merchant-wide incident as a whole: 4 of 5 failing where 6% usually fail colours its row and names it, where each interval alone could pass as chance.
-
-The server decides which bars are coloured and returns it with the data, so the chart, the rows, the feed and the explanation draw on one judgement. Approval is judged in fine intervals (a minute on a day's view, about 1,440 per window) and rolled up into the bars, so a one-minute outage colours its 30-minute bar and its incident says *for 1 min*. An interval is only flagged when its approval fell further than chance explains (an exact binomial test against the usual rate, stricter for the finer intervals), so thin traffic doesn't raise false alarms. It also flags rejected API calls and payments whose outcome was never reported. Changes in traffic volume are not flagged: routing moving payments between connectors, or a quiet night, is not an incident. Payments decided before outcome tracking started (their outcomes carry no stamp) are left out, with a note above the chart, rather than shown as pending. Data comes from [`GET /analytics/transaction-timeline`](api-reference/endpoint/analyticsTransactionTimeline).
-
 The other views are split into these sections:
 
 - Overview

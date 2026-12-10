@@ -20,6 +20,7 @@ import { CheckCircle2, ChevronRight, RefreshCw } from 'lucide-react'
 import { fetcher } from '../../lib/api'
 import { overviewRouteLabel } from '../../lib/auditLabels'
 import { FEATURE_FLAGS } from '../../lib/featureFlags'
+import { formatCurrencyCompact, formatCurrencyValue } from '../../lib/transactionStory'
 import { CHART_TOOLTIP_ITEM_STYLE, CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from '../../lib/chartStyles'
 import {
   AnalyticsCostSavingsResponse,
@@ -33,31 +34,6 @@ import {
   SmartRetryStats,
 } from '../../types/api'
 
-function formatCurrencyValue(value: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency,
-      currencyDisplay: 'narrowSymbol',
-      maximumFractionDigits: 2,
-    }).format(value)
-  } catch {
-    return `${value.toFixed(2)} ${currency}`
-  }
-}
-
-function formatCurrencyCompact(value: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency,
-      notation: 'compact',
-      maximumFractionDigits: 2,
-    }).format(value)
-  } catch {
-    return `${value.toFixed(0)} ${currency}`
-  }
-}
 import { Button } from '../ui/Button'
 import { Card, CardBody, CardHeader } from '../ui/Card'
 import { Badge } from '../ui/Badge'

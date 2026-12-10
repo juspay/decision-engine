@@ -31,15 +31,6 @@ pub const MEMORY_BOUNDED_SETTINGS: &[(&str, &str)] = &[
     ("max_bytes_before_external_sort", "20000000"),
 ];
 
-/// Extra settings for a read that joins two per-payment subqueries. The default hash join holds
-/// the whole right side in memory (~330 bytes a payment) and never spills; a partial merge join
-/// moves it to disk past `max_bytes_in_join`. Measured locally: 460k payments, 289 MiB → 98 MiB,
-/// identical results.
-pub const SPILLING_JOIN_SETTINGS: &[(&str, &str)] = &[
-    ("join_algorithm", "partial_merge"),
-    ("max_bytes_in_join", "20000000"),
-];
-
 /// How long one read may hold its slot. Enforced here rather than left to `max_execution_time`,
 /// which a `readonly=1` profile refuses, so the slot is released on time whatever the server
 /// accepted. Abandoning the response frees the slot immediately; ClickHouse stops the query when
@@ -123,8 +114,7 @@ pub async fn detect_settings_support(client: &Client) {
             crate::logger::warn!(
                 "clickhouse analytics user has readonly=1, which rejects per-query settings; \
                  max_threads, max_bytes_before_external_group_by and \
-                 max_bytes_before_external_sort must be set on the user's server-side profile, \
-                 and joins of per-payment subqueries run as a hash join that cannot spill"
+                 max_bytes_before_external_sort must be set on the user's server-side profile"
             );
             false
         }
@@ -158,20 +148,6 @@ pub fn bounded(client: &Client) -> Client {
             client.with_option(*name, *value)
         })
         .with_option("max_execution_time", QUERY_TIMEOUT.as_secs().to_string())
-}
-
-/// `client` with [`SPILLING_JOIN_SETTINGS`] added when the server accepts per-query settings, for
-/// reads that join per-payment subqueries. Unchanged under `readonly=1`, where the join runs as the
-/// server profile sets it.
-pub fn spilling_join(client: &Client) -> Client {
-    if !settings_accepted() {
-        return client.clone();
-    }
-    SPILLING_JOIN_SETTINGS
-        .iter()
-        .fold(client.clone(), |client, (name, value)| {
-            client.with_option(*name, *value)
-        })
 }
 
 #[cfg(test)]
