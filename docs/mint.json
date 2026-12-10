@@ -45,8 +45,7 @@
       "group": "OpenAPI: Health",
       "pages": [
         "api-reference/endpoint/healthCheck",
-        "api-reference/endpoint/healthReady",
-        "api-reference/endpoint/healthDiagnostics"
+        "api-reference/endpoint/healthReady"
       ]
     },
     {

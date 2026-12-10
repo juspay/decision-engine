@@ -60,7 +60,7 @@ The API is organized into the following endpoint groups:
 
 | Group | Endpoints | Purpose |
 | --- | --- | --- |
-| Health | `GET /health`, `GET /health/ready`, `GET /health/diagnostics` | Liveness, readiness, and dependency diagnostics. |
+| Health | `GET /health`, `GET /health/ready` | Liveness and readiness. |
 | Auth | `POST /auth/signup`, `POST /auth/login`, `GET /auth/me` | Dashboard operator sign-up, login, and session. |
 | Decisions | `POST /decide-gateway` | Choose a connector for a payment — see Routing Strategies above. |
 | Feedback | `POST /update-gateway-score` | Report authorization outcomes back to scoring. |
