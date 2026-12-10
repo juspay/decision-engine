@@ -27,4 +27,5 @@ pub mod score_bucket_series;
 pub mod score_series;
 pub mod score_snapshots;
 pub mod smart_retry_stats;
+pub mod timeline_health;
 pub mod transaction_timeline;

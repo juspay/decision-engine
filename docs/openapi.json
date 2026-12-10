@@ -4116,7 +4116,7 @@
           "Analytics"
         ],
         "summary": "Transaction timeline",
-        "description": "The merchant's payments over time for the analytics transaction story. Each payment is counted once, in the bucket it was first decided in (/decide-gateway, /decide or /routing/hybrid), under the connector its latest reported outcome names. Points split payments by the chosen dimension value and connector with success / failure / pending counts; failure_reasons carry the PSP error the merchant reported in errorInfo on /update-gateway-score (stored on the outcome event's error_code / error_message columns, so outcomes recorded before that was added carry no reason); approaches count routing approaches (DEFAULT marks fallback routing); api_errors are rejected routing requests, which carry no payment attributes and so are merchant-wide. The bucket size is picked to give about 48 buckets for the window.",
+        "description": "The merchant's payments over time for the analytics transaction story. Each payment is counted once, in the bucket it was first decided in (/decide-gateway, /decide or /routing/hybrid), under the connector its latest reported outcome names. Points split payments by the chosen dimension value and connector with success / failure / pending counts; failure_reasons carry the PSP error the merchant reported in errorInfo on /update-gateway-score (stored on the outcome event's error_code / error_message columns, so outcomes recorded before that was added carry no reason); approaches count routing approaches (DEFAULT marks fallback routing); api_errors are rejected routing requests, which carry no payment attributes and so are merchant-wide. The bucket size is picked to give about 48 buckets for the window. health is the server's verdict on each bucket, which the dashboard draws as is; dimensions and splits fill the dashboard's Payment clusters and Split by menus.",
         "security": [
           {
             "BearerAuth": []
@@ -4223,7 +4223,7 @@
             "name": "sr_dimension",
             "in": "query",
             "required": false,
-            "description": "Only payments decided in this SR dimension, exactly as /analytics/transaction-timeline/dimensions lists it (e.g. \"ORDER_PAYMENT, CREDIT, CARD, VISA, USD\").",
+            "description": "Only payments decided in this SR dimension, exactly as the timeline's dimensions list it (e.g. \"ORDER_PAYMENT, CREDIT, CARD, VISA, USD\").",
             "schema": { "type": "string" }
           }
         ],
@@ -4244,68 +4244,6 @@
         }
       }
     },
-    "/analytics/transaction-timeline/dimensions": {
-      "get": {
-        "operationId": "analyticsTransactionTimelineDimensions",
-        "tags": [
-          "Analytics"
-        ],
-        "summary": "Transaction timeline dimensions",
-        "description": "The SR dimensions the merchant's payments were decided in over the window (the routing_dimension each /decide-gateway, /decide or /routing/hybrid decision reports), busiest first, and the splits worth offering: connector always, plus every attribute that takes more than one value. An attribute no payment carries (for example country) is never offered. Payments decided before decisions recorded their dimension are listed under an empty dimension.",
-        "security": [
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "x-tenant-id",
-            "in": "header",
-            "required": true,
-            "description": "Tenant to resolve. The shipped config files define only the \"public\" tenant. No fallback — omitting this fails with TE_03.",
-            "schema": {
-              "type": "string",
-              "default": "public"
-            },
-            "example": "public"
-          },
-          {
-            "name": "range",
-            "in": "query",
-            "required": false,
-            "description": "15m, 1h, 12h, 1d or 1w; ignored when start_ms and end_ms are both set.",
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "start_ms",
-            "in": "query",
-            "required": false,
-            "schema": { "type": "integer" }
-          },
-          {
-            "name": "end_ms",
-            "in": "query",
-            "required": false,
-            "schema": { "type": "integer" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Dimensions and splits",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AnalyticsTimelineDimensionsResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/analytics/transaction-timeline/explain": {
       "get": {
         "operationId": "analyticsTransactionTimelineExplain",
@@ -4313,7 +4251,7 @@
           "Analytics"
         ],
         "summary": "Explain an incident",
-        "description": "Why approval dropped in the incident window start_ms..end_ms: the smallest slice of payments that holds the drop. The window is compared with the period just before it (four times its length, between 1 and 24 hours). For any slice, extra failures are failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, the search narrows to an attribute value (connector, payment method, payment method type, card network, currency, country, auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows further. Accepts the timeline's filters, so the drop is explained within what the page shows.",
+        "description": "Why approval dropped in the incident window start_ms..end_ms: the smallest slice of payments that holds the drop. The window is compared with the period just before it (four times its length, between 1 and 24 hours). For any slice, extra failures are failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, the search narrows to an attribute value (connector, payment method, payment method type, card network, currency, country, auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows further. When the slice is on a connector, routing says how success-rate routing moved traffic off it and how fast. With dimension, impact_by_value shares the slice's cost out over that split's values. Accepts the timeline's filters, so the drop is explained within what the page shows.",
         "security": [
           {
             "BearerAuth": []
@@ -4339,63 +4277,100 @@
             "in": "query",
             "required": true,
             "description": "Incident start.",
-            "schema": { "type": "integer" }
+            "schema": {
+              "type": "integer"
+            }
           },
           {
             "name": "end_ms",
             "in": "query",
             "required": true,
             "description": "Incident end; must be after start_ms.",
-            "schema": { "type": "integer" }
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "dimension",
+            "in": "query",
+            "required": false,
+            "description": "The split the page draws its rows with. When given, the slice's cost is also shared out over its values (impact_by_value), adding up to impact. One of connector, sr_dimension, payment_method_type, payment_method, card_network, currency, country or auth_type.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "connector",
+                "sr_dimension",
+                "payment_method_type",
+                "payment_method",
+                "card_network",
+                "currency",
+                "country",
+                "auth_type"
+              ]
+            }
           },
           {
             "name": "sr_dimension",
             "in": "query",
             "required": false,
             "description": "Only payments decided in this SR dimension.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "payment_method_type",
             "in": "query",
             "required": false,
             "description": "Only payments with this value.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "payment_method",
             "in": "query",
             "required": false,
             "description": "Only payments with this value.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "card_network",
             "in": "query",
             "required": false,
             "description": "Only payments with this value.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "currency",
             "in": "query",
             "required": false,
             "description": "Only payments with this value.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "country",
             "in": "query",
             "required": false,
             "description": "Only payments with this value.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "auth_type",
             "in": "query",
             "required": false,
             "description": "Only payments with this value.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -4405,122 +4380,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AnalyticsIncidentExplanation"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "start_ms and end_ms missing, or start_ms not before end_ms"
-          }
-        }
-      }
-    },
-    "/analytics/transaction-timeline/impact": {
-      "get": {
-        "operationId": "analyticsTransactionTimelineImpact",
-        "tags": [
-          "Analytics"
-        ],
-        "summary": "Cost of an incident per split value",
-        "description": "What the incident window start_ms..end_ms cost on each value of `dimension`, per currency: the failed amount beyond each value's usual failure rate (measured over the same baseline the explain endpoint uses, blended with the overall rate), and what smart retries recovered. Payments are counted after smart retries; for the connector split a payment belongs to its routed connector. Reads only the incident and baseline window and the amount and is_smart_retry columns; never details. Accepts the timeline's filters.",
-        "security": [
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "dimension",
-            "in": "query",
-            "required": false,
-            "description": "The split to cost: connector (default), sr_dimension, payment_method_type, payment_method, card_network, currency, country or auth_type.",
-            "schema": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] }
-          },
-          {
-            "name": "x-tenant-id",
-            "in": "header",
-            "required": true,
-            "description": "Tenant to resolve. The shipped config files define only the \"public\" tenant. No fallback — omitting this fails with TE_03.",
-            "schema": {
-              "type": "string",
-              "default": "public"
-            },
-            "example": "public"
-          },
-          {
-            "name": "start_ms",
-            "in": "query",
-            "required": true,
-            "description": "Incident start.",
-            "schema": { "type": "integer" }
-          },
-          {
-            "name": "end_ms",
-            "in": "query",
-            "required": true,
-            "description": "Incident end; must be after start_ms.",
-            "schema": { "type": "integer" }
-          },
-          {
-            "name": "sr_dimension",
-            "in": "query",
-            "required": false,
-            "description": "Only payments decided in this SR dimension.",
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "payment_method_type",
-            "in": "query",
-            "required": false,
-            "description": "Only payments with this value.",
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "payment_method",
-            "in": "query",
-            "required": false,
-            "description": "Only payments with this value.",
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "card_network",
-            "in": "query",
-            "required": false,
-            "description": "Only payments with this value.",
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "currency",
-            "in": "query",
-            "required": false,
-            "description": "Only payments with this value.",
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "country",
-            "in": "query",
-            "required": false,
-            "description": "Only payments with this value.",
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "auth_type",
-            "in": "query",
-            "required": false,
-            "description": "Only payments with this value.",
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Explanation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AnalyticsTimelineImpactResponse"
                 }
               }
             }
@@ -9317,46 +9176,186 @@
       },
       "AnalyticsIncidentExplanation": {
         "type": "object",
-        "required": ["merchant_id", "start_ms", "end_ms", "baseline_start_ms", "baseline_end_ms", "kind", "slice", "payments", "spread", "siblings", "confounded", "impact"],
+        "required": [
+          "merchant_id",
+          "start_ms",
+          "end_ms",
+          "baseline_start_ms",
+          "baseline_end_ms",
+          "kind",
+          "slice",
+          "payments",
+          "spread",
+          "siblings",
+          "confounded",
+          "impact",
+          "split",
+          "impact_by_value"
+        ],
         "properties": {
-          "merchant_id": { "type": "string" },
-          "start_ms": { "type": "integer" },
-          "end_ms": { "type": "integer" },
-          "baseline_start_ms": { "type": "integer", "description": "Start of the period the window is compared with." },
-          "baseline_end_ms": { "type": "integer" },
+          "merchant_id": {
+            "type": "string"
+          },
+          "start_ms": {
+            "type": "integer"
+          },
+          "end_ms": {
+            "type": "integer"
+          },
+          "baseline_start_ms": {
+            "type": "integer",
+            "description": "Start of the period the window is compared with."
+          },
+          "baseline_end_ms": {
+            "type": "integer"
+          },
           "kind": {
             "type": "string",
-            "enum": ["concentrated", "everywhere", "mix_shift", "no_drop", "insufficient_data"],
-            "description": "concentrated: one slice holds the drop (slice). everywhere: every slice degraded (spread shows the worst values). mix_shift: no slice got worse; more traffic went to a slice that always approves less (mix). no_drop: approval was not significantly below usual. insufficient_data: too little traffic to judge."
+            "enum": [
+              "concentrated",
+              "everywhere",
+              "no_drop",
+              "insufficient_data"
+            ],
+            "description": "concentrated: one slice holds the drop (slice); searched even when all payments together show no significant drop, since routing that moves traffic off a failing connector keeps the overall rate up. everywhere: every slice degraded (spread shows the worst values). no_drop: no slice was significantly below usual. insufficient_data: too little traffic to judge."
           },
           "slice": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/ExplanationCondition" },
+            "items": {
+              "$ref": "#/components/schemas/ExplanationCondition"
+            },
             "description": "Smallest set of attribute values that holds the drop; empty unless concentrated."
           },
-          "payments": { "type": "integer", "description": "Settled payments of the slice (or all payments) in the window." },
-          "approval": { "type": "number", "nullable": true, "description": "Approval in the window, percent." },
-          "usual_approval": { "type": "number", "nullable": true, "description": "Usual approval, percent." },
-          "share_of_drop": { "type": "number", "nullable": true, "description": "Share of the window's extra failures the slice holds, 0 to 1." },
-          "spread": { "type": "array", "items": { "$ref": "#/components/schemas/ExplanationAttribute" }, "description": "Attributes outside the slice whose values degraded: the drop runs across them." },
-          "siblings": { "type": "array", "items": { "$ref": "#/components/schemas/ExplanationAttribute" }, "description": "For each attribute in the slice, how its other values did under the same conditions." },
-          "confounded": { "type": "array", "items": { "$ref": "#/components/schemas/ExplanationCondition" }, "description": "Routed attributes (the connector) with one value inside the slice but several outside it: the slice can't be separated from that value." },
-          "top_reason": { "type": "string", "nullable": true, "description": "The failure reason that grew most in the slice." },
-          "mix": {
-            "type": "object",
+          "payments": {
+            "type": "integer",
+            "description": "Settled payments of the slice (or all payments) in the window."
+          },
+          "approval": {
+            "type": "number",
             "nullable": true,
-            "properties": {
-              "attribute": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
-              "value": { "type": "string" },
-              "share_before": { "type": "number", "description": "Percent of payments before the window." },
-              "share_now": { "type": "number", "description": "Percent of payments in the window." },
-              "usual_approval": { "type": "number" }
-            }
+            "description": "Approval in the window, percent."
+          },
+          "usual_approval": {
+            "type": "number",
+            "nullable": true,
+            "description": "Usual approval, percent."
+          },
+          "share_of_drop": {
+            "type": "number",
+            "nullable": true,
+            "description": "Share of the window's extra failures the slice holds, 0 to 1."
+          },
+          "spread": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExplanationAttribute"
+            },
+            "description": "Attributes outside the slice whose values degraded: the drop runs across them."
+          },
+          "siblings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExplanationAttribute"
+            },
+            "description": "For each attribute in the slice, how its other values did under the same conditions."
+          },
+          "confounded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExplanationCondition"
+            },
+            "description": "Routed attributes (the connector) with one value inside the slice but several outside it: the slice can't be separated from that value."
+          },
+          "top_reason": {
+            "type": "string",
+            "nullable": true,
+            "description": "The failure reason that grew most in the slice."
           },
           "impact": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/ExplanationImpact" },
+            "items": {
+              "$ref": "#/components/schemas/ExplanationImpact"
+            },
             "description": "What the slice's failed payments in the window were worth, one entry per currency, largest excess first. Empty unless concentrated or everywhere."
+          },
+          "routing": {
+            "type": "object",
+            "nullable": true,
+            "description": "How success-rate routing moved traffic off the slice's connector; null unless the slice is on a connector that carried at least 5% of decisions before.",
+            "required": [
+              "connector",
+              "onset_ms",
+              "share_before",
+              "share_after",
+              "moved_to_share"
+            ],
+            "properties": {
+              "connector": {
+                "type": "string"
+              },
+              "onset_ms": {
+                "type": "integer",
+                "description": "The minute the connector started failing."
+              },
+              "share_before": {
+                "type": "number",
+                "description": "Its share of decisions before the incident, percent."
+              },
+              "share_after": {
+                "type": "number",
+                "description": "Its share after routing reacted (or after onset if it never did), percent."
+              },
+              "reacted_in_ms": {
+                "type": "integer",
+                "nullable": true,
+                "description": "From onset to the end of the minute its share first fell to half; null if it never did."
+              },
+              "moved_to": {
+                "type": "string",
+                "nullable": true
+              },
+              "moved_to_share": {
+                "type": "number"
+              }
+            }
+          },
+          "split": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "connector",
+              "sr_dimension",
+              "payment_method_type",
+              "payment_method",
+              "card_network",
+              "currency",
+              "country",
+              "auth_type",
+              null
+            ],
+            "description": "The dimension parameter, echoed."
+          },
+          "impact_by_value": {
+            "type": "array",
+            "description": "impact shared out over the values of split: each value's share is in proportion to its own failures beyond the slice's usual rate, so each currency's excess amounts add up to impact's. Empty without dimension.",
+            "items": {
+              "allOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "value"
+                  ],
+                  "properties": {
+                    "value": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "$ref": "#/components/schemas/ExplanationImpact"
+                }
+              ]
+            }
           }
         }
       },
@@ -9374,28 +9373,6 @@
           "excess_failed_amount": { "type": "number", "description": "Failed amount beyond what the usual failure rate predicts for this traffic. Payments are counted after smart retries, so a payment a retry rescued is not in it." },
           "recovered_payments": { "type": "integer", "description": "Payments whose routed attempt failed and whose smart retry (isSmartRetry on /update-gateway-score) succeeded." },
           "recovered_amount": { "type": "number" }
-        }
-      },
-      "AnalyticsTimelineImpactResponse": {
-        "type": "object",
-        "required": ["merchant_id", "dimension", "start_ms", "end_ms", "baseline_start_ms", "baseline_end_ms", "values"],
-        "properties": {
-          "merchant_id": { "type": "string" },
-          "dimension": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
-          "start_ms": { "type": "integer" },
-          "end_ms": { "type": "integer" },
-          "baseline_start_ms": { "type": "integer", "description": "Start of the period each value's usual failure rate is measured over." },
-          "baseline_end_ms": { "type": "integer" },
-          "values": {
-            "type": "array",
-            "description": "One entry per value and currency, largest excess_failed_amount first.",
-            "items": {
-              "allOf": [
-                { "type": "object", "required": ["value"], "properties": { "value": { "type": "string" } } },
-                { "$ref": "#/components/schemas/ExplanationImpact" }
-              ]
-            }
-          }
         }
       },
       "ExplanationCondition": {
@@ -9429,71 +9406,93 @@
           }
         }
       },
-      "AnalyticsTimelineDimensionsResponse": {
-        "type": "object",
-        "required": ["merchant_id", "range", "start_ms", "end_ms", "configured_fields", "dimensions", "splits"],
-        "properties": {
-          "merchant_id": { "type": "string" },
-          "range": { "type": "string" },
-          "start_ms": { "type": "integer" },
-          "end_ms": { "type": "integer" },
-          "configured_fields": {
-            "type": "array",
-            "items": { "type": "string" },
-            "description": "Fields the merchant's SR dimension config (/config-sr-dimension) adds after payment method and type."
-          },
-          "dimensions": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "required": ["value", "payments", "fixed", "splits"],
-              "properties": {
-                "value": { "type": "string", "description": "The SR dimension as decisions report it; empty for payments with none recorded." },
-                "payments": { "type": "integer" },
-                "fixed": {
-                  "type": "object",
-                  "additionalProperties": { "type": "string" },
-                  "description": "Attributes every payment in this dimension shares, keyed by column (card_network, currency, …)."
-                },
-                "splits": {
-                  "type": "array",
-                  "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
-                  "description": "Splits worth offering inside this dimension."
-                }
-              }
-            }
-          },
-          "splits": {
-            "type": "array",
-            "items": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
-            "description": "Splits worth offering across all dimensions."
-          }
-        }
-      },
       "AnalyticsTransactionTimelineResponse": {
         "type": "object",
-        "required": ["merchant_id", "range", "dimension", "start_ms", "end_ms", "bucket_ms", "truncated", "points", "failure_reasons", "approaches", "api_errors"],
+        "required": [
+          "merchant_id",
+          "range",
+          "dimension",
+          "start_ms",
+          "end_ms",
+          "bucket_ms",
+          "truncated",
+          "points",
+          "failure_reasons",
+          "approaches",
+          "api_errors",
+          "health",
+          "untracked_until_ms",
+          "dimensions",
+          "splits"
+        ],
         "properties": {
-          "merchant_id": { "type": "string" },
-          "range": { "type": "string" },
-          "sr_dimension": { "type": "string", "nullable": true, "description": "The SR dimension the payments were narrowed to, when sr_dimension was sent." },
-          "dimension": { "type": "string", "enum": ["connector", "sr_dimension", "payment_method_type", "payment_method", "card_network", "currency", "country", "auth_type"] },
-          "start_ms": { "type": "integer" },
-          "end_ms": { "type": "integer", "description": "The window's end, or where the data stops when truncated." },
-          "bucket_ms": { "type": "integer", "description": "Bucket size; each bucket_ms below is a multiple of it." },
-          "truncated": { "type": "boolean", "description": "The range had more rows than one request reads; only the complete buckets before end_ms are returned. Pick a shorter range for the rest." },
+          "merchant_id": {
+            "type": "string"
+          },
+          "range": {
+            "type": "string"
+          },
+          "sr_dimension": {
+            "type": "string",
+            "nullable": true,
+            "description": "The SR dimension the payments were narrowed to, when sr_dimension was sent."
+          },
+          "dimension": {
+            "type": "string",
+            "enum": [
+              "connector",
+              "sr_dimension",
+              "payment_method_type",
+              "payment_method",
+              "card_network",
+              "currency",
+              "country",
+              "auth_type"
+            ]
+          },
+          "start_ms": {
+            "type": "integer"
+          },
+          "end_ms": {
+            "type": "integer",
+            "description": "The window's end, or where the data stops when truncated."
+          },
+          "bucket_ms": {
+            "type": "integer",
+            "description": "Bucket size; each bucket_ms below is a multiple of it."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "The range had more rows than one request reads; only the complete buckets before end_ms are returned. Pick a shorter range for the rest."
+          },
           "points": {
             "type": "array",
             "items": {
               "type": "object",
               "properties": {
-                "bucket_ms": { "type": "integer" },
-                "value": { "type": "string", "description": "Dimension value; empty when the payment did not carry it." },
-                "connector": { "type": "string" },
-                "total": { "type": "integer" },
-                "success": { "type": "integer" },
-                "failure": { "type": "integer" },
-                "pending": { "type": "integer", "description": "Decided payments with no success or failure reported yet." }
+                "bucket_ms": {
+                  "type": "integer"
+                },
+                "value": {
+                  "type": "string",
+                  "description": "Dimension value; empty when the payment did not carry it."
+                },
+                "connector": {
+                  "type": "string"
+                },
+                "total": {
+                  "type": "integer"
+                },
+                "success": {
+                  "type": "integer"
+                },
+                "failure": {
+                  "type": "integer"
+                },
+                "pending": {
+                  "type": "integer",
+                  "description": "Decided payments with no success or failure reported yet."
+                }
               }
             }
           },
@@ -9502,11 +9501,21 @@
             "items": {
               "type": "object",
               "properties": {
-                "bucket_ms": { "type": "integer" },
-                "value": { "type": "string" },
-                "connector": { "type": "string" },
-                "reason": { "type": "string" },
-                "count": { "type": "integer" }
+                "bucket_ms": {
+                  "type": "integer"
+                },
+                "value": {
+                  "type": "string"
+                },
+                "connector": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
               }
             }
           },
@@ -9515,10 +9524,18 @@
             "items": {
               "type": "object",
               "properties": {
-                "bucket_ms": { "type": "integer" },
-                "value": { "type": "string" },
-                "routing_approach": { "type": "string" },
-                "count": { "type": "integer" }
+                "bucket_ms": {
+                  "type": "integer"
+                },
+                "value": {
+                  "type": "string"
+                },
+                "routing_approach": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
               }
             }
           },
@@ -9527,13 +9544,213 @@
             "items": {
               "type": "object",
               "properties": {
-                "bucket_ms": { "type": "integer" },
-                "route": { "type": "string" },
-                "error_code": { "type": "string" },
-                "error_message": { "type": "string" },
-                "count": { "type": "integer" }
+                "bucket_ms": {
+                  "type": "integer"
+                },
+                "route": {
+                  "type": "string"
+                },
+                "error_code": {
+                  "type": "string"
+                },
+                "error_message": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
               }
             }
+          },
+          "health": {
+            "type": "array",
+            "description": "Flagged intervals of every payment (value null) and of each value of dimension; rows and intervals with nothing flagged are left out. Approval is judged in intervals of about a 1,440th of the window (one minute on a day) and rolled up into bucket_ms; traffic volume changes are not flagged.",
+            "items": {
+              "type": "object",
+              "required": [
+                "value",
+                "buckets"
+              ],
+              "properties": {
+                "value": {
+                  "type": "string",
+                  "nullable": true
+                },
+                "buckets": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "bucket_ms",
+                      "severity",
+                      "signals"
+                    ],
+                    "properties": {
+                      "bucket_ms": {
+                        "type": "integer"
+                      },
+                      "severity": {
+                        "type": "string",
+                        "enum": [
+                          "notice",
+                          "warning",
+                          "critical"
+                        ]
+                      },
+                      "signals": {
+                        "type": "array",
+                        "description": "Worst first.",
+                        "items": {
+                          "type": "object",
+                          "required": [
+                            "kind",
+                            "severity",
+                            "payments",
+                            "across_incident"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "auth",
+                                "connector",
+                                "segment",
+                                "api_errors",
+                                "pending"
+                              ],
+                              "description": "auth: the row's approval dropped. connector: one connector did much worse than usual. segment: one value of the split did worse than the rest. api_errors: routing requests rejected (every-payment row only). pending: many payments got no outcome."
+                            },
+                            "severity": {
+                              "type": "string",
+                              "enum": [
+                                "notice",
+                                "warning",
+                                "critical"
+                              ]
+                            },
+                            "connector": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "value": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "payments": {
+                              "type": "integer",
+                              "description": "Failed payments in the interval for approval signals; rejected requests; or pending payments."
+                            },
+                            "approval": {
+                              "type": "number",
+                              "nullable": true,
+                              "description": "Approval of the judged sample, percent."
+                            },
+                            "usual_approval": {
+                              "type": "number",
+                              "nullable": true
+                            },
+                            "failed": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "outcomes": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "flagged_ms": {
+                              "type": "integer",
+                              "nullable": true,
+                              "description": "How much of the interval was flagged (approval is judged in finer intervals), or how long the pooled incident ran."
+                            },
+                            "across_incident": {
+                              "type": "boolean",
+                              "description": "Judged over a whole merchant-wide incident because the value is too thin per interval."
+                            },
+                            "reason": {
+                              "type": "string",
+                              "nullable": true,
+                              "description": "Most common failure reason, or the rejected requests' top error message."
+                            },
+                            "error_code": {
+                              "type": "string",
+                              "nullable": true
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "untracked_until_ms": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Payments decided up to here had outcomes recorded before outcome stamping, so they are left out of every count rather than shown as pending."
+          },
+          "dimensions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "value",
+                "payments",
+                "fixed",
+                "splits"
+              ],
+              "properties": {
+                "value": {
+                  "type": "string",
+                  "description": "The SR dimension as decisions report it; empty for payments with none recorded."
+                },
+                "payments": {
+                  "type": "integer"
+                },
+                "fixed": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Attributes every payment in this dimension shares, keyed by column (card_network, currency, …)."
+                },
+                "splits": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "connector",
+                      "sr_dimension",
+                      "payment_method_type",
+                      "payment_method",
+                      "card_network",
+                      "currency",
+                      "country",
+                      "auth_type"
+                    ]
+                  },
+                  "description": "Splits worth offering inside this dimension."
+                }
+              }
+            },
+            "description": "SR dimensions with payments in the window, busiest first, ignoring the page's filters."
+          },
+          "splits": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "connector",
+                "sr_dimension",
+                "payment_method_type",
+                "payment_method",
+                "card_network",
+                "currency",
+                "country",
+                "auth_type"
+              ]
+            },
+            "description": "Splits worth offering across all dimensions: connector, plus every attribute with more than one value."
           }
         }
       },

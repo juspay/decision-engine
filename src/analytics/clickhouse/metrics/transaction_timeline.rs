@@ -4,7 +4,7 @@
 //! A payment is counted once, in the bucket it was decided in, under the connector `/decide`
 //! chose. Each outcome row carries its decision's time, connector and attributes and whether it
 //! counts (see `OutcomeStamp`), so payments are counted in one pass over the rows, with no join.
-//! Outcomes recorded before the stamps existed carry none, so the story starts from then.
+//! Payments before the last unstamped outcome are left out ([`StoryScope::tracked_filter`]).
 //!
 //! Every story query (here, in `incident_explain` and in `incident_impact`) is a [`StoryQuery`]
 //! run over a [`StoryScope`]: the page's filters, SR dimension and window.
@@ -37,6 +37,8 @@ const OUTCOME_SLACK_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// Bars per chart the bucket size aims for, and the sizes it picks from.
 const TARGET_BUCKETS: i64 = 48;
+/// Intervals health is judged at: fine enough that a one-minute outage in a day stands out.
+const DETECTION_BUCKETS: i64 = 1_440;
 const MINUTE_MS: i64 = 60 * 1000;
 const BUCKET_STEPS_MS: &[i64] = &[
     MINUTE_MS,
@@ -56,6 +58,7 @@ const BUCKET_STEPS_MS: &[i64] = &[
 
 /// Grouped rows are capped so a pathological dimension can't flood the response.
 const ROW_LIMIT: u64 = 50_000;
+const DETECTION_ROW_LIMIT: u64 = 200_000;
 const ERROR_ROW_LIMIT: u64 = 2_000;
 /// SR dimensions listed per window, busiest first.
 const DIMENSION_LIMIT: u64 = 200;
@@ -117,6 +120,7 @@ impl StoryScope<'_> {
         )));
         filters.push(FilterClause::raw("payment_id IS NOT NULL"));
         filters.extend(self.story_filters());
+        filters.push(self.tracked_filter());
         let predicate = filters
             .iter()
             .map(FilterClause::predicate)
@@ -164,6 +168,40 @@ impl StoryScope<'_> {
     /// `incident`: 1 on a row decided in the incident window, 0 on one in its baseline.
     pub(crate) fn incident_flag(&self) -> String {
         format!("toUInt8(decided_at_ms >= {}) AS incident", self.window.0)
+    }
+
+    /// Outcomes in the window reported before outcomes were stamped: no stamp, or the MV's fallback.
+    fn untracked_filters(&self) -> Vec<FilterClause> {
+        let (start_ms, end_ms) = self.window;
+        let mut filters = base_window_filters(start_ms, end_ms.saturating_add(OUTCOME_SLACK_MS));
+        filters.extend(merchant_filter(&self.query.merchant_id));
+        filters.push(FilterClause::raw(format!(
+            "flow_type IN {}",
+            static_flow_type_in_sql(&[FlowType::UpdateGatewayScoreUpdate])
+        )));
+        filters.push(FilterClause::raw(
+            "(decided_at_ms = 0 OR decided_at_ms = created_at_ms)",
+        ));
+        filters
+    }
+
+    /// Keeps payments decided after the window's last unstamped outcome, whose outcomes all count.
+    fn tracked_filter(&self) -> FilterClause {
+        let filters = self.untracked_filters();
+        let predicate = filters
+            .iter()
+            .map(FilterClause::predicate)
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        FilterClause::new(
+            format!(
+                "decided_at_ms > (SELECT max(created_at_ms) FROM {DOMAIN_TABLE} WHERE {predicate})"
+            ),
+            filters
+                .iter()
+                .flat_map(|filter| filter.binds().iter().cloned())
+                .collect(),
+        )
     }
 
     /// The merchant's decisions in the window, narrowed by the page's filters and SR dimension.
@@ -215,6 +253,8 @@ struct GroupRow {
 struct SeriesQuery {
     dimension: TimelineDimension,
     bucket_ms: i64,
+    /// Group by failure reason and routing approach too; health only needs the counts.
+    detail: bool,
 }
 
 impl StoryQuery for SeriesQuery {
@@ -234,8 +274,18 @@ impl StoryQuery for SeriesQuery {
             format!("intDiv(decided_at_ms, {bucket_ms}) * {bucket_ms} AS bucket_ms"),
             format!("{value_expr} AS value"),
             "connector".to_string(),
-            "if(n_failure > 0, outcome_reason, '') AS reason".to_string(),
-            "approach".to_string(),
+            if self.detail {
+                "if(n_failure > 0, outcome_reason, '') AS reason"
+            } else {
+                "'' AS reason"
+            }
+            .to_string(),
+            if self.detail {
+                "approach"
+            } else {
+                "'' AS approach"
+            }
+            .to_string(),
             "sum(n_decided) AS decided".to_string(),
             "sum(n_success) AS success".to_string(),
             "sum(n_failure) AS failure".to_string(),
@@ -243,11 +293,24 @@ impl StoryQuery for SeriesQuery {
         builder.add_filter(FilterClause::raw(
             "n_decided = 1 OR n_success != 0 OR n_failure != 0",
         ));
-        builder.extend_group_bys(["bucket_ms", "value", "connector", "reason", "approach"]);
+        builder.extend_group_bys(["bucket_ms", "value", "connector"]);
+        if self.detail {
+            builder.extend_group_bys(["reason", "approach"]);
+        }
         builder.add_order_by(OrderClause::asc("bucket_ms"));
         // One row past the limit tells a cut-off result from a complete one.
-        builder.set_limit(Some(ROW_LIMIT + 1));
+        builder.set_limit(Some(self.row_limit() + 1));
         builder
+    }
+}
+
+impl SeriesQuery {
+    const fn row_limit(&self) -> u64 {
+        if self.detail {
+            ROW_LIMIT
+        } else {
+            DETECTION_ROW_LIMIT
+        }
     }
 }
 
@@ -345,27 +408,65 @@ impl TimelineSeries {
     }
 }
 
+/// The series in `bucket_ms` buckets; `detail` adds failure reasons and approaches.
 pub async fn load_series(
     client: &clickhouse::Client,
     query: &AnalyticsQuery,
     dimension: TimelineDimension,
     sr_dimension: Option<&str>,
     window: (i64, i64),
-    bucket_ms: i64,
+    (bucket_ms, detail): (i64, bool),
 ) -> Result<(TimelineSeries, Option<i64>), ApiError> {
     let scope = StoryScope {
         query,
         sr_dimension,
         window,
     };
-    let rows = SeriesQuery {
+    let series = SeriesQuery {
         dimension,
         bucket_ms,
-    }
-    .fetch(client, &scope)
-    .await?;
-    let (rows, cut_ms) = complete_buckets(rows, ROW_LIMIT, |row| row.bucket_ms);
+        detail,
+    };
+    let rows = series.fetch(client, &scope).await?;
+    let (rows, cut_ms) = complete_buckets(rows, series.row_limit(), |row| row.bucket_ms);
     Ok((TimelineSeries::from_rows(rows), cut_ms))
+}
+
+#[derive(Debug, Clone, Deserialize, Row)]
+struct UntrackedRow {
+    until_ms: i64,
+}
+
+/// The last outcome in the window reported before outcomes were stamped.
+struct UntrackedQuery;
+
+impl StoryQuery for UntrackedQuery {
+    type Row = UntrackedRow;
+
+    fn build(&self, scope: &StoryScope<'_>) -> BoundQueryBuilder {
+        let mut builder = BoundQueryBuilder::new(DOMAIN_TABLE);
+        builder.add_select("max(created_at_ms) AS until_ms");
+        builder.extend_filters(scope.untracked_filters());
+        builder
+    }
+}
+
+/// Payments decided up to this time are left out of the story; None when every outcome is stamped.
+pub async fn load_untracked_until(
+    client: &clickhouse::Client,
+    query: &AnalyticsQuery,
+    window: (i64, i64),
+) -> Result<Option<i64>, ApiError> {
+    let scope = StoryScope {
+        query,
+        sr_dimension: None,
+        window,
+    };
+    let rows = UntrackedQuery.fetch(client, &scope).await?;
+    Ok(rows
+        .first()
+        .map(|row| row.until_ms)
+        .filter(|until_ms| *until_ms > 0))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -577,11 +678,20 @@ pub async fn load_api_errors(
 
 /// The bucket size for a window: the smallest step that keeps the chart near `TARGET_BUCKETS`.
 pub fn bucket_size_ms(start_ms: i64, end_ms: i64) -> i64 {
+    step_for(start_ms, end_ms, TARGET_BUCKETS)
+}
+
+/// The interval health is judged at: near `DETECTION_BUCKETS` per window, one minute at most.
+pub fn detection_size_ms(start_ms: i64, end_ms: i64) -> i64 {
+    step_for(start_ms, end_ms, DETECTION_BUCKETS)
+}
+
+fn step_for(start_ms: i64, end_ms: i64, target: i64) -> i64 {
     let span = end_ms.saturating_sub(start_ms).max(1);
     BUCKET_STEPS_MS
         .iter()
         .copied()
-        .find(|step| span / step <= TARGET_BUCKETS)
+        .find(|step| span / step <= target)
         .unwrap_or(24 * 60 * MINUTE_MS)
 }
 

@@ -1,8 +1,4 @@
 //! Why approval dropped during an incident: the smallest slice of payments that holds the drop.
-//!
-//! One [`CubeQuery`] pass reads the incident and the stretch before it (its baseline) grouped by
-//! every attribute combination. [`Cube::analyse`] then works in memory: is the drop real, is it a
-//! traffic-mix shift, and if not, which slice holds it and how far it spreads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,11 +7,13 @@ use serde::Deserialize;
 
 use crate::analytics::models::{
     AnalyticsIncidentExplanation, AnalyticsQuery, ExplanationAttribute, ExplanationCondition,
-    ExplanationImpact, ExplanationKind, ExplanationMix, ExplanationValue, TimelineDimension,
+    ExplanationImpact, ExplanationKind, ExplanationValue, RoutingReaction, TimelineDimension,
+    TimelineValueImpact,
 };
 use crate::error::ApiError;
 
 use super::super::query::{BoundQueryBuilder, FilterClause, OrderClause};
+use super::incident_impact::{costs, ImpactQuery};
 use super::transaction_timeline::{StoryQuery, StoryScope};
 use significance::failure_tail;
 
@@ -32,7 +30,7 @@ pub const ATTRIBUTES: [TimelineDimension; 7] = [
 const ATTRIBUTE_COUNT: usize = ATTRIBUTES.len();
 
 /// Chance below which a slice's failures count as degraded (the transaction story uses the same).
-const MAX_CHANCE: f64 = 0.001;
+pub(crate) const MAX_CHANCE: f64 = 0.001;
 /// Share of the slice's excess a value must hold when its siblings are too thin to judge.
 const KEEP_SHARE: f64 = 0.8;
 /// Pseudo-outcomes at the parent's rate blended into a slice's baseline, for thin history.
@@ -47,6 +45,10 @@ const BASELINE_MIN_MS: i64 = 60 * 60 * 1000;
 const BASELINE_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 const CUBE_ROW_LIMIT: u64 = 50_000;
 const REASON_ROW_LIMIT: u64 = 200;
+const MINUTE_ROW_LIMIT: u64 = 50_000;
+const MINUTE_MS: i64 = 60_000;
+/// A connector carrying less of the traffic than this before the incident had nothing to move.
+const MIN_ROUTED_SHARE: f64 = 0.05;
 
 /// An attribute (index into [`ATTRIBUTES`]) fixed to one value.
 type Condition = (usize, String);
@@ -194,12 +196,116 @@ impl ReasonsQuery<'_> {
     }
 }
 
-/// Explain the drop between `window` and the period before it, within the page's filters.
+#[derive(Debug, Clone, Deserialize, Row)]
+struct MinuteRow {
+    minute_ms: i64,
+    connector: String,
+    decided: u64,
+    success: i64,
+    failure: i64,
+}
+
+/// Decisions and outcomes per minute and connector, over the incident and its baseline.
+struct MinutesQuery;
+
+impl StoryQuery for MinutesQuery {
+    type Row = MinuteRow;
+
+    fn build(&self, scope: &StoryScope<'_>) -> BoundQueryBuilder {
+        let fragment = scope.with_baseline().payments(&[], false);
+        let mut builder = BoundQueryBuilder::from_fragment(fragment);
+        builder.extend_selects([
+            format!("intDiv(decided_at_ms, {MINUTE_MS}) * {MINUTE_MS} AS minute_ms"),
+            "connector".to_string(),
+            "sum(n_decided) AS decided".to_string(),
+            "sum(n_success) AS success".to_string(),
+            "sum(n_failure) AS failure".to_string(),
+        ]);
+        builder.extend_group_bys(["minute_ms", "connector"]);
+        builder.add_order_by(OrderClause::asc("minute_ms"));
+        builder.set_limit(Some(MINUTE_ROW_LIMIT));
+        builder
+    }
+}
+
+/// How routing moved traffic off `connector` once it started failing in the incident from `start_ms`.
+fn routing_reaction(rows: &[MinuteRow], connector: &str, start_ms: i64) -> Option<RoutingReaction> {
+    let on = |row: &&MinuteRow| row.connector == connector;
+    let before = |row: &&MinuteRow| row.minute_ms < start_ms;
+    let decided =
+        |rows: &mut dyn Iterator<Item = &MinuteRow>| -> u64 { rows.map(|row| row.decided).sum() };
+    let outcomes = |rows: &mut dyn Iterator<Item = &MinuteRow>| {
+        rows.fold(Outcomes::default(), |mut total, row| {
+            total.add(Outcomes {
+                success: row.success.max(0) as u64,
+                failure: row.failure.max(0) as u64,
+            });
+            total
+        })
+    };
+    let all_before = decided(&mut rows.iter().filter(before));
+    let share_before =
+        decided(&mut rows.iter().filter(before).filter(on)) as f64 / all_before.max(1) as f64;
+    if share_before < MIN_ROUTED_SHARE {
+        return None;
+    }
+
+    // Onset: the first minute the connector failed at least halfway from its usual rate to the incident's.
+    let fail_rate = |outcomes: Outcomes| outcomes.failure as f64 / outcomes.total().max(1) as f64;
+    let usual = fail_rate(outcomes(&mut rows.iter().filter(before).filter(on)));
+    let during = fail_rate(outcomes(
+        &mut rows.iter().filter(|row| !before(row)).filter(on),
+    ));
+    let halfway = (usual + during) / 2.0;
+    let mut minutes: BTreeMap<i64, (u64, u64, Outcomes)> = BTreeMap::new();
+    for row in rows.iter().filter(|row| !before(row)) {
+        let minute = minutes.entry(row.minute_ms).or_default();
+        minute.1 += row.decided;
+        if row.connector == connector {
+            minute.0 += row.decided;
+            minute.2 = outcomes(&mut std::iter::once(row));
+        }
+    }
+    let onset_ms = minutes
+        .iter()
+        .find(|(_, (_, _, own))| own.failure > 0 && fail_rate(*own) >= halfway)
+        .map_or(start_ms - start_ms.rem_euclid(MINUTE_MS), |(minute, _)| {
+            *minute
+        });
+    let reacted_ms = minutes
+        .range(onset_ms..)
+        .find(|(_, (on, all, _))| *all > 0 && (*on as f64 / *all as f64) <= share_before / 2.0)
+        .map(|(minute, _)| *minute);
+
+    // Where the traffic went from then on.
+    let from = reacted_ms.unwrap_or(onset_ms);
+    let mut after: BTreeMap<&str, u64> = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.minute_ms >= from) {
+        *after.entry(row.connector.as_str()).or_default() += row.decided;
+    }
+    let all_after = after.values().sum::<u64>().max(1) as f64;
+    let moved_to = after
+        .iter()
+        .filter(|(name, _)| **name != connector)
+        .max_by_key(|(_, count)| **count);
+    Some(RoutingReaction {
+        connector: connector.to_string(),
+        onset_ms,
+        share_before: share_before * 100.0,
+        share_after: after.get(connector).copied().unwrap_or(0) as f64 * 100.0 / all_after,
+        reacted_in_ms: reacted_ms.map(|minute| minute + MINUTE_MS - onset_ms),
+        moved_to: moved_to.map(|(name, _)| (*name).to_string()),
+        moved_to_share: moved_to.map_or(0.0, |(_, count)| *count as f64 * 100.0 / all_after),
+    })
+}
+
+/// Explains the drop in `window` against its baseline, its cost shared over `split`'s values.
 pub async fn load(
     client: &clickhouse::Client,
     query: &AnalyticsQuery,
     sr_dimension: Option<&str>,
     window: (i64, i64),
+    split: Option<TimelineDimension>,
 ) -> Result<AnalyticsIncidentExplanation, ApiError> {
     let scope = StoryScope {
         query,
@@ -208,27 +314,56 @@ pub async fn load(
     };
     let analysis = Cube::from_rows(CubeQuery.fetch(client, &scope).await?).analyse();
 
-    let (top_reason, impact) = match analysis.kind {
-        ExplanationKind::Concentrated | ExplanationKind::Everywhere => {
-            let reasons = ReasonsQuery {
-                slice: &analysis.slice,
+    let mut found = Found::default();
+    if matches!(
+        analysis.kind,
+        ExplanationKind::Concentrated | ExplanationKind::Everywhere
+    ) {
+        let connector = analysis
+            .slice
+            .iter()
+            .find(|(index, _)| ATTRIBUTES[*index] == TimelineDimension::Connector)
+            .map(|(_, value)| value.as_str());
+        let reasons = ReasonsQuery {
+            slice: &analysis.slice,
+        };
+        let impact = ImpactQuery {
+            slice: &analysis.slice,
+            split,
+        };
+        let minutes = async {
+            match connector {
+                Some(_) => MinutesQuery.fetch(client, &scope).await,
+                None => Ok(Vec::new()),
             }
-            .fetch(client, &scope)
-            .await?;
-            let impact =
-                super::incident_impact::load_slice(client, &scope, &analysis.slice).await?;
-            (ReasonsQuery::rising_reason(&reasons), impact)
-        }
-        _ => (None, Vec::new()),
-    };
+        };
+        let (reasons, impact, minutes) = futures::try_join!(
+            reasons.fetch(client, &scope),
+            impact.fetch(client, &scope),
+            minutes
+        )?;
+        (found.impact, found.impact_by_value) = costs(&impact, split.is_some());
+        found.top_reason = ReasonsQuery::rising_reason(&reasons);
+        found.routing =
+            connector.and_then(|connector| routing_reaction(&minutes, connector, window.0));
+    }
 
     Ok(analysis.into_response(
         query.merchant_id.clone(),
         window,
         baseline_window(window.0, window.1),
-        top_reason,
-        impact,
+        split,
+        found,
     ))
+}
+
+/// What the explanation found beyond the slice: its cost, rising reason and routing's reaction.
+#[derive(Default)]
+struct Found {
+    top_reason: Option<String>,
+    impact: Vec<ExplanationImpact>,
+    impact_by_value: Vec<TimelineValueImpact>,
+    routing: Option<RoutingReaction>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -243,7 +378,7 @@ pub struct Outcomes {
 }
 
 impl Outcomes {
-    fn total(self) -> u64 {
+    pub(crate) fn total(self) -> u64 {
         self.success + self.failure
     }
 
@@ -281,16 +416,26 @@ struct Assessment {
 }
 
 impl Assessment {
-    fn of(incident: Outcomes, usual_fail: f64) -> Self {
+    /// Judges against the baseline's rate shrunk toward `prior`, counting the baseline's own noise too.
+    fn of(incident: Outcomes, baseline: Outcomes, prior: f64) -> Self {
+        let usual_fail = baseline.usual_fail_rate(prior);
         let total = incident.total();
         let excess = incident.failure as f64 - total as f64 * usual_fail;
+        // Scaling by n_b / (n_i + n_b) adds the baseline's noise; thin history uses the prior as is.
+        let history = baseline.total() as f64 + PRIOR_OUTCOMES;
+        let scale = if baseline.total() >= MIN_BASELINE_OUTCOMES {
+            history / (total as f64 + history)
+        } else {
+            1.0
+        };
+        let scaled = |count: u64| (count as f64 * scale).round() as u64;
         Self {
             incident,
             usual_fail,
             excess,
             significant: total > 0
                 && excess > 0.0
-                && failure_tail(incident.failure, total, usual_fail) < MAX_CHANCE,
+                && failure_tail(scaled(incident.failure), scaled(total), usual_fail) < MAX_CHANCE,
         }
     }
 }
@@ -329,16 +474,6 @@ pub struct Verdicts {
     values: Vec<(String, Outcomes, f64, bool)>,
 }
 
-/// The value whose traffic share grew enough to explain a drop on its own.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Mix {
-    pub attribute: usize,
-    pub value: String,
-    pub share_before: f64,
-    pub share_now: f64,
-    pub usual_fail: f64,
-}
-
 #[derive(Debug, Clone)]
 pub struct Analysis {
     pub kind: ExplanationKind,
@@ -351,7 +486,6 @@ pub struct Analysis {
     /// Attributes in the slice, by index: how their other values did.
     pub siblings: Vec<(usize, Verdicts)>,
     pub confounded: Vec<Condition>,
-    pub mix: Option<Mix>,
 }
 
 impl Cube {
@@ -401,7 +535,7 @@ impl Cube {
     /// The slice's incident against its own baseline, shrunk toward `prior`.
     fn assess(&self, slice: &[Condition], prior: f64) -> Assessment {
         let (incident, baseline) = self.totals(slice);
-        Assessment::of(incident, baseline.usual_fail_rate(prior))
+        Assessment::of(incident, baseline, prior)
     }
 
     /// The values attribute `index` takes among the slice's payments in the window.
@@ -445,30 +579,14 @@ impl Cube {
         verdicts
     }
 
-    /// Find the smallest slice that holds the window's excess failures.
+    /// Smallest slice holding the excess failures, searched even without a merchant-wide drop.
     pub fn analyse(&self) -> Analysis {
         let (incident, baseline) = self.totals(&[]);
         if incident.total() == 0 || baseline.total() < MIN_BASELINE_OUTCOMES {
             return Analysis::plain(ExplanationKind::InsufficientData, incident, None);
         }
         let usual = baseline.failure as f64 / baseline.total() as f64;
-        let root = Assessment::of(incident, usual);
-        if !root.significant {
-            return Analysis::plain(ExplanationKind::NoDrop, incident, Some(usual));
-        }
-
-        // Failures each combination's usual rate predicts; if they explain the drop, the mix moved.
-        let expected: f64 = self
-            .cells
-            .iter()
-            .map(|cell| cell.incident.total() as f64 * cell.baseline.usual_fail_rate(usual))
-            .sum();
-        let mix_rate = (expected / incident.total() as f64).clamp(0.0, 1.0);
-        if !Assessment::of(incident, mix_rate).significant {
-            let mut analysis = Analysis::plain(ExplanationKind::MixShift, incident, Some(usual));
-            analysis.mix = self.largest_mix_shift(incident, baseline, usual);
-            return analysis;
-        }
+        let root = Assessment::of(incident, baseline, usual);
 
         // Drill down: add the condition that holds the most excess failures while the attribute's
         // other values stay healthy, until no condition narrows it further.
@@ -495,7 +613,8 @@ impl Cube {
                     let (value_incident, value_baseline) = self.totals(&narrower);
                     let rest = Assessment::of(
                         slice_incident - value_incident,
-                        (slice_baseline - value_baseline).usual_fail_rate(node.usual_fail),
+                        slice_baseline - value_baseline,
+                        node.usual_fail,
                     );
                     let concentrated = if rest.incident.total() >= MIN_JUDGE_OUTCOMES {
                         !rest.significant
@@ -533,10 +652,12 @@ impl Cube {
             node = self.assess(&slice, prior);
         }
 
-        let kind = if slice.is_empty() {
-            ExplanationKind::Everywhere
-        } else {
-            ExplanationKind::Concentrated
+        let kind = match (slice.is_empty(), root.significant) {
+            (false, _) => ExplanationKind::Concentrated,
+            (true, true) => ExplanationKind::Everywhere,
+            (true, false) => {
+                return Analysis::plain(ExplanationKind::NoDrop, incident, Some(usual))
+            }
         };
         let in_slice = |index: usize| slice.iter().any(|(used, _)| *used == index);
 
@@ -602,45 +723,17 @@ impl Cube {
             kind,
             incident: node.incident,
             usual_fail: Some(node.usual_fail),
-            share_of_drop: Some((node.excess / root.excess).clamp(0.0, 1.0)),
+            // Without a merchant-wide drop, the slice holds all of what there is.
+            share_of_drop: Some(if root.excess > 0.0 {
+                (node.excess / root.excess).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }),
             slice,
             spread,
             siblings,
             confounded,
-            mix: None,
         }
-    }
-
-    /// The value whose traffic-share growth adds the most failures at its usual rate.
-    fn largest_mix_shift(&self, incident: Outcomes, baseline: Outcomes, usual: f64) -> Option<Mix> {
-        let mut best: Option<(f64, Mix)> = None;
-        for index in 0..ATTRIBUTE_COUNT {
-            let values: BTreeSet<String> = self
-                .cells
-                .iter()
-                .map(|cell| cell.values[index].clone())
-                .collect();
-            for value in values {
-                let (now, before) = self.totals(&[(index, value.clone())]);
-                let share_now = now.total() as f64 / incident.total() as f64;
-                let share_before = before.total() as f64 / baseline.total() as f64;
-                let usual_fail = before.usual_fail_rate(usual);
-                let added = (share_now - share_before) * (usual_fail - usual);
-                if added > 0.0 && best.as_ref().is_none_or(|(top, _)| added > *top) {
-                    best = Some((
-                        added,
-                        Mix {
-                            attribute: index,
-                            value,
-                            share_before,
-                            share_now,
-                            usual_fail,
-                        },
-                    ));
-                }
-            }
-        }
-        best.map(|(_, mix)| mix)
     }
 }
 
@@ -662,7 +755,6 @@ impl Analysis {
             spread: Vec::new(),
             siblings: Vec::new(),
             confounded: Vec::new(),
-            mix: None,
         }
     }
 
@@ -671,8 +763,8 @@ impl Analysis {
         merchant_id: String,
         (start_ms, end_ms): (i64, i64),
         (baseline_start_ms, baseline_end_ms): (i64, i64),
-        top_reason: Option<String>,
-        impact: Vec<ExplanationImpact>,
+        split: Option<TimelineDimension>,
+        found: Found,
     ) -> AnalyticsIncidentExplanation {
         let condition = |(index, value): Condition| ExplanationCondition {
             attribute: ATTRIBUTES[index],
@@ -710,15 +802,11 @@ impl Analysis {
             spread: self.spread.into_iter().map(attribute).collect(),
             siblings: self.siblings.into_iter().map(attribute).collect(),
             confounded: self.confounded.into_iter().map(condition).collect(),
-            top_reason,
-            mix: self.mix.map(|mix| ExplanationMix {
-                attribute: ATTRIBUTES[mix.attribute],
-                value: mix.value,
-                share_before: mix.share_before * 100.0,
-                share_now: mix.share_now * 100.0,
-                usual_approval: (1.0 - mix.usual_fail) * 100.0,
-            }),
-            impact,
+            top_reason: found.top_reason,
+            routing: found.routing,
+            impact: found.impact,
+            split,
+            impact_by_value: found.impact_by_value,
         }
     }
 }
@@ -727,9 +815,9 @@ impl Analysis {
 // Significance: is this many failures more than chance?
 // ---------------------------------------------------------------------------------------------
 
-mod significance {
+pub(crate) mod significance {
     /// P(at least `failures` failures in `total` payments) when each fails with `rate`.
-    pub(super) fn failure_tail(failures: u64, total: u64, rate: f64) -> f64 {
+    pub(crate) fn failure_tail(failures: u64, total: u64, rate: f64) -> f64 {
         if failures == 0 {
             return 1.0;
         }
@@ -815,5 +903,88 @@ mod tests {
 
         assert_eq!(analysis.kind, ExplanationKind::Concentrated);
         assert_eq!(analysis.slice, vec![(3, "VISA".to_string())]);
+    }
+
+    #[test]
+    fn a_connector_routing_moved_away_from_is_blamed_not_the_traffic_shift() {
+        // Checkout fails all 10 payments routing still sends it; worldpay works as usual.
+        let cell = |connector: &str, incident: (u64, u64), baseline: (u64, u64)| Cell {
+            values: [connector, "card", "credit", "VISA", "USD", "US", "no_3ds"].map(String::from),
+            incident: Outcomes {
+                success: incident.0,
+                failure: incident.1,
+            },
+            baseline: Outcomes {
+                success: baseline.0,
+                failure: baseline.1,
+            },
+        };
+        let cube = Cube {
+            cells: vec![
+                cell("checkout", (0, 10), (570, 30)),
+                cell("worldpay", (808, 142), (340, 60)),
+            ],
+        };
+
+        let analysis = cube.analyse();
+
+        assert_eq!(analysis.kind, ExplanationKind::Concentrated);
+        assert_eq!(analysis.slice, vec![(0, "checkout".to_string())]);
+
+        // Live stripe outage with a 2-minute baseline: adyen at 91% vs a lucky 95% is noise.
+        let cube = Cube {
+            cells: vec![
+                cell("stripe", (49, 68), (204, 15)),
+                cell("adyen", (711, 68), (329, 17)),
+            ],
+        };
+
+        let analysis = cube.analyse();
+
+        assert_eq!(analysis.kind, ExplanationKind::Concentrated);
+        assert_eq!(analysis.slice, vec![(0, "stripe".to_string())]);
+
+        // A connector routing only started using in the incident: no history, judged on the prior.
+        let cube = Cube {
+            cells: vec![
+                cell("adyen", (2_820, 180), (2_820, 180)),
+                cell("newpsp", (750, 250), (0, 0)),
+            ],
+        };
+
+        let analysis = cube.analyse();
+
+        assert_eq!(analysis.kind, ExplanationKind::Concentrated);
+        assert_eq!(analysis.slice, vec![(0, "newpsp".to_string())]);
+    }
+
+    #[test]
+    fn routing_reaction_times_the_move_off_a_failing_connector() {
+        let minute = |at: i64, connector: &str, decided: u64, failure: i64| MinuteRow {
+            minute_ms: at * MINUTE_MS,
+            connector: connector.to_string(),
+            decided,
+            success: decided as i64 - failure,
+            failure,
+        };
+        // Checkout has 60% until it fails at minute 10; routing halves its share in minute 11.
+        let mut rows = Vec::new();
+        for at in 0..10 {
+            rows.extend([minute(at, "checkout", 6, 0), minute(at, "worldpay", 4, 0)]);
+        }
+        rows.extend([minute(10, "checkout", 6, 6), minute(10, "worldpay", 4, 0)]);
+        rows.extend([minute(11, "checkout", 2, 2), minute(11, "worldpay", 8, 0)]);
+        for at in 12..20 {
+            rows.extend([minute(at, "checkout", 1, 1), minute(at, "worldpay", 19, 1)]);
+        }
+
+        let reaction =
+            routing_reaction(&rows, "checkout", 5 * MINUTE_MS).expect("checkout carried traffic");
+
+        assert_eq!(reaction.onset_ms, 10 * MINUTE_MS);
+        assert_eq!(reaction.reacted_in_ms, Some(2 * MINUTE_MS));
+        assert_eq!(reaction.moved_to.as_deref(), Some("worldpay"));
+        assert!((reaction.share_before - 60.0).abs() < 1e-9);
+        assert!(reaction.share_after < 10.0);
     }
 }

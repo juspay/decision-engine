@@ -18,7 +18,7 @@ import {
   headlineEpisode,
   formatRate,
   impactSummary,
-  sliceContext,
+  routingText,
   valueLosses,
   type ExplanationText,
   type ImpactSummary,
@@ -34,9 +34,7 @@ import {
 } from '../../lib/transactionStory'
 import type {
   AnalyticsIncidentExplanation,
-  AnalyticsTimelineImpactResponse,
   AnalyticsRangeValue,
-  AnalyticsTimelineDimensionsResponse,
   AnalyticsTransactionTimelineResponse,
   TimelineDimension,
   TimelineDimensionOption,
@@ -124,23 +122,17 @@ function siblingFilters(selected: TimelineDimensionOption, open: TimelineDimensi
   )
 }
 
-/** An incident endpoint (`explain` or `impact`) for one incident, with the story's filters. */
-function incidentUrl(
-  endpoint: 'explain' | 'impact',
+/** The explanation of one incident, with the story's filters; its cost is shared out over `dimension`. */
+function explainUrl(
   incident: { startMs: number; endMs: number },
   srDimension: string | null,
   filters: Record<string, string>,
-  dimension?: TimelineDimension,
+  dimension: TimelineDimension,
 ) {
-  const params = new URLSearchParams({ start_ms: String(incident.startMs), end_ms: String(incident.endMs) })
+  const params = new URLSearchParams({ start_ms: String(incident.startMs), end_ms: String(incident.endMs), dimension })
   if (srDimension !== null) params.set('sr_dimension', srDimension)
-  if (dimension) params.set('dimension', dimension)
   for (const [key, value] of Object.entries(filters)) params.set(key, value)
-  return `/analytics/transaction-timeline/${endpoint}?${params.toString()}`
-}
-
-function dimensionsUrl(range: AnalyticsRangeValue, window: TimeWindow | undefined) {
-  return `/analytics/transaction-timeline/dimensions?${windowParams(range, window).toString()}`
+  return `/analytics/transaction-timeline/explain?${params.toString()}`
 }
 
 function formatTick(ms: number, bucketMs: number, spanMs: number) {
@@ -438,25 +430,19 @@ function DimensionStrip({
   )
 }
 
-/**
- * Where "View payments" goes for an incident, or null when the window holds nothing to show.
- * A traffic dip opens the interval before it too, so there is a normal stretch to compare against
- * (the dip itself may hold no payments at all).
- */
+/** Where "View payments" goes for an incident, or null when the window holds nothing to show. */
 function auditLink(
   incident: Incident,
   dimension: TimelineDimension,
   focus: string | null,
-  bucketMs: number,
   scope: Record<string, string> = {},
 ): { href: string; label: string } | null {
-  const isDip = incident.key === 'volume:drop'
-  if (!isDip && incident.payments === 0) return null
+  if (incident.payments === 0) return null
   const params = new URLSearchParams({
-    start_ms: String(isDip ? incident.startMs - bucketMs : incident.startMs),
+    start_ms: String(incident.startMs),
     end_ms: String(incident.endMs),
   })
-  let label = isDip ? 'View payments around the dip' : `View ${incident.payments.toLocaleString()} payments`
+  let label = `View ${incident.payments.toLocaleString()} payments`
   if (incident.kind === 'auth' || incident.kind === 'connector' || incident.kind === 'segment') {
     params.set('outcome', 'failure')
     label = `View ${incident.payments.toLocaleString()} failed payment${incident.payments === 1 ? '' : 's'}`
@@ -519,7 +505,6 @@ function IncidentLinks({
   incident,
   dimension,
   focus,
-  bucketMs,
   onHighlight,
   scopeFor,
   explainedLink,
@@ -527,12 +512,11 @@ function IncidentLinks({
   incident: Incident
   dimension: TimelineDimension
   focus: string | null
-  bucketMs: number
   onHighlight: (value: string | null) => void
   scopeFor: (value: string | null) => Record<string, string>
   explainedLink?: { href: string; label: string } | null
 }) {
-  const link = explainedLink ?? auditLink(incident, dimension, focus, bucketMs, scopeFor(incident.value ?? focus))
+  const link = explainedLink ?? auditLink(incident, dimension, focus, scopeFor(incident.value ?? focus))
   return (
     <div className="mt-1 flex flex-wrap gap-3 text-[12px] font-medium">
       {link ? (
@@ -558,7 +542,6 @@ function IncidentFeed({
   episodes,
   dimension,
   focus,
-  bucketMs,
   onHighlight,
   scopeFor,
   headline,
@@ -567,7 +550,6 @@ function IncidentFeed({
   episodes: Episode[]
   dimension: TimelineDimension
   focus: string | null
-  bucketMs: number
   onHighlight: (value: string | null) => void
   scopeFor: (value: string | null) => Record<string, string>
   headline?: Episode
@@ -615,7 +597,6 @@ function IncidentFeed({
               incident={episode.primary}
               dimension={dimension}
               focus={focus}
-              bucketMs={bucketMs}
               onHighlight={onHighlight}
               scopeFor={scopeFor}
               explainedLink={episode === headline ? headlineLink : undefined}
@@ -633,6 +614,7 @@ function Headline({
   windowLabel,
   subject,
   why,
+  routing,
   impact,
 }: {
   slice: SliceStory
@@ -641,6 +623,8 @@ function Headline({
   subject: string
   /** The headline incident's explanation, and how to open the view that shows it. */
   why?: ExplanationText & { onShow?: () => void }
+  /** How routing reacted to the failing connector, as one line. */
+  routing?: string | null
   /** What the headline incident cost. */
   impact?: ImpactSummary | null
 }) {
@@ -696,6 +680,12 @@ function Headline({
                   ) : null}
                 </p>
               ) : null}
+              {routing ? (
+                <p className={`mt-1 text-[13px] leading-5 ${STRONG}`} data-testid="story-routing">
+                  <span className="font-semibold">Routing: </span>
+                  <span className={MUTED}>{routing}</span>
+                </p>
+              ) : null}
             </>
           ) : (
             <p className={`mt-0.5 text-[18px] font-semibold leading-6 ${STRONG}`}>
@@ -708,16 +698,23 @@ function Headline({
         <HeadlineStat label="Payments" value={slice.total.toLocaleString()} />
         <HeadlineStat label="Approved" value={formatRate(slice.authRate)} />
         <HeadlineStat label="Failed" value={slice.failure.toLocaleString()} />
-        <div className="min-w-[88px] rounded-2xl border border-slate-200 px-3 py-2 dark:border-[#2a303a]">
+        <div className="min-w-[88px] rounded-2xl border border-slate-200 px-3 py-2 dark:border-[#2a303a]" data-testid="story-incident-counts">
           <p className={`text-[11px] ${MUTED}`}>Incidents</p>
-          <div className="mt-0.5 flex items-center gap-2 text-[15px] font-semibold tabular-nums">
-            {(['critical', 'warning', 'notice'] as const).map((severity) => (
-              <span key={severity} className="inline-flex items-center gap-1" title={SEVERITY_LABEL[severity]}>
-                <SeverityDot severity={severity} className="!h-2 !w-2" />
-                <span className={counts[severity] ? STRONG : MUTED}>{counts[severity]}</span>
-              </span>
-            ))}
-          </div>
+          {episodes.length ? (
+            <ul className="mt-0.5 space-y-0.5 text-[12px] leading-4">
+              {(['critical', 'warning', 'notice'] as const)
+                .filter((severity) => counts[severity] > 0)
+                .map((severity) => (
+                  <li key={severity} className="flex items-center gap-1.5 whitespace-nowrap">
+                    <SeverityDot severity={severity} className="!h-2 !w-2" />
+                    <span className={`font-semibold tabular-nums ${STRONG}`}>{counts[severity]}</span>
+                    <span className={MUTED}>{SEVERITY_LABEL[severity].toLowerCase()}</span>
+                  </li>
+                ))}
+            </ul>
+          ) : (
+            <p className={`mt-0.5 text-[17px] font-semibold ${STRONG}`}>None</p>
+          )}
         </div>
       </div>
     </div>
@@ -746,22 +743,18 @@ export function TransactionStory({
   const [srDimension, setSrDimension] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
 
-  // The dimensions the merchant's payments fell into, and which splits carry more than one value.
-  const options = useSWR<AnalyticsTimelineDimensionsResponse>(
-    window ? [dimensionsUrl(range, window), refreshToken] as const : null,
-    ([url]: readonly [string, number]) => fetcher<AnalyticsTimelineDimensionsResponse>(url),
-    { keepPreviousData: true, revalidateOnFocus: false },
-  )
-  const dimensionOptions = options.data?.dimensions ?? []
+  // SR dimensions and useful splits, from the last timeline response (they ignore its split).
+  const [options, setOptions] = useState<{ dimensions: TimelineDimensionOption[]; splits: TimelineDimension[] }>()
+  const dimensionOptions = options?.dimensions ?? []
   const selectedDimension: TimelineDimensionOption | undefined =
     srDimension === null ? undefined : dimensionOptions.find((option) => option.value === srDimension)
   // Without the options (still loading, or unavailable) every split stays on offer.
   // Inside a dimension: connector, plus each component that has sibling dimensions to compare with.
-  const availableSplits: TimelineDimension[] = options.data
+  const availableSplits: TimelineDimension[] = options
     ? selectedDimension
       ? ['sr_dimension', 'connector', ...componentsWithSiblings(selectedDimension, dimensionOptions)]
       : srDimension === null
-        ? options.data.splits
+        ? options.splits
         : ['connector']
     : DIMENSION_OPTIONS.map((option) => option.value)
   const dimension: TimelineDimension = availableSplits.includes(splitChoice) ? splitChoice : 'connector'
@@ -778,7 +771,11 @@ export function TransactionStory({
     requestUrl ? [requestUrl, refreshToken] as const : null,
     ([url]: readonly [string, number]) =>
       fetcher<AnalyticsTransactionTimelineResponse>(url).then((response) => ({ ...response, requestUrl: url })),
-    { keepPreviousData: true, revalidateOnFocus: false },
+    {
+      keepPreviousData: true,
+      revalidateOnFocus: false,
+      onSuccess: (response) => setOptions({ dimensions: response.dimensions, splits: response.splits }),
+    },
   )
   // Only the answer to the current request: the previous one is kept while the next loads.
   const data = timeline.data && timeline.data.requestUrl === requestUrl ? timeline.data : undefined
@@ -813,13 +810,8 @@ export function TransactionStory({
     const values = summarizeDimensionValues(data)
     const focusValue = focus !== null && values.some((value) => value.value === focus) ? focus : null
     const allSlice = buildSliceStory(data, null, now)
-    // Judge each value against merchant-wide quiet spells and incidents.
-    const context = sliceContext(allSlice)
-    const slice = focusValue === null ? allSlice : buildSliceStory(data, focusValue, now, { merchantWide: false, ...context })
-    // A focused value and the strips leave out merchant-wide signals (rejected API calls) that no single value owns.
-    const strips = values
-      .slice(0, MAX_STRIPS)
-      .map((value) => ({ ...value, story: buildSliceStory(data, value.value, now, { merchantWide: false, ...context }) }))
+    const slice = focusValue === null ? allSlice : buildSliceStory(data, focusValue, now)
+    const strips = values.slice(0, MAX_STRIPS).map((value) => ({ ...value, story: buildSliceStory(data, value.value, now) }))
     const episodes = groupEpisodes(buildIncidents(slice.buckets))
     return { values, focusValue, slice, allSeverity: worstSeverity(allSlice.buckets), strips, episodes }
   }, [data, dimension, focus])
@@ -828,24 +820,19 @@ export function TransactionStory({
   const headline = computed ? headlineEpisode(computed.episodes) : undefined
   const leading = headline?.primary
   const explainable = leading && EXPLAINABLE_KINDS.includes(leading.kind) ? leading : undefined
-  const explanation = useSWR<AnalyticsIncidentExplanation>(
-    explainable && window ? [incidentUrl('explain', explainable, requestSrDimension, requestFilters), refreshToken] as const : null,
-    ([url]: readonly [string, number]) => fetcher<AnalyticsIncidentExplanation>(url),
-    { revalidateOnFocus: false },
-  )
-  // The incident's cost per value, keyed on the split the rows were drawn with.
+  // The rows' losses come with it, shared out over the split the rows were drawn with.
   const drawnSplit = data?.dimension
-  const valueImpact = useSWR<AnalyticsTimelineImpactResponse>(
+  const explanation = useSWR<AnalyticsIncidentExplanation>(
     explainable && window && drawnSplit
-      ? [incidentUrl('impact', explainable, requestSrDimension, requestFilters, drawnSplit), refreshToken] as const
+      ? [explainUrl(explainable, requestSrDimension, requestFilters, drawnSplit), refreshToken] as const
       : null,
-    ([url]: readonly [string, number]) => fetcher<AnalyticsTimelineImpactResponse>(url),
+    ([url]: readonly [string, number]) => fetcher<AnalyticsIncidentExplanation>(url),
     { revalidateOnFocus: false },
   )
   const stripLabels = distinctLabelParts(
     (computed?.strips ?? []).map((strip) => displayDimensionValue(dimension, strip.value)),
   )
-  const losses = valueLosses(valueImpact.data?.dimension === drawnSplit ? valueImpact.data : undefined)
+  const losses = valueLosses(explanation.data && explanation.data.split === drawnSplit ? explanation.data.impact_by_value : [])
   const whyText = explanation.data ? explanationText(explanation.data) : null
   const firstCondition = explanation.data?.kind === 'concentrated' ? explanation.data.slice[0] : undefined
   const why = whyText
@@ -942,6 +929,7 @@ export function TransactionStory({
                 windowLabel={windowLabel}
                 subject={subject}
                 why={why}
+                routing={explanation.data?.routing ? routingText(explanation.data.routing) : null}
                 impact={impact}
               />
 
@@ -962,6 +950,12 @@ export function TransactionStory({
                 ))}
               </div>
 
+              {data?.untracked_until_ms && data.untracked_until_ms > data.start_ms ? (
+                <p className={`text-[12px] ${MUTED}`} data-testid="story-untracked">
+                  Payments decided before {formatTick(data.untracked_until_ms, data.bucket_ms, data.end_ms - data.start_ms)} are
+                  left out: their outcomes were recorded before outcome tracking started, so they can't be counted.
+                </p>
+              ) : null}
               {data?.truncated ? (
                 <p className={`text-[12px] ${MUTED}`} data-testid="story-truncated">
                   Too many payments to show all of this range: showing up to {formatTick(data.end_ms, data.bucket_ms, data.end_ms - data.start_ms)}. Pick a shorter range for the rest.
@@ -1032,7 +1026,6 @@ export function TransactionStory({
               <IncidentFeed
                 episodes={feedEpisodes}
                 dimension={dimension}
-                bucketMs={data!.bucket_ms}
                 focus={computed.focusValue}
                 onHighlight={(value) => setFocus(value)}
                 scopeFor={scopeFor}

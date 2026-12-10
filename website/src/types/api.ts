@@ -1239,9 +1239,45 @@ export interface AnalyticsTransactionTimelineResponse {
   failure_reasons: TimelineFailureReason[]
   approaches: TimelineApproach[]
   api_errors: TimelineApiError[]
+  /** Flagged intervals of every payment (`value` null) and of each value of `dimension`. */
+  health: TimelineRowHealth[]
+  /** Payments decided up to here had outcomes recorded before outcome tracking, so they're left out. */
+  untracked_until_ms: number | null
+  /** SR dimensions with payments in the window, busiest first (ignoring the page's filters). */
+  dimensions: TimelineDimensionOption[]
+  /** Splits worth offering across all dimensions. */
+  splits: TimelineDimension[]
 }
 
-export type ExplanationKind = 'concentrated' | 'everywhere' | 'mix_shift' | 'no_drop' | 'insufficient_data'
+export type TimelineSeverity = 'ok' | 'notice' | 'warning' | 'critical'
+export type TimelineSignalKind = 'auth' | 'connector' | 'segment' | 'api_errors' | 'pending'
+
+/** One problem the server found in one interval. */
+export interface TimelineSignal {
+  kind: TimelineSignalKind
+  severity: TimelineSeverity
+  connector: string | null
+  value: string | null
+  /** Failed payments for approval signals, rejected requests, or pending payments. */
+  payments: number
+  approval: number | null
+  usual_approval: number | null
+  failed: number | null
+  outcomes: number | null
+  /** How much of the interval was flagged, or how long the pooled incident ran. */
+  flagged_ms: number | null
+  /** Judged over a whole merchant-wide incident because the value is thin per interval. */
+  across_incident: boolean
+  reason: string | null
+  error_code: string | null
+}
+
+export interface TimelineRowHealth {
+  value: string | null
+  buckets: { bucket_ms: number; severity: TimelineSeverity; signals: TimelineSignal[] }[]
+}
+
+export type ExplanationKind = 'concentrated' | 'everywhere' | 'no_drop' | 'insufficient_data'
 
 export interface ExplanationCondition {
   attribute: TimelineDimension
@@ -1278,15 +1314,26 @@ export interface AnalyticsIncidentExplanation {
   /** Attributes the slice can't be separated from (all its traffic had this value). */
   confounded: ExplanationCondition[]
   top_reason: string | null
-  mix: {
-    attribute: TimelineDimension
-    value: string
-    share_before: number
-    share_now: number
-    usual_approval: number
-  } | null
+  /** How routing moved traffic off the slice's connector, when the slice is on one. */
+  routing: RoutingReaction | null
   /** What the slice's failures were worth, per currency, largest excess first. */
   impact: ExplanationImpact[]
+  /** The split asked for, and `impact` shared out over its values (adds up to `impact`). */
+  split: TimelineDimension | null
+  impact_by_value: ({ value: string } & ExplanationImpact)[]
+}
+
+export interface RoutingReaction {
+  connector: string
+  /** The minute the connector started failing. */
+  onset_ms: number
+  /** Its share of decisions, in percent, before the incident and after routing reacted. */
+  share_before: number
+  share_after: number
+  /** From onset to the end of the minute its share first halved; null if it never did. */
+  reacted_in_ms: number | null
+  moved_to: string | null
+  moved_to_share: number
 }
 
 /** An incident's failed payments in one currency, and the part beyond the usual failure rate. */
@@ -1306,17 +1353,6 @@ export interface ExplanationImpact {
   recovered_amount: number
 }
 
-/** What the headline incident cost on each value of a split, one entry per value and currency. */
-export interface AnalyticsTimelineImpactResponse {
-  merchant_id: string
-  dimension: TimelineDimension
-  start_ms: number
-  end_ms: number
-  baseline_start_ms: number
-  baseline_end_ms: number
-  values: ({ value: string } & ExplanationImpact)[]
-}
-
 /** One SR dimension (e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`) that carried payments. */
 export interface TimelineDimensionOption {
   value: string
@@ -1327,14 +1363,3 @@ export interface TimelineDimensionOption {
   splits: TimelineDimension[]
 }
 
-export interface AnalyticsTimelineDimensionsResponse {
-  merchant_id: string
-  range: string
-  start_ms: number
-  end_ms: number
-  /** Fields the merchant's SR dimension config adds after payment method and type. */
-  configured_fields: string[]
-  dimensions: TimelineDimensionOption[]
-  /** Splits worth offering across all dimensions. */
-  splits: TimelineDimension[]
-}

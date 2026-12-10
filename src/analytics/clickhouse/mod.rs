@@ -130,39 +130,14 @@ impl AnalyticsReadStore for ClickHouseAnalyticsStore {
         endpoints::transaction_timeline::load(&self.client, query, dimension, sr_dimension).await
     }
 
-    async fn transaction_timeline_dimensions(
-        &self,
-        query: &AnalyticsQuery,
-        configured_fields: Vec<String>,
-    ) -> Result<AnalyticsTimelineDimensionsResponse, ApiError> {
-        endpoints::transaction_timeline::load_dimensions(&self.client, query, configured_fields)
-            .await
-    }
-
     async fn incident_explanation(
         &self,
         query: &AnalyticsQuery,
         sr_dimension: Option<&str>,
         window: (i64, i64),
+        split: Option<TimelineDimension>,
     ) -> Result<AnalyticsIncidentExplanation, ApiError> {
-        metrics::incident_explain::load(&self.client, query, sr_dimension, window).await
-    }
-
-    async fn incident_impact_by_value(
-        &self,
-        query: &AnalyticsQuery,
-        dimension: TimelineDimension,
-        sr_dimension: Option<&str>,
-        window: (i64, i64),
-    ) -> Result<AnalyticsTimelineImpactResponse, ApiError> {
-        metrics::incident_impact::load_by_value(
-            &self.client,
-            query,
-            dimension,
-            sr_dimension,
-            window,
-        )
-        .await
+        metrics::incident_explain::load(&self.client, query, sr_dimension, window, split).await
     }
 
     async fn log_summaries(

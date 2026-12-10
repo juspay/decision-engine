@@ -248,7 +248,7 @@ curl "$BASE_URL/analytics/cost-savings?range=1w&currency=USD" \
 
 ## Transaction Timeline
 
-Payments over time, split by one payment attribute and the connector, with each payment's outcome and the failure reasons. Powers the dashboard's **Transaction story** view (the default Analytics view), which colours each bar by how unusual its approval rate is and explains the coloured ones on hover.
+Payments over time, split by one payment attribute and the connector, with each payment's outcome and the failure reasons. Powers the dashboard's **Transaction story** view (the default Analytics view). The response says which buckets are unhealthy (`health`), so the dashboard only draws and words them.
 
 ```bash
 curl "$BASE_URL/analytics/transaction-timeline?range=1h&dimension=card_network" \
@@ -276,42 +276,23 @@ curl "$BASE_URL/analytics/transaction-timeline?range=1h&dimension=card_network" 
   "approaches": [
     { "bucket_ms": 1796312400000, "value": "AMEX", "routing_approach": "SR_SELECTION_V3_ROUTING", "count": 26 }
   ],
-  "api_errors": []
-}
-```
-
-- `dimension` (required) is one of `connector`, `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `currency`, `country`, `auth_type`. Anything else is a `400` listing the valid values. `sr_dimension` splits by the SR dimension each decision scored in.
-- `sr_dimension` (optional) narrows to the payments decided in one SR dimension, exactly as the dimensions endpoint below lists it, e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`. Split that by `connector` to see whether a dimension is failing on one connector or on all of them.
-- Payments come from `/decide-gateway`, `/decide` and `/routing/hybrid` decisions routed by success rate (rule-routed `STATIC_ROUTING` payments are left out), counted once per `payment_id` in the bucket of their decision, under the connector `/decide` chose. Each one's outcome is its routed `/update-gateway-score` update as it was scored: a repeated status counts once, a success after a failure counts as a success, and a forced failure (`enforceDynamicRoutingFailure`) or a pending update past the latency threshold counts as a failure. A payment with no outcome yet, or whose outcome arrived after its scoring context expired, counts as `pending`. See [Counting the transaction story without a join](/clickhouse-analytics#counting-the-transaction-story-without-a-join).
-- `failure_reasons` is the `errorInfo` sent with failed `/update-gateway-score` calls (`errorMessage`, else `errorCode`). Outcomes recorded before the reason was stored in its own column carry no reason.
-- `api_errors` counts rejected routing and feedback calls per bucket, by route and error code, with one of the code's messages.
-- `truncated` is `true` when the range holds more rows than one request reads. Only the complete buckets are returned and `end_ms` moves back to where they stop; pick a shorter range or narrow the filters for the rest.
-- `bucket_ms` is picked to give about 48 buckets for the window. The other filter parameters (`payment_method_type`, `card_network`, `currency`, …) narrow the decisions counted.
-
-### Transaction Timeline Dimensions
-
-The SR dimensions the merchant's payments were decided in over the window (the `routing_dimension` each decision reports, built from payment method and type plus the fields in the merchant's [SR dimension config](https://github.com/juspay/decision-engine/blob/main/docs/api-reference/endpoint/configSrDimension.mdx)), busiest first, and which splits are worth offering. The dashboard fills its **Dimension** and **Split by** menus from it.
-
-```bash
-curl "$BASE_URL/analytics/transaction-timeline/dimensions?start_ms=1796322808938&end_ms=1796326408938" \
-  --header "$AUTH_HEADER" \
-  --header "$TENANT_HEADER"
-```
-
-```json
-{
-  "merchant_id": "merchant_75c2dcfb51ec",
-  "range": "custom",
-  "start_ms": 1796322808938,
-  "end_ms": 1796326408938,
-  "configured_fields": ["card_network", "currency", "country", "auth_type"],
-  "dimensions": [
+  "api_errors": [],
+  "health": [
     {
-      "value": "ORDER_PAYMENT, UPI_COLLECT, UPI, INR",
-      "payments": 844,
-      "fixed": { "currency": "INR", "payment_method": "UPI", "payment_method_type": "UPI_COLLECT" },
-      "splits": ["connector"]
-    },
+      "value": null,
+      "buckets": [
+        {
+          "bucket_ms": 1796312280000,
+          "severity": "critical",
+          "signals": [
+            { "kind": "connector", "severity": "critical", "connector": "checkout", "value": null, "payments": 21, "approval": 0.0, "usual_approval": 94.1, "failed": 12, "outcomes": 12, "flagged_ms": 60000, "across_incident": false, "reason": "Connector timeout", "error_code": null }
+          ]
+        }
+      ]
+    }
+  ],
+  "untracked_until_ms": null,
+  "dimensions": [
     {
       "value": "ORDER_PAYMENT, CREDIT, CARD, VISA, USD, THREE_DS",
       "payments": 787,
@@ -323,16 +304,30 @@ curl "$BASE_URL/analytics/transaction-timeline/dimensions?start_ms=1796322808938
 }
 ```
 
-- `splits` lists `connector` always, plus every attribute that takes more than one value. An attribute no payment carries (here `country`) or that never varies (here `auth_type`) is left out.
-- `fixed` holds the attributes every payment in that dimension shares. The dashboard adds them to "View payments" links, since Decision Audit has no SR dimension filter.
-- Payments decided before decisions recorded their dimension are listed under an empty `value`.
+- `dimension` (required) is one of `connector`, `sr_dimension`, `payment_method_type`, `payment_method`, `card_network`, `currency`, `country`, `auth_type`. Anything else is a `400` listing the valid values. `sr_dimension` splits by the SR dimension each decision scored in.
+- `sr_dimension` (optional) narrows to the payments decided in one SR dimension, exactly as `dimensions` lists it, e.g. `ORDER_PAYMENT, CREDIT, CARD, VISA, USD`. Split that by `connector` to see whether a dimension is failing on one connector or on all of them.
+- Payments come from `/decide-gateway`, `/decide` and `/routing/hybrid` decisions routed by success rate (rule-routed `STATIC_ROUTING` payments are left out), counted once per `payment_id` in the bucket of their decision, under the connector `/decide` chose. Each one's outcome is its routed `/update-gateway-score` update as it was scored: a repeated status counts once, a success after a failure counts as a success, and a forced failure (`enforceDynamicRoutingFailure`) or a pending update past the latency threshold counts as a failure. A payment with no outcome yet, or whose outcome arrived after its scoring context expired, counts as `pending`. See [Counting the transaction story without a join](/clickhouse-analytics#counting-the-transaction-story-without-a-join).
+- `failure_reasons` is the `errorInfo` sent with failed `/update-gateway-score` calls (`errorMessage`, else `errorCode`). Outcomes recorded before the reason was stored in its own column carry no reason.
+- `api_errors` counts rejected routing and feedback calls per bucket, by route and error code, with one of the code's messages.
+- `truncated` is `true` when the range holds more rows than one request reads. Only the complete buckets are returned and `end_ms` moves back to where they stop; pick a shorter range or narrow the filters for the rest.
+- `bucket_ms` is picked to give about 48 buckets for the window. The other filter parameters (`payment_method_type`, `card_network`, `currency`, …) narrow the decisions counted.
+- `health` is the server's verdict per row: every payment (`value` null), then each value of `dimension`. Only flagged buckets are listed, with their signals worst first:
+  - `auth`: the row's approval fell below its usual rate further than chance explains (an exact binomial test). `across_incident` marks a value too thin to judge per bucket that was judged over a whole merchant-wide incident.
+  - `connector`: one connector did much worse than it usually does (not on a connector's own row).
+  - `segment`: on the every-payment row, one value of the split did much worse than the bucket as a whole.
+  - `api_errors`: rejected routing calls, as a share of the bucket's traffic (every-payment row only).
+  - `pending`: at least 30% of 10 or more payments still have no outcome an hour after their bucket.
+  Approval is judged in intervals of about a 1,440th of the window (one minute on a day's view) with a stricter chance cut-off, then rolled up into `bucket_ms`; `flagged_ms` is how much of the bucket was flagged, so a one-minute outage shows in its 30-minute bucket. Traffic volume changes are not flagged: routing moving payments between connectors, or a quiet spell, is not an incident.
+- `untracked_until_ms`: outcomes recorded before outcome stamping carry no decision time, so payments decided up to the last of them in the window are left out of every count (not shown as pending). `null` once every outcome in the window is stamped.
+- `dimensions` lists the SR dimensions the merchant's payments were decided in over the window (the `routing_dimension` each decision reports, built from payment method and type plus the fields in the merchant's [SR dimension config](https://github.com/juspay/decision-engine/blob/main/docs/api-reference/endpoint/configSrDimension.mdx)), busiest first, ignoring the other filters. `fixed` holds the attributes every payment in a dimension shares; the dashboard adds them to "View payments" links, since Decision Audit has no SR dimension filter. Payments decided before decisions recorded their dimension are listed under an empty `value`.
+- `splits` lists `connector` always, plus every attribute that takes more than one value. An attribute no payment carries (for example `country`) or that never varies is left out.
 
 ### Transaction Timeline Explain
 
-Why approval dropped in one incident window: the smallest slice of payments that holds the drop. The dashboard calls it for the headline incident and shows the answer as the headline and its **Why** line.
+Why approval dropped in one incident window: the smallest slice of payments that holds the drop, what it cost, and how routing reacted. The dashboard calls it for the headline incident, with the split its rows are drawn with as `dimension`, and shows the answer as the headline, its **Why** and **Routing** lines, and each row's loss.
 
 ```bash
-curl "$BASE_URL/analytics/transaction-timeline/explain?start_ms=1796380440000&end_ms=1796380800000" \
+curl "$BASE_URL/analytics/transaction-timeline/explain?start_ms=1796380440000&end_ms=1796380800000&dimension=connector" \
   --header "$AUTH_HEADER" \
   --header "$TENANT_HEADER"
 ```
@@ -379,7 +374,7 @@ curl "$BASE_URL/analytics/transaction-timeline/explain?start_ms=1796380440000&en
   ],
   "confounded": [],
   "top_reason": "Do not honor",
-  "mix": null,
+  "routing": null,
   "impact": [
     {
       "currency": "USD",
@@ -393,74 +388,27 @@ curl "$BASE_URL/analytics/transaction-timeline/explain?start_ms=1796380440000&en
       "recovered_payments": 0,
       "recovered_amount": 0.0
     }
+  ],
+  "split": "connector",
+  "impact_by_value": [
+    { "value": "adyen", "currency": "USD", "payments": 515, "priced_payments": 515, "failed_payments": 334, "excess_failed_payments": 295.1, "attempted_amount": 38652.1, "failed_amount": 25601.4, "excess_failed_amount": 22760.0, "recovered_payments": 0, "recovered_amount": 0.0 },
+    { "value": "stripe", "currency": "USD", "payments": 367, "priced_payments": 367, "failed_payments": 236, "excess_failed_payments": 210.7, "attempted_amount": 28236.5, "failed_amount": 18305.7, "excess_failed_amount": 16275.4, "recovered_payments": 0, "recovered_amount": 0.0 }
   ]
 }
 ```
 
 The window is compared with the period just before it (four times the window's length, between 1 and 24 hours). For every slice of payments the endpoint measures its *extra failures*: failures in the window minus what the slice's own usual failure rate predicts for its traffic. Starting from all payments, it narrows to an attribute value (connector, payment method, payment method type, card network, currency, country or auth type) whose extra failures are beyond chance while the attribute's other values under the same conditions are not, and repeats until no attribute narrows it further. No attribute or value is special-cased.
 
-- `kind`: `concentrated` (one slice holds the drop: `slice`), `everywhere` (every slice degraded; `spread` shows which values were worst), `mix_shift` (no slice got worse, more traffic went to a slice that always approves less: `mix`), `no_drop`, or `insufficient_data`.
+- `kind`: `concentrated` (one slice holds the drop: `slice`), `everywhere` (every slice degraded; `spread` shows which values were worst), `no_drop`, or `insufficient_data`. The search for a slice runs even when all payments together show no significant drop: routing that moves traffic off a failing connector keeps the overall rate up, yet the connector failed.
+- `routing`: when the slice is on a connector that carried at least 5% of decisions before, how success-rate routing reacted. `onset_ms` is the first minute the connector failed at least halfway from its usual rate to the incident's; `reacted_in_ms` runs from then to the end of the minute its share of decisions first fell to half (`null` if it never did); `share_before` / `share_after` are its share of decisions before the incident and from then on, and `moved_to` / `moved_to_share` the connector that took most of the rest, all in percent. A connector outage is told as the connector failing and routing reacting, not as the traffic moving.
 - `spread`: attributes outside the slice whose values degraded, so the drop runs across them (here: both connectors, so it is not a connector problem).
 - `siblings`: the slice attributes' other values under the same conditions (here: Mastercard and Amex held up).
 - `confounded`: routed attributes (the connector) with one value inside the slice but several outside it, where the slice can't be separated from that value, e.g. all of Visa went to one connector.
 - `top_reason`: the failure reason that grew most in the slice, from `errorInfo` on `/update-gateway-score`.
 - `impact`: what the slice's failed payments in the window were worth, per currency (only for `concentrated` and `everywhere`). A failed payment a smart retry recovered is no longer counted as failed. `excess_failed_amount` is the failed amount beyond what the slice's usual failure rate, measured the same way over the baseline, predicts for the traffic it carried (`failed_amount − usual failure rate × attempted_amount`). The usual rate is blended with that of every payment under the request's filters (as 20 extra payments at that rate), so a slice with little history isn't judged on a handful of payments; the dashboard shows it in the headline as *$X lost*. `recovered_payments` / `recovered_amount` are payments whose routed attempt failed and whose smart retry (`isSmartRetry` on `/update-gateway-score`) succeeded. Amounts come from the `amount` column (the decision's request amount, major units); `priced_payments` says how many payments had one.
 - The cause analysis judges payments on their **routed** outcome (the `/update-gateway-score` calls that are not a smart retry; a success after a failure counts as a success), so a retry on another connector doesn't hide the failure that triggered it.
+- `dimension` (optional) takes the timeline's values. With it, `impact_by_value` shares `impact` out over that split's values, within the slice: each value's share is in proportion to its own failures beyond the slice's usual rate, so each currency's `excess_failed_amount` / `excess_failed_payments` add up to `impact`'s. For `connector`, a payment belongs to its routed connector. `split` echoes it.
 - Accepts the same filters as the timeline (`sr_dimension`, `card_network`, `currency`, …), so it explains the drop within what the page is showing.
-
-### Transaction Timeline Impact
-
-What one incident window cost on each value of a split: the failed amount beyond each value's usual failure rate, and what smart retries recovered, per currency. The dashboard calls it for the headline incident and shows each value's figure on its row.
-
-```bash
-curl "$BASE_URL/analytics/transaction-timeline/impact?start_ms=1796549160000&end_ms=1796549520000&dimension=connector" \
-  --header "$AUTH_HEADER" \
-  --header "$TENANT_HEADER"
-```
-
-```json
-{
-  "merchant_id": "merchant_b1fe365c1dfd",
-  "dimension": "connector",
-  "start_ms": 1796549160000,
-  "end_ms": 1796549520000,
-  "baseline_start_ms": 1796545560000,
-  "baseline_end_ms": 1796549160000,
-  "values": [
-    {
-      "value": "adyen",
-      "currency": "USD",
-      "payments": 1235,
-      "priced_payments": 1235,
-      "failed_payments": 466,
-      "excess_failed_payments": 367.9,
-      "attempted_amount": 91986.22,
-      "failed_amount": 36401.3,
-      "excess_failed_amount": 29097.7,
-      "recovered_payments": 0,
-      "recovered_amount": 0.0
-    },
-    {
-      "value": "stripe",
-      "currency": "USD",
-      "payments": 550,
-      "priced_payments": 550,
-      "failed_payments": 176,
-      "excess_failed_payments": 141.2,
-      "attempted_amount": 40178.4,
-      "failed_amount": 12603.79,
-      "excess_failed_amount": 10063.7,
-      "recovered_payments": 0,
-      "recovered_amount": 0.0
-    }
-  ]
-}
-```
-
-- `dimension` takes the same values as the timeline's (default `connector`); `start_ms`/`end_ms` are required. Accepts the timeline's filters (`sr_dimension`, `card_network`, …).
-- Each value is judged against its own failure rate over the baseline (the same period `explain` uses), blended with the overall rate so a value with little history isn't judged on a handful of payments. Fields mean what they mean in `explain`'s `impact`; there is one entry per value and currency, largest `excess_failed_amount` first.
-- For `connector`, a payment belongs to its routed connector, so a failure rescued by a smart retry elsewhere counts as recovered on the connector that failed it.
-- Reads only the incident and its baseline window, and only the `amount` and `is_smart_retry` columns beyond what the timeline reads.
 
 ## Routing Events
 

@@ -187,6 +187,7 @@ pub async fn incident_explanation(
     query: &AnalyticsQuery,
     sr_dimension: Option<&str>,
     window: (i64, i64),
+    split: Option<crate::analytics::models::TimelineDimension>,
 ) -> Result<crate::analytics::models::AnalyticsIncidentExplanation, error::ApiError> {
     let global_state = crate::app::APP_STATE
         .get()
@@ -194,50 +195,7 @@ pub async fn incident_explanation(
     global_state
         .analytics_runtime
         .read_store()
-        .incident_explanation(query, sr_dimension, window)
-        .await
-}
-
-/// What the incident in `window` cost on each value of `dimension`.
-pub async fn incident_impact_by_value(
-    _state: &crate::app::TenantAppState,
-    query: &AnalyticsQuery,
-    dimension: crate::analytics::models::TimelineDimension,
-    sr_dimension: Option<&str>,
-    window: (i64, i64),
-) -> Result<crate::analytics::models::AnalyticsTimelineImpactResponse, error::ApiError> {
-    let global_state = crate::app::APP_STATE
-        .get()
-        .ok_or(error::ApiError::DatabaseError)?;
-    global_state
-        .analytics_runtime
-        .read_store()
-        .incident_impact_by_value(query, dimension, sr_dimension, window)
-        .await
-}
-
-/// The SR dimensions the merchant's payments fell into, with the fields its SR dimension config
-/// adds. An unreadable config lists no fields rather than failing the page.
-pub async fn transaction_timeline_dimensions(
-    _state: &crate::app::TenantAppState,
-    merchant: &crate::auth::AuthorizedMerchant,
-    query: &AnalyticsQuery,
-) -> Result<crate::analytics::models::AnalyticsTimelineDimensionsResponse, error::ApiError> {
-    let configured_fields = crate::types::service_configuration::get::<
-        crate::types::service_configuration::SrDimensions,
-    >(merchant)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|config| config.paymentInfo.fields)
-    .unwrap_or_default();
-    let global_state = crate::app::APP_STATE
-        .get()
-        .ok_or(error::ApiError::DatabaseError)?;
-    global_state
-        .analytics_runtime
-        .read_store()
-        .transaction_timeline_dimensions(query, configured_fields)
+        .incident_explanation(query, sr_dimension, window, split)
         .await
 }
 

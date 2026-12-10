@@ -4,9 +4,8 @@ use crate::analytics::events::{ApiEvent, DomainAnalyticsEvent};
 use crate::analytics::models::{
     AnalyticsCostSavingsResponse, AnalyticsDecisionResponse, AnalyticsGatewayScoresResponse,
     AnalyticsIncidentExplanation, AnalyticsLogSummariesResponse, AnalyticsOverviewResponse,
-    AnalyticsQuery, AnalyticsRoutingStatsResponse, AnalyticsTimelineDimensionsResponse,
-    AnalyticsTimelineImpactResponse, AnalyticsTransactionTimelineResponse, CommitmentAnalytics,
-    CommitmentAnalyticsQuery, CommitmentImpactData, ExperimentResultsQuery,
+    AnalyticsQuery, AnalyticsRoutingStatsResponse, AnalyticsTransactionTimelineResponse,
+    CommitmentAnalytics, CommitmentAnalyticsQuery, CommitmentImpactData, ExperimentResultsQuery,
     ExperimentResultsResponse, ExperimentTransactionsQuery, ExperimentTransactionsResponse,
     PaymentAuditFilterOptions, PaymentAuditQuery, PaymentAuditResponse, RoutingEventsQuery,
     RoutingEventsResponse, TimelineDimension,
@@ -103,29 +102,14 @@ pub trait AnalyticsReadStore: Send + Sync {
         sr_dimension: Option<&str>,
     ) -> Result<AnalyticsTransactionTimelineResponse, ApiError>;
 
-    /// The SR dimensions with payments in the window, and the splits worth offering.
-    async fn transaction_timeline_dimensions(
-        &self,
-        query: &AnalyticsQuery,
-        configured_fields: Vec<String>,
-    ) -> Result<AnalyticsTimelineDimensionsResponse, ApiError>;
-
     /// Why approval dropped in `window` against the period before it, within the query's filters.
     async fn incident_explanation(
         &self,
         query: &AnalyticsQuery,
         sr_dimension: Option<&str>,
         window: (i64, i64),
+        split: Option<TimelineDimension>,
     ) -> Result<AnalyticsIncidentExplanation, ApiError>;
-
-    /// What the incident in `window` cost on each value of `dimension`, within the query's filters.
-    async fn incident_impact_by_value(
-        &self,
-        query: &AnalyticsQuery,
-        dimension: TimelineDimension,
-        sr_dimension: Option<&str>,
-        window: (i64, i64),
-    ) -> Result<AnalyticsTimelineImpactResponse, ApiError>;
 
     async fn log_summaries(
         &self,
@@ -240,30 +224,13 @@ impl AnalyticsReadStore for UnavailableAnalyticsReadStore {
         Err(ApiError::DatabaseError)
     }
 
-    async fn transaction_timeline_dimensions(
-        &self,
-        _query: &AnalyticsQuery,
-        _configured_fields: Vec<String>,
-    ) -> Result<AnalyticsTimelineDimensionsResponse, ApiError> {
-        Err(ApiError::DatabaseError)
-    }
-
     async fn incident_explanation(
         &self,
         _query: &AnalyticsQuery,
         _sr_dimension: Option<&str>,
         _window: (i64, i64),
+        _split: Option<TimelineDimension>,
     ) -> Result<AnalyticsIncidentExplanation, ApiError> {
-        Err(ApiError::DatabaseError)
-    }
-
-    async fn incident_impact_by_value(
-        &self,
-        _query: &AnalyticsQuery,
-        _dimension: TimelineDimension,
-        _sr_dimension: Option<&str>,
-        _window: (i64, i64),
-    ) -> Result<AnalyticsTimelineImpactResponse, ApiError> {
         Err(ApiError::DatabaseError)
     }
 

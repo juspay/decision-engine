@@ -1,18 +1,18 @@
-// Turns /analytics/transaction-timeline buckets into a story: per-bucket severity with the reasons
-// behind it, and the incidents those buckets add up to. Pure functions only, so the page and any
-// future test can share them.
+// Tells the server's per-interval health verdict in words and groups it into incidents.
 
 import type {
   AnalyticsIncidentExplanation,
-  AnalyticsTimelineImpactResponse,
   AnalyticsTransactionTimelineResponse,
   ExplanationImpact,
-  TimelineApiError,
+  RoutingReaction,
   TimelineDimension,
+  TimelineSeverity,
+  TimelineSignal,
+  TimelineSignalKind,
 } from '../types/api'
 
 /** green / yellow / orange / red. */
-export type Severity = 'ok' | 'notice' | 'warning' | 'critical'
+export type Severity = TimelineSeverity
 
 export const SEVERITY_RANK: Record<Severity, number> = { ok: 0, notice: 1, warning: 2, critical: 3 }
 
@@ -31,7 +31,7 @@ export const SEVERITY_LABEL: Record<Severity, string> = {
   critical: 'Critical',
 }
 
-export type SignalKind = 'auth' | 'connector' | 'segment' | 'api_errors' | 'volume' | 'pending'
+export type SignalKind = TimelineSignalKind
 
 export type Signal = {
   /** Stable across buckets, so consecutive buckets with the same problem merge into one incident. */
@@ -42,7 +42,7 @@ export type Signal = {
   detail?: string
   connector?: string
   value?: string
-  /** Payments this signal is about (failed ones for approval dips, all of them for traffic). */
+  /** Payments this signal is about: failed, rejected or pending ones. */
   payments: number
   /** For rejected API calls: the most common error code. */
   errorCode?: string
@@ -72,7 +72,7 @@ export type BucketStory = {
   apiErrorCount: number
   signals: Signal[]
   severity: Severity
-  /** The bucket is still filling (it ends after now). */
+  /** The bucket is still filling, or cut short by the window. */
   partial: boolean
 }
 
@@ -83,7 +83,6 @@ export type SliceStory = {
   failure: number
   pending: number
   authRate: number | null
-  baselineAuthRate: number | null
 }
 
 export type DimensionValueSummary = {
@@ -153,27 +152,9 @@ export function distinctLabelParts(labels: string[]): { short: string[]; shared:
   }
 }
 
-// Thresholds, in percentage points below the usual approval rate.
-const AUTH_MIN_OUTCOMES = 8
-const AUTH_DROP = { critical: 25, warning: 12, notice: 6 }
-const CONNECTOR_MIN_OUTCOMES = 5
-const CONNECTOR_DROP = { critical: 40, warning: 20, notice: 10 }
-const SEGMENT_MIN_OUTCOMES = 5
-/** A segment is only called out when its drop is this much worse than the whole bucket's. */
-const SEGMENT_EXCESS_PP = 10
-/** Outcomes are expected within this long; older buckets with many missing ones are flagged. */
-const OUTCOME_SETTLE_MS = 60 * 60 * 1000
-
 function rate(success: number, failure: number): number | null {
   const outcomes = success + failure
   return outcomes > 0 ? (success / outcomes) * 100 : null
-}
-
-function median(values: number[]): number | null {
-  if (!values.length) return null
-  const sorted = [...values].sort((a, b) => a - b)
-  const mid = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
 }
 
 function pct(value: number) {
@@ -184,93 +165,13 @@ function plural(count: number, one: string, many = `${one}s`) {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`
 }
 
-/** A dip is only called out when failing this often by chance would be rarer than this. */
-const MAX_CHANCE = 0.001
-/** A thin bucket is judged together with up to this many buckets ending at it. */
-const POOL_BUCKETS = 3
-
-/** P(at least `failures` failures in `n` payments) when each fails with `pFail`. */
-function failureTail(failures: number, n: number, pFail: number): number {
-  if (failures <= 0) return 1
-  if (n > 300) {
-    // Normal approximation with continuity correction; the exact sum underflows at this size.
-    const mean = n * pFail
-    const sd = Math.sqrt(n * pFail * (1 - pFail))
-    const z = (failures - 0.5 - mean) / sd
-    return 0.5 * erfc(z / Math.SQRT2)
-  }
-  let term = Math.pow(1 - pFail, n) // P(X = 0)
-  let tail = 0
-  for (let k = 0; k <= n; k += 1) {
-    if (k >= failures) tail += term
-    term = (term * (n - k) * pFail) / ((k + 1) * (1 - pFail))
-  }
-  return tail
-}
-
-function erfc(x: number): number {
-  // Abramowitz–Stegun 7.1.26, plenty for a significance cut-off.
-  const t = 1 / (1 + 0.5 * Math.abs(x))
-  const y =
-    t *
-    Math.exp(
-      -x * x -
-        1.26551223 +
-        t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851973 + t * (-0.82215223 + t * 0.17087277))))))))
-    )
-  return x >= 0 ? y : 2 - y
-}
-
-/**
- * Severity of an approval-rate dip: its size in points picks the colour, and an exact binomial
- * test keeps small samples (3 of 5 failing where 1 in 12 is usual) from being flagged as noise.
- */
-function dipSeverity(
-  baseline: number,
-  sample: { success: number; failure: number },
-  thresholds: { critical: number; warning: number; notice: number },
-): Severity {
-  const outcomes = sample.success + sample.failure
-  if (!outcomes) return 'ok'
-  const pFail = Math.min(0.99, Math.max(0.01, 1 - baseline / 100))
-  if (failureTail(sample.failure, outcomes, pFail) >= MAX_CHANCE) return 'ok'
-  return dropSeverity(baseline - (sample.success / outcomes) * 100, thresholds)
-}
-
-function dropSeverity(dropPp: number, thresholds: { critical: number; warning: number; notice: number }): Severity {
-  if (dropPp >= thresholds.critical) return 'critical'
-  if (dropPp >= thresholds.warning) return 'warning'
-  if (dropPp >= thresholds.notice) return 'notice'
-  return 'ok'
-}
-
-/** Re-estimates of the usual rate; each drops the buckets that are significantly bad against the last. */
-const BASELINE_PASSES = 4
-
-/**
- * Usual approval rate: the pooled rate over the buckets that weren't themselves significantly bad,
- * so an incident doesn't drag "normal" down and tiny buckets don't push it up to 100%. Repeated
- * until it settles: a deep outage pulls the first estimate down far enough that a milder dip
- * beside it looks normal, and only shows up as bad against the cleaner estimate.
- */
-function usualRate(pairs: { success: number; failure: number }[]): number | null {
-  const pooled = (list: { success: number; failure: number }[]) =>
-    rate(
-      list.reduce((sum, pair) => sum + pair.success, 0),
-      list.reduce((sum, pair) => sum + pair.failure, 0),
-    )
-  let usual = pooled(pairs)
-  if (usual === null) return null
-  for (let pass = 0; pass < BASELINE_PASSES; pass += 1) {
-    const pFail = Math.min(0.99, Math.max(0.01, 1 - usual / 100))
-    const normal = pairs.filter(
-      (pair) => failureTail(pair.failure, pair.success + pair.failure, pFail) >= MAX_CHANCE,
-    )
-    const next = pooled(normal)
-    if (next === null || next === usual) break
-    usual = next
-  }
-  return usual
+/** "45 s", "3 min", "1.5 h". */
+export function formatShortDuration(ms: number) {
+  const minutes = ms / 60_000
+  if (minutes < 1) return `${Math.max(1, Math.round(ms / 1000))} s`
+  if (minutes < 60) return `${Math.round(minutes)} min`
+  const hours = minutes / 60
+  return `${Number.isInteger(hours) ? hours : hours.toFixed(1)} h`
 }
 
 function bucketStarts(data: AnalyticsTransactionTimelineResponse): number[] {
@@ -316,311 +217,126 @@ function add(acc: Acc, point: Acc) {
   acc.pending += point.pending
 }
 
-/**
- * The story of one slice of traffic: every payment (`filterValue` null) or one value of the
- * dimension. `nowMs` decides which buckets are still filling and which have had time to settle.
- */
-/** What a single value's story is told against: the merchant-wide picture it is part of. */
-export type SliceContext = {
-  /** Intervals where all traffic dropped: merchant-wide, so not flagged on a single value. */
-  quietBuckets?: Set<number>
-  /** Merchant-wide approval incidents, over which a thin value is also judged as a whole. */
-  incidentWindows?: { startMs: number; endMs: number }[]
+/** A server signal as the page tells it: a stable key, a title and a detail line. */
+function toSignal(signal: TimelineSignal, dimension: TimelineDimension, bucket: Acc, bucketMs: number): Signal {
+  const approval = signal.approval ?? 0
+  const usual = signal.usual_approval === null ? '' : `Usually ${pct(signal.usual_approval)}`
+  // Part of the interval flagged, judged minute by minute: say how long.
+  const span =
+    signal.flagged_ms !== null && signal.flagged_ms < bucketMs && !signal.across_incident
+      ? `for ${formatShortDuration(signal.flagged_ms)}`
+      : null
+  const detail = (...parts: (string | null | undefined)[]) => parts.filter(Boolean).join(' · ')
+  const base = { kind: signal.kind, severity: signal.severity, payments: signal.payments }
+  switch (signal.kind) {
+    case 'auth': {
+      const counts =
+        signal.failed !== null && signal.outcomes !== null
+          ? `${signal.failed.toLocaleString()} of ${signal.outcomes.toLocaleString()} failed${signal.across_incident ? ' across the incident' : ''}`
+          : null
+      return {
+        ...base,
+        key: 'auth',
+        title:
+          signal.across_incident && signal.flagged_ms !== null
+            ? `Approval rate ${pct(approval)} over ${formatShortDuration(signal.flagged_ms)}`
+            : `Approval rate ${pct(approval)}`,
+        detail: detail(usual, counts, span),
+      }
+    }
+    case 'connector': {
+      const name = signal.connector ?? ''
+      return {
+        ...base,
+        key: `connector:${name}`,
+        connector: name,
+        title: signal.severity === 'critical' ? `${name} failing · ${pct(approval)} approved` : `${name} down to ${pct(approval)}`,
+        detail: detail(usual, signal.reason, span),
+      }
+    }
+    case 'segment': {
+      const value = signal.value ?? ''
+      return {
+        ...base,
+        key: `segment:${value}`,
+        value,
+        title: `${displayDimensionValue(dimension, value)} down to ${pct(approval)}`,
+        detail: detail(usual, signal.reason, span),
+      }
+    }
+    case 'api_errors':
+      return {
+        ...base,
+        key: 'api_errors',
+        errorCode: signal.error_code ?? undefined,
+        title: `${plural(signal.payments, 'request')} rejected`,
+        detail: signal.reason ?? signal.error_code ?? 'Unknown error',
+      }
+    case 'pending':
+      return {
+        ...base,
+        key: 'pending',
+        title: `${pct((signal.payments / Math.max(1, bucket.total)) * 100)} missing outcomes`,
+        detail: 'No /update-gateway-score received',
+      }
+  }
 }
 
-/** The context for value slices, taken from the story of every payment. */
-export function sliceContext(all: SliceStory): SliceContext {
-  const quietBuckets = new Set(
-    all.buckets.filter((bucket) => bucket.signals.some((signal) => signal.key === 'volume:drop')).map((bucket) => bucket.bucketMs),
-  )
-  const approval = buildIncidents(all.buckets).filter((incident) => EXPLAINABLE_KINDS.includes(incident.kind))
-  const incidentWindows = groupEpisodes(approval).map((episode) => ({ startMs: episode.startMs, endMs: episode.endMs }))
-  return { quietBuckets, incidentWindows }
-}
-
+/** One slice's story (all payments when `filterValue` is null), with the server's verdict per interval. */
 export function buildSliceStory(
   data: AnalyticsTransactionTimelineResponse,
   filterValue: string | null,
   nowMs: number,
-  { merchantWide = true, quietBuckets, incidentWindows = [] }: { merchantWide?: boolean } & SliceContext = {},
 ): SliceStory {
-  const dimension = data.dimension
   const starts = bucketStarts(data)
   const points = data.points.filter((point) => matches(point, filterValue))
 
   const perBucket = new Map<number, Acc>()
   const perBucketConnector = new Map<number, Map<string, Acc>>()
-  const perBucketValue = new Map<number, Map<string, Acc>>()
-  const newAccs = () => new Map<string, Acc>()
   for (const point of points) {
     add(entry(perBucket, point.bucket_ms, emptyAcc), point)
-    add(entry(entry(perBucketConnector, point.bucket_ms, newAccs), point.connector, emptyAcc), point)
-    add(entry(entry(perBucketValue, point.bucket_ms, newAccs), point.value, emptyAcc), point)
+    add(entry(entry(perBucketConnector, point.bucket_ms, () => new Map<string, Acc>()), point.connector, emptyAcc), point)
   }
-
   const reasonsByBucket = new Map<number, Map<string, number>>()
-  const reasonsByBucketConnector = new Map<string, Map<string, number>>()
-  const reasonsByBucketValue = new Map<string, Map<string, number>>()
-  const newCounts = () => new Map<string, number>()
   for (const reason of data.failure_reasons) {
     if (!matches(reason, filterValue)) continue
-    const bump = (map: Map<string, number>) => map.set(reason.reason, (map.get(reason.reason) ?? 0) + reason.count)
-    bump(entry(reasonsByBucket, reason.bucket_ms, newCounts))
-    bump(entry(reasonsByBucketConnector, `${reason.bucket_ms}|${reason.connector}`, newCounts))
-    bump(entry(reasonsByBucketValue, `${reason.bucket_ms}|${reason.value}`, newCounts))
+    const counts = entry(reasonsByBucket, reason.bucket_ms, () => new Map<string, number>())
+    counts.set(reason.reason, (counts.get(reason.reason) ?? 0) + reason.count)
   }
+  const errorsByBucket = new Map<number, number>()
+  for (const error of data.api_errors) errorsByBucket.set(error.bucket_ms, (errorsByBucket.get(error.bucket_ms) ?? 0) + error.count)
+  const health = new Map(
+    (data.health.find((row) => row.value === filterValue)?.buckets ?? []).map((bucket) => [bucket.bucket_ms, bucket] as const),
+  )
 
-  // Per bucket: every rejected call, and the error behind the most of them (first one on a tie).
-  const errorsByBucket = new Map<number, { count: number; top: TimelineApiError }>()
-  for (const error of data.api_errors) {
-    const errors = entry(errorsByBucket, error.bucket_ms, () => ({ count: 0, top: error }))
-    errors.count += error.count
-    if (error.count > errors.top.count) errors.top = error
-  }
-
-  const topReasons = (map: Map<string, number> | undefined, limit = 3): ReasonCount[] =>
-    [...(map?.entries() ?? [])]
-      .map(([reason, count]) => ({ reason, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, limit)
-
-  // Usual rates for the slice, each connector and each dimension value.
-  const sliceBaseline = usualRate([...perBucket.values()])
-  const baselines = (byBucket: Map<number, Map<string, Acc>>) => {
-    const series = new Map<string, Acc[]>()
-    for (const byName of byBucket.values()) {
-      for (const [name, acc] of byName) entry(series, name, () => []).push(acc)
-    }
-    return new Map([...series].map(([name, accs]) => [name, usualRate(accs)] as const))
-  }
-  const connectorBaseline = baselines(perBucketConnector)
-  const valueBaseline = baselines(perBucketValue)
-
-  const connectorSignals = !(filterValue !== null && dimension === 'connector')
-  const segmentSignals = filterValue === null && dimension !== 'connector'
-
-  /**
-   * The outcomes to judge bucket `index` on: its own, or pooled with the buckets just before it
-   * while it is too thin to judge alone. A bucket that itself looks fine is never flagged by the
-   * buckets before it.
-   */
-  const sampleAt = (
-    index: number,
-    lookup: (bucketMs: number) => Acc | undefined,
-    minOutcomes: number,
-    baseline: number,
-  ): { success: number; failure: number; buckets: number } | null => {
-    const own = lookup(starts[index])
-    if (!own || own.success + own.failure === 0) return null
-    if ((own.failure / (own.success + own.failure)) * 100 <= 100 - baseline) return null
-    let success = 0
-    let failure = 0
-    for (let back = 0; back < POOL_BUCKETS && index - back >= 0; back += 1) {
-      const acc = lookup(starts[index - back])
-      success += acc?.success ?? 0
-      failure += acc?.failure ?? 0
-      if (success + failure >= minOutcomes) return { success, failure, buckets: back + 1 }
-    }
-    return null
-  }
-  const pooledNote = (buckets: number) =>
-    buckets > 1 ? ` · last ${Math.round((buckets * data.bucket_ms) / 60_000)} min` : ''
-
-  const buckets: BucketStory[] = []
-  const history: number[] = []
-  for (let index = 0; index < starts.length; index += 1) {
-    const bucketMs = starts[index]
+  const buckets: BucketStory[] = starts.map((bucketMs) => {
     const endMs = bucketMs + data.bucket_ms
     const acc = perBucket.get(bucketMs) ?? emptyAcc()
-    const authRate = rate(acc.success, acc.failure)
-    // Still in progress, or cut short by the window's start or end.
-    const partial = endMs > nowMs || bucketMs < data.start_ms || endMs > data.end_ms
-    const signals: Signal[] = []
-
-    // 1. The slice's approval rate.
-    let bucketDrop = 0
-    const sliceSample = sliceBaseline === null ? null : sampleAt(index, (at) => perBucket.get(at), AUTH_MIN_OUTCOMES, sliceBaseline)
-    if (sliceSample && sliceBaseline !== null) {
-      const sampleRate = (sliceSample.success / (sliceSample.success + sliceSample.failure)) * 100
-      bucketDrop = sliceBaseline - sampleRate
-      // A single value is a smaller, noisier slice, so it takes the per-segment thresholds.
-      const thresholds = filterValue === null ? AUTH_DROP : CONNECTOR_DROP
-      const severity = dipSeverity(sliceBaseline, sliceSample, thresholds)
-      if (severity !== 'ok') {
-        signals.push({
-          key: 'auth',
-          kind: 'auth',
-          severity,
-          payments: acc.failure,
-          title: `Approval rate ${pct(sampleRate)}`,
-          detail: `Usually ${pct(sliceBaseline)} · ${sliceSample.failure.toLocaleString()} of ${(sliceSample.success + sliceSample.failure).toLocaleString()} failed${pooledNote(sliceSample.buckets)}`,
-        })
-      }
-    }
-
-    // 2. A connector doing much worse than it usually does.
-    const connectorStats: ConnectorStat[] = []
-    for (const [name, connector] of perBucketConnector.get(bucketMs) ?? []) {
-      const connectorRate = rate(connector.success, connector.failure)
-      connectorStats.push({ name, ...connector, authRate: connectorRate })
-      const baseline = connectorBaseline.get(name) ?? null
-      if (!connectorSignals || baseline === null) continue
-      const sample = sampleAt(index, (at) => perBucketConnector.get(at)?.get(name), CONNECTOR_MIN_OUTCOMES, baseline)
-      if (!sample) continue
-      const severity = dipSeverity(baseline, sample, CONNECTOR_DROP)
-      if (severity === 'ok') continue
-      const outcomes = sample.success + sample.failure
-      const sampleRate = (sample.success / outcomes) * 100
-      const reason = topReasons(reasonsByBucketConnector.get(`${bucketMs}|${name}`), 1)[0]
-      signals.push({
-        key: `connector:${name}`,
-        kind: 'connector',
-        severity,
-        connector: name,
-        payments: connector.failure,
-        title:
-          severity === 'critical'
-            ? `${name} failing · ${pct(sampleRate)} approved`
-            : `${name} down to ${pct(sampleRate)}`,
-        detail: `Usually ${pct(baseline)}${reason ? ` · ${reason.reason}` : ''}${pooledNote(sample.buckets)}`,
-      })
-    }
-    connectorStats.sort((a, b) => b.total - a.total)
-
-    // 3. One value of the dimension doing worse than the rest of the bucket.
-    if (segmentSignals) {
-      for (const value of perBucketValue.get(bucketMs)?.keys() ?? []) {
-        const baseline = valueBaseline.get(value) ?? null
-        if (baseline === null) continue
-        const segment = sampleAt(index, (at) => perBucketValue.get(at)?.get(value), SEGMENT_MIN_OUTCOMES, baseline)
-        if (!segment) continue
-        const segmentRate = (segment.success / (segment.success + segment.failure)) * 100
-        if (baseline - segmentRate - Math.max(bucketDrop, 0) < SEGMENT_EXCESS_PP) continue
-        const severity = dipSeverity(baseline, segment, CONNECTOR_DROP)
-        if (severity === 'ok') continue
-        const reason = topReasons(reasonsByBucketValue.get(`${bucketMs}|${value}`), 1)[0]
-        signals.push({
-          key: `segment:${value}`,
-          kind: 'segment',
-          severity,
-          value,
-          payments: perBucketValue.get(bucketMs)?.get(value)?.failure ?? 0,
-          title: `${displayDimensionValue(dimension, value)} down to ${pct(segmentRate)}`,
-          detail: `Usually ${pct(baseline)}${reason ? ` · ${reason.reason}` : ''}${pooledNote(segment.buckets)}`,
-        })
-      }
-    }
-
-    // 4. Requests the routing API rejected. They carry no payment attributes, so they're merchant-wide.
-    const errors = errorsByBucket.get(bucketMs)
-    if (merchantWide && errors && errors.count >= 3) {
-      const share = errors.count / (errors.count + acc.total)
-      const severity: Severity = share >= 0.2 ? 'critical' : share >= 0.05 ? 'warning' : 'notice'
-      const { top } = errors
-      signals.push({
-        key: 'api_errors',
-        kind: 'api_errors',
-        severity,
-        payments: errors.count,
-        errorCode: top.error_code || undefined,
-        title: `${plural(errors.count, 'request')} rejected`,
-        detail: top.error_message || top.error_code || 'Unknown error',
-      })
-    }
-
-    // 5. Traffic far off its recent level.
-    const recent = median(history.slice(-4))
-    if (!partial && recent !== null && recent >= 20) {
-      if (acc.total < recent * 0.35 && quietBuckets?.has(bucketMs)) {
-        // Every payment went quiet here too: that is the merchant-wide story, not this value's.
-      } else if (acc.total < recent * 0.35) {
-        const dropShare = 1 - acc.total / recent
-        signals.push({
-          key: 'volume:drop',
-          kind: 'volume',
-          severity: dropShare >= 0.85 ? 'warning' : 'notice',
-          payments: acc.total,
-          title: acc.total === 0 ? 'No traffic' : `Traffic down ${pct(dropShare * 100)}`,
-          detail: `${acc.total.toLocaleString()} vs ~${Math.round(recent).toLocaleString()} usual`,
-        })
-      } else if (acc.total > recent * 3 && acc.total >= 40) {
-        signals.push({
-          key: 'volume:spike',
-          kind: 'volume',
-          severity: 'notice',
-          payments: acc.total,
-          title: `Traffic up ${(acc.total / recent).toFixed(1)}×`,
-          detail: `${acc.total.toLocaleString()} vs ~${Math.round(recent).toLocaleString()} usual`,
-        })
-      }
-    }
-    if (!partial && acc.total > 0) history.push(acc.total)
-
-    // 6. Outcomes that never came back.
-    if (endMs <= nowMs - OUTCOME_SETTLE_MS && acc.total >= 10 && acc.pending / acc.total >= 0.3) {
-      signals.push({
-        key: 'pending',
-        kind: 'pending',
-        severity: 'notice',
-        payments: acc.pending,
-        title: `${pct((acc.pending / acc.total) * 100)} missing outcomes`,
-        detail: 'No /update-gateway-score received',
-      })
-    }
-
-    signals.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity])
-    buckets.push({
+    const verdict = health.get(bucketMs)
+    const connectors: ConnectorStat[] = [...(perBucketConnector.get(bucketMs) ?? [])]
+      .map(([name, connector]) => ({ name, ...connector, authRate: rate(connector.success, connector.failure) }))
+      .sort((a, b) => b.total - a.total)
+    return {
       bucketMs,
       endMs,
       ...acc,
-      authRate,
-      connectors: connectorStats,
-      reasons: topReasons(reasonsByBucket.get(bucketMs)),
-      apiErrorCount: errors?.count ?? 0,
-      signals,
-      severity: signals[0]?.severity ?? 'ok',
-      partial,
-    })
-  }
-
-  // 7. Approval across a whole merchant-wide incident, for values too thin to judge per interval.
-  for (const window of incidentWindows) {
-    const inside = buckets.filter((bucket) => bucket.bucketMs >= window.startMs && bucket.bucketMs < window.endMs)
-    if (inside.some((bucket) => bucket.signals.some((signal) => signal.kind === 'auth' || signal.kind === 'connector'))) continue
-    const success = inside.reduce((sum, bucket) => sum + bucket.success, 0)
-    const failure = inside.reduce((sum, bucket) => sum + bucket.failure, 0)
-    if (success + failure < CONNECTOR_MIN_OUTCOMES) continue
-    const outside = buckets.filter((bucket) => bucket.bucketMs < window.startMs || bucket.bucketMs >= window.endMs)
-    const baseline = usualRate(outside) ?? sliceBaseline
-    if (baseline === null) continue
-    const severity = dipSeverity(baseline, { success, failure }, filterValue === null ? AUTH_DROP : CONNECTOR_DROP)
-    if (severity === 'ok') continue
-    const windowRate = (success / (success + failure)) * 100
-    const minutes = Math.round((window.endMs - window.startMs) / 60_000)
-    for (const bucket of inside) {
-      if (bucket.success + bucket.failure === 0) continue
-      bucket.signals.push({
-        key: 'auth',
-        kind: 'auth',
-        severity,
-        payments: bucket.failure,
-        title: `Approval rate ${pct(windowRate)} over ${minutes} min`,
-        detail: `Usually ${pct(baseline)} · ${failure.toLocaleString()} of ${(success + failure).toLocaleString()} failed across the incident`,
-      })
-      bucket.signals.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity])
-      bucket.severity = bucket.signals[0].severity
+      authRate: rate(acc.success, acc.failure),
+      connectors,
+      reasons: [...(reasonsByBucket.get(bucketMs)?.entries() ?? [])]
+        .map(([reason, count]) => ({ reason, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 3),
+      apiErrorCount: filterValue === null ? errorsByBucket.get(bucketMs) ?? 0 : 0,
+      signals: (verdict?.signals ?? []).map((signal) => toSignal(signal, data.dimension, acc, data.bucket_ms)),
+      severity: verdict?.severity ?? 'ok',
+      // Still in progress, or cut short by the window's start or end.
+      partial: endMs > nowMs || bucketMs < data.start_ms || endMs > data.end_ms,
     }
-  }
+  })
 
   const totals = emptyAcc()
   for (const bucket of buckets) add(totals, bucket)
-
-  return {
-    buckets,
-    ...totals,
-    authRate: rate(totals.success, totals.failure),
-    baselineAuthRate: sliceBaseline,
-  }
+  return { buckets, ...totals, authRate: rate(totals.success, totals.failure) }
 }
 
 /** Consecutive buckets with the same signal, merged into one incident; newest first. */
@@ -698,9 +414,8 @@ const CAUSE_PRIORITY: Record<SignalKind, number> = {
   connector: 0,
   segment: 1,
   api_errors: 2,
-  volume: 3,
-  auth: 4,
-  pending: 5,
+  auth: 3,
+  pending: 4,
 }
 
 export function groupEpisodes(incidents: Incident[]): Episode[] {
@@ -835,16 +550,6 @@ export function explanationText(explanation: AnalyticsIncidentExplanation): Expl
         ],
       )
     }
-    case 'mix_shift': {
-      const mix = explanation.mix
-      if (!mix) return text('Approval dipped from traffic mix', 'The traffic mix changed', ['nothing is failing'])
-      const value = displayDimensionValue(mix.attribute, mix.value)
-      return text(
-        `More traffic to ${value}`,
-        `More payments went to ${value}, which usually approves ${pct(mix.usual_approval)}`,
-        [`${pct(mix.share_now)} of payments, was ${pct(mix.share_before)}`, 'nothing is failing'],
-      )
-    }
     default:
       return null
   }
@@ -912,20 +617,28 @@ export function formatMoneyShort(amount: number, currency: string): string {
   }
 }
 
-/** Each split value's loss in its largest currency ("+N" for others), only when beyond chance. */
-export function valueLosses(response: AnalyticsTimelineImpactResponse | undefined): Map<string, string> {
+/** Each split value's share of the headline loss in its largest currency ("+N" for others). */
+export function valueLosses(entries: ({ value: string } & ExplanationImpact)[]): Map<string, string> {
   const byValue = new Map<string, ExplanationImpact[]>()
-  for (const entry of response?.values ?? []) {
-    if (Math.round(entry.excess_failed_amount) <= 0 || !entry.payments) continue
-    const usualFail = Math.min(0.99, Math.max(0.01, (entry.failed_payments - entry.excess_failed_payments) / entry.payments))
-    if (failureTail(entry.failed_payments, entry.payments, usualFail) >= MAX_CHANCE) continue
+  for (const entry of entries) {
+    if (Math.round(entry.excess_failed_amount) <= 0) continue
     byValue.set(entry.value, [...(byValue.get(entry.value) ?? []), entry])
   }
   const losses = new Map<string, string>()
-  for (const [value, entries] of byValue) {
-    const sorted = [...entries].sort((a, b) => b.excess_failed_amount - a.excess_failed_amount)
+  for (const [value, costs] of byValue) {
+    const sorted = [...costs].sort((a, b) => b.excess_failed_amount - a.excess_failed_amount)
     const lead = formatMoneyShort(sorted[0].excess_failed_amount, sorted[0].currency)
     losses.set(value, sorted.length > 1 ? `${lead} +${sorted.length - 1}` : lead)
   }
   return losses
+}
+
+/** How routing reacted to a failing connector, as one line. */
+export function routingText(routing: RoutingReaction): string {
+  const { connector, share_before: before, share_after: after } = routing
+  if (routing.reacted_in_ms === null) {
+    return `Routing kept sending ${pct(after)} of payments to ${connector} (usually ${pct(before)})`
+  }
+  const target = routing.moved_to ? `: ${pct(routing.moved_to_share)} went to ${routing.moved_to}` : ''
+  return `Routing moved traffic off ${connector} within ${formatShortDuration(routing.reacted_in_ms)}${target} (${connector} had ${pct(before)}, then ${pct(after)})`
 }
