@@ -74,11 +74,15 @@ pub struct GsmRule {
 pub struct GsmErrorInfo {
     #[serde(default)]
     pub flow: String,
-    #[serde(default)]
+    #[serde(default, alias = "sub_flow")]
     pub sub_flow: String,
+    #[serde(alias = "error_code")]
     pub error_code: Option<String>,
+    #[serde(alias = "error_message")]
     pub error_message: Option<String>,
+    #[serde(alias = "issuer_error_code")]
     pub issuer_error_code: Option<String>,
+    #[serde(alias = "card_network")]
     pub card_network: Option<String>,
 }
 

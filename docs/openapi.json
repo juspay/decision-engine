@@ -6149,6 +6149,16 @@
                 "type": "null"
               }
             ]
+          },
+          "down_gateways": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "example": [
+              "stripe"
+            ],
+            "description": "Candidates whose elimination score is under the merchant's threshold, so they were treated as down for this payment. Present only when there are any."
           }
         }
       },
@@ -6193,8 +6203,8 @@
       },
       "UpdateGatewayScoreRequest": {
         "type": "object",
+        "description": "Every field is also accepted in snake_case (`payment_id`, `attempted_connector`, `error_info`, ...), as `/decide` spells its fields.",
         "required": [
-          "merchantId",
           "paymentId",
           "status"
         ],
@@ -6213,7 +6223,8 @@
         "properties": {
           "merchantId": {
             "type": "string",
-            "example": "merchant_demo"
+            "example": "merchant_demo",
+            "description": "The merchant the outcome is for. Optional for a session or API key, which default to their own merchant."
           },
           "gateway": {
             "type": "string",
@@ -6259,7 +6270,7 @@
               "DECLINED"
             ],
             "example": "CHARGED",
-            "description": "Transaction status. Must be a TxnStatus value - lowercase values such as `success` are rejected."
+            "description": "Transaction status, in any case. Successes (`CHARGED`, `AUTHORIZED`, ...) raise the connector's success rate; failures (`AUTHORIZATION_FAILED`, `AUTHENTICATION_FAILED`, `JUSPAY_DECLINED`, `DECLINED`, `FAILURE`) lower it; payments left `PENDING_VBV` or `STARTED` lower its elimination score, which is how a connector that stops responding is detected as down. Values outside the list, such as `success`, are rejected."
           },
           "gatewayReferenceId": {
             "type": [
@@ -6349,7 +6360,8 @@
         "type": "object",
         "properties": {
           "message": {
-            "type": "string"
+            "type": "string",
+            "description": "`Gateway score updated successfully`, or, when the payment has no stored `/decide` decision (never decided with success-rate routing on, or past its scoring-context TTL), `No /decide decision is stored for payment <payment_id>, so no score was updated`."
           },
           "merchant_id": {
             "type": "string"
@@ -10597,6 +10609,7 @@
       "DecideCard": {
         "type": "object",
         "additionalProperties": false,
+        "description": "Each field may also be sent without its `card_` prefix: `bin`, `extended_bin`, `network`, `type`, `issuer`, `issuing_country`, `subtype`, `discovery`, `switch_provider`.",
         "properties": {
           "card_isin": {
             "type": "string",
@@ -10647,7 +10660,12 @@
         "properties": {
           "algorithm_for": {
             "type": "string",
-            "minLength": 1
+            "enum": [
+              "payment",
+              "payout",
+              "three_ds_authentication"
+            ],
+            "description": "Which of the merchant's active algorithms routes the payment."
           },
           "decision_arm": {
             "type": "string",
@@ -10661,7 +10679,8 @@
           },
           "elimination_enabled": {
             "type": "boolean",
-            "nullable": true
+            "nullable": true,
+            "description": "Routes around connectors that are down: those whose elimination score, lowered by payments left pending, is under the merchant's elimination threshold. Needs an elimination config, and must be sent on every payment whose outcome should count."
           },
           "enable_multi_objective": {
             "type": "boolean",
@@ -10676,7 +10695,8 @@
               "NTW_BASED_ROUTING",
               "NTW_SR_HYBRID_ROUTING",
               null
-            ]
+            ],
+            "description": "Read in any case: `sr_based_routing` is accepted."
           },
           "eligible_connectors": {
             "type": "array",
@@ -10908,7 +10928,9 @@
               "rule_evaluation_failed",
               "rule_output_not_eligible",
               "rule_output_partially_eligible",
-              "success_rate_failed"
+              "success_rate_failed",
+              "success_rate_off",
+              "preferred_connector_not_eligible"
             ]
           },
           "param": {
@@ -10992,6 +11014,7 @@
           "status",
           "approach",
           "scores",
+          "down_connectors",
           "diagnostics"
         ],
         "properties": {
@@ -11013,6 +11036,13 @@
               "$ref": "#/components/schemas/DecideConnectorScore"
             },
             "description": "Every scored connector, best first."
+          },
+          "down_connectors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecideResultConnector"
+            },
+            "description": "Connectors treated as down for this payment: their elimination score is under the merchant's threshold. Empty unless `routing_config.elimination_enabled` is on."
           },
           "diagnostics": {
             "type": "object",

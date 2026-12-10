@@ -98,6 +98,9 @@ The merchant is set by the `x-connected-merchant-id` header, never the body.
 Required: `payment_id`, `amount`, `currency`, `routing_config.algorithm_for` and `routing_config.eligible_connectors`. Other fields may be omitted or null.
 
 - `amount` is an unsigned integer in minor units.
+- `routing_config.algorithm_for` is `payment`, `payout` or `three_ds_authentication`: which of the merchant's active algorithms routes the payment. Any other value is a `400`.
+- `card` fields may also be sent without their `card_` prefix: `bin`, `extended_bin`, `network`, `type`, `issuer`, `issuing_country`, `subtype`, `discovery`, `switch_provider`.
+- `routing_config.ranking_algorithm` is read in any case (`sr_based_routing` or `SR_BASED_ROUTING`).
 - `routing_config.decision_arm` identifies the caller-assigned arm: `control` or `variant`. It is retained in the request audit and does not override Decision Engine's internal experiment assignment. Omit it or send null when unspecified.
 - Country codes are ISO 3166 alpha-2.
 - BINs are strings, so leading zeros are kept.
@@ -167,6 +170,7 @@ Unknown fields are rejected.
       { "connector": "worldpay", "merchant_connector_id": "mca_wp", "score": 0.98 },
       { "connector": "checkout", "merchant_connector_id": "mca_cko", "score": 0.97 }
     ],
+    "down_connectors": [],
     "diagnostics": {
       "head_before_downtime_check": { "connector": "worldpay", "merchant_connector_id": "mca_wp" },
       "reset_approach": "no_reset",
@@ -224,8 +228,45 @@ Codes are `snake_case`; new values may be added.
 
 Each routing layer (`rule`, `success_rate`, `cost`, `volume_steering`, `debit_routing`) has a section, null when the layer did not run. `rule.matched_rule` names the advanced-algorithm rule whose conditions matched (null for other algorithm types and when none matched). `success_rate.diagnostics` is for support and may change.
 
-`warnings` lists problems routed around, such as `rule_input_invalid` with `param` naming the field. Routing problems never fail the call.
+`success_rate.down_connectors` lists the connectors treated as down for this payment (see [Downtime](#downtime)); the order puts them last.
+
+`warnings` lists problems routed around, with `param` naming the request field. Routing problems never fail the call.
+
+| `code` | Meaning |
+| --- | --- |
+| `rule_input_invalid` | A value is not one the routing configuration allows; the rule could not be evaluated. |
+| `rule_evaluation_failed` | The rule could not be evaluated for another reason. |
+| `rule_output_not_eligible` / `rule_output_partially_eligible` | The rule chose connectors outside `eligible_connectors`; they were dropped. |
+| `success_rate_failed` | Success-rate ranking failed; the order is unranked. |
+| `success_rate_off` | Success-rate routing did not run for this payment, so the success-rate option named in `param` (`elimination_enabled`, `enable_multi_objective`, `ranking_algorithm`, `preferred_connectors`) had no effect. |
+| `preferred_connector_not_eligible` | A preferred connector is not one this payment could be routed to, so it was ignored. |
+
+## Success-rate routing
+
+Success-rate routing runs when the merchant's `sr-routing` feature is on and a success-rate config exists. It ranks the connectors the rule chose (or `eligible_connectors` when no rule applies) by their recent success rate, learned from the outcomes you report with [feedback](#feedback). With it off, the rule's order answers and feedback scores nothing.
+
+A connector whose payments start failing moves down as its success rate falls: with a bucket size of 20, ten consecutive failures on the leading connector put the next one first.
+
+### Downtime
+
+A connector that stops responding leaves payments pending rather than failed. To route around it:
+
+1. Create an elimination config for the merchant (its `threshold`, e.g. `0.35`).
+2. Send `routing_config.elimination_enabled: true` on every `/decide`. Feedback only counts toward downtime for payments decided with it on.
+3. Report payments that never complete as `PENDING_VBV` or `STARTED`. Each one lowers the connector's elimination score; declines (`FAILURE`, `DECLINED`, …) lower its success rate instead.
+
+Once a connector's elimination score is under the threshold, `outcome.reason` is `success_rate_downtime`, `success_rate.down_connectors` names it, and it is tried last. Successes raise the score again, and it comes back.
 
 ## Feedback
 
-Report the outcome with `POST /update-gateway-score`, naming the connector as `"connector:merchant_connector_id"`, or `connector` alone without an account.
+Report each attempt's outcome with `POST /update-gateway-score`, naming the connector exactly as `/decide` returned it:
+
+```json
+{
+  "payment_id": "pay_demo",
+  "attempted_connector": { "connector": "checkout", "merchant_connector_id": "mca_cko" },
+  "status": "CHARGED"
+}
+```
+
+The merchant comes from your credential, as on `/decide`. `status` is read in any case; see [Update gateway score](/api-refs/update-gateway-score) for the statuses and what each does. An answer of `No /decide decision is stored for payment …` means nothing was scored: the payment was not decided with success-rate routing on, or its decision has expired.

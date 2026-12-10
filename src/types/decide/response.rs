@@ -8,7 +8,7 @@
 //! so the sections that hold them are snake_case copies. Types that already serialize in
 //! snake_case are reused as they are.
 
-use super::{DecideConnector, InvalidRuleInput};
+use super::{DecideConnector, DecideRoutingConfig, InvalidRuleInput};
 use crate::decider::gatewaydecider::multi_objective::{
     CostModel, CostSource, MultiObjectiveInfo, MultiObjectiveOutcome, PspSummary, RankedPsp,
 };
@@ -377,6 +377,9 @@ pub struct SuccessRateSection {
     pub approach: Option<GatewayDeciderApproach>,
     /// Every scored connector, best first.
     pub scores: Vec<ConnectorScore>,
+    /// The connectors treated as down for this payment: their elimination score is under the
+    /// merchant's threshold. Empty unless `routing_config.elimination_enabled` is on.
+    pub down_connectors: Vec<DecideConnector>,
     pub diagnostics: Option<SuccessRateDiagnostics>,
 }
 
@@ -386,6 +389,7 @@ impl SuccessRateSection {
             status: SuccessRateStatus::Failed,
             approach: None,
             scores: Vec::new(),
+            down_connectors: Vec::new(),
             diagnostics: None,
         }
     }
@@ -687,6 +691,7 @@ impl From<DecidedGateway> for Layers {
             latency,
             multi_objective_info,
             volume_steer_info,
+            down_gateways,
         } = decision;
         let cost: Option<CostSection> = multi_objective_info.map(Into::into);
         let volume_steering: Option<VolumeSteeringSection> = volume_steer_info.map(Into::into);
@@ -710,6 +715,10 @@ impl From<DecidedGateway> for Layers {
                 status: SuccessRateStatus::Applied,
                 approach: Some(routing_approach),
                 scores: scores(gateway_priority_map.as_ref()),
+                down_connectors: down_gateways
+                    .iter()
+                    .map(|identifier| DecideConnector::from_identifier(identifier))
+                    .collect(),
                 diagnostics: Some(SuccessRateDiagnostics {
                     head_before_downtime_check: gateway_before_evaluation
                         .as_deref()
@@ -838,6 +847,58 @@ impl DecideResponse {
             debit_routing: layers.debit_routing,
             warnings,
         }
+    }
+
+    /// Warns about `routing_config` fields the decision could not use: the success-rate options
+    /// when that layer did not run, and preferred connectors it could not choose.
+    pub fn warn_unused_options(&mut self, config: &DecideRoutingConfig) {
+        let preferred = config.preferred_connectors.as_deref().unwrap_or_default();
+        let Some(success_rate) = self.success_rate.as_ref() else {
+            let set = [
+                (
+                    "elimination_enabled",
+                    config.elimination_enabled == Some(true),
+                ),
+                (
+                    "enable_multi_objective",
+                    config.enable_multi_objective == Some(true),
+                ),
+                ("ranking_algorithm", config.ranking_algorithm.is_some()),
+                ("preferred_connectors", !preferred.is_empty()),
+            ];
+            self.warnings.extend(set.into_iter().filter(|(_, set)| *set).map(|(field, _)| {
+                Warning {
+                    code: "success_rate_off",
+                    param: Some(format!("routing_config.{field}")),
+                    message: format!(
+                        "Success-rate routing did not run for this payment, so {field} had no effect. \
+                         It runs when the merchant's sr-routing feature is on."
+                    ),
+                }
+            }));
+            return;
+        };
+        if success_rate.status != SuccessRateStatus::Applied {
+            return;
+        }
+        let candidates: Vec<String> = success_rate
+            .scores
+            .iter()
+            .map(|score| score.connector.identifier())
+            .collect();
+        self.warnings.extend(
+            preferred
+                .iter()
+                .map(DecideConnector::identifier)
+                .filter(|identifier| !candidates.contains(identifier))
+                .map(|identifier| Warning {
+                    code: "preferred_connector_not_eligible",
+                    param: Some("routing_config.preferred_connectors".to_string()),
+                    message: format!(
+                        "{identifier} is not among the connectors this payment could be routed to, so it was ignored."
+                    ),
+                }),
+        );
     }
 }
 
@@ -981,6 +1042,7 @@ mod tests {
                     {"connector": "stripe", "merchant_connector_id": "mca_s", "score": 0.98},
                     {"connector": "adyen", "merchant_connector_id": "mca_a", "score": 0.97}
                 ],
+                "down_connectors": [],
                 "diagnostics": {
                     "head_before_downtime_check": stripe,
                     "reset_approach": "no_reset",
@@ -1241,6 +1303,130 @@ mod tests {
         assert_eq!(actual["outcome"]["reason"], "success_rate_ranked");
         // Equal scores sort by identifier.
         assert_eq!(actual["success_rate"]["scores"][0]["connector"], "adyen");
+        Ok(())
+    }
+
+    fn sr_decision(approach: &str, down: &[&str]) -> Result<DecidedGateway, serde_json::Error> {
+        serde_json::from_value(json!({
+            "decided_gateway": "adyen:mca_a", "fallback_gateways": ["stripe:mca_s"],
+            "gateway_priority_map": {"adyen:mca_a": 0.9, "stripe:mca_s": 0.2},
+            "routing_approach": approach, "reset_approach": "NO_RESET",
+            "is_scheduled_outage": false, "is_dynamic_mga_enabled": false,
+            "is_rust_based_decider": true, "down_gateways": down
+        }))
+    }
+
+    fn routing_config(fields: Value) -> Result<DecideRoutingConfig, serde_json::Error> {
+        let mut config = json!({"algorithm_for": "payment", "eligible_connectors": [
+            {"connector": "stripe", "merchant_connector_id": "mca_s"},
+            {"connector": "adyen", "merchant_connector_id": "mca_a"}]});
+        if let (Some(config), Some(fields)) = (config.as_object_mut(), fields.as_object()) {
+            config.extend(fields.clone());
+        }
+        serde_json::from_value(config)
+    }
+
+    #[test]
+    fn downtime_names_the_connectors_it_routed_around() -> Result<(), Box<dyn std::error::Error>> {
+        let actual = decide(RoutingEvaluation {
+            static_routing: None,
+            static_error: None,
+            success_rate: SuccessRateOutcome::Applied(Box::new(sr_decision(
+                "SR_V3_DOWNTIME_ROUTING",
+                &["stripe:mca_s"],
+            )?)),
+            evaluated_connectors: None,
+        })?;
+        assert_eq!(actual["outcome"]["reason"], "success_rate_downtime");
+        assert_eq!(
+            actual["success_rate"]["down_connectors"],
+            json!([{"connector": "stripe", "merchant_connector_id": "mca_s"}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn options_success_rate_could_not_use_are_warned_about(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let preferred = json!({
+            "elimination_enabled": true,
+            "preferred_connectors": [{"connector": "razorpay", "merchant_connector_id": "mca_r"}]
+        });
+        let warnings = |response: &DecideResponse| -> Vec<(&str, Option<String>)> {
+            response
+                .warnings
+                .iter()
+                .map(|warning| (warning.code, warning.param.clone()))
+                .collect()
+        };
+
+        let mut skipped = DecideResponse::from_evaluation(
+            RoutingEvaluation {
+                static_routing: Some(rule(RuleSelection::Matched, stripe_adyen())),
+                static_error: None,
+                success_rate: SuccessRateOutcome::Skipped,
+                evaluated_connectors: Some(stripe_adyen()),
+            },
+            Vec::new(),
+            "pay_1".to_string(),
+            None,
+        );
+        skipped.warn_unused_options(&routing_config(preferred.clone())?);
+        assert_eq!(
+            warnings(&skipped),
+            vec![
+                (
+                    "success_rate_off",
+                    Some("routing_config.elimination_enabled".to_string())
+                ),
+                (
+                    "success_rate_off",
+                    Some("routing_config.preferred_connectors".to_string())
+                ),
+            ]
+        );
+
+        let mut applied = DecideResponse::from_evaluation(
+            RoutingEvaluation {
+                static_routing: None,
+                static_error: None,
+                success_rate: SuccessRateOutcome::Applied(Box::new(sr_decision(
+                    "SR_SELECTION_V3_ROUTING",
+                    &[],
+                )?)),
+                evaluated_connectors: None,
+            },
+            Vec::new(),
+            "pay_1".to_string(),
+            None,
+        );
+        applied.warn_unused_options(&routing_config(preferred)?);
+        assert_eq!(
+            warnings(&applied),
+            vec![(
+                "preferred_connector_not_eligible",
+                Some("routing_config.preferred_connectors".to_string())
+            )]
+        );
+
+        // A preferred connector the decider could choose, and no SR-only option, warn of nothing.
+        let mut quiet = DecideResponse::from_evaluation(
+            RoutingEvaluation {
+                static_routing: None,
+                static_error: None,
+                success_rate: SuccessRateOutcome::Applied(Box::new(sr_decision(
+                    "SR_SELECTION_V3_ROUTING",
+                    &[],
+                )?)),
+                evaluated_connectors: None,
+            },
+            Vec::new(),
+            "pay_1".to_string(),
+            None,
+        );
+        quiet.warn_unused_options(&routing_config(json!({"preferred_connectors": [
+            {"connector": "stripe", "merchant_connector_id": "mca_s"}]}))?);
+        assert!(quiet.warnings.is_empty());
         Ok(())
     }
 }

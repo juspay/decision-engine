@@ -429,6 +429,8 @@ export interface DecideSuccessRateSection {
   status: 'applied' | 'failed'
   approach: string | null
   scores: DecideConnectorScore[]
+  /** Connectors treated as down for this payment (elimination score under the threshold). */
+  down_connectors: DecideConnector[]
   diagnostics: Record<string, unknown> | null
 }
 

@@ -229,6 +229,7 @@ pub fn txn_failure_states() -> Vec<TxnStatus> {
         TxnStatus::AuthorizationFailed,
         TxnStatus::JuspayDeclined,
         TxnStatus::Failure,
+        TxnStatus::Declined,
     ]
 }
 

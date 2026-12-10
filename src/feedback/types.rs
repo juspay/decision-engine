@@ -223,8 +223,13 @@ pub use gsm::{GsmErrorInfo, GsmInfo};
 #[derive(Debug, Serialize, Deserialize, Clone, crate::auth::MerchantScoped)]
 #[serde(rename_all = "camelCase", try_from = "UpdateScoreRequest")]
 pub struct UpdateScorePayload {
-    #[merchant]
+    /// The merchant the update is for: the body's `merchantId`, or the caller's own merchant when
+    /// the body names none (set by the handler).
     pub merchant_id: String,
+    /// The merchant the body names, which the caller must be allowed to act on.
+    #[merchant]
+    #[serde(skip)]
+    pub named_merchant: Option<String>,
     /// The connector the outcome is for, as the decider scores it: `name:merchant_connector_id`,
     /// or the bare name for a connector without an account. Sent as `gateway`, or derived from
     /// `attemptedConnector`.
@@ -250,20 +255,39 @@ pub struct UpdateScorePayload {
 }
 
 /// The `/update-gateway-score` body as sent: `gateway` may be left out when `attemptedConnector`
-/// names the connector.
+/// names the connector, and `merchantId` when the caller's credential names the merchant. Each
+/// field is also read in snake_case, as `/decide` spells its fields, and `status` in any case.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateScoreRequest {
-    merchant_id: String,
+    #[serde(default, alias = "merchant_id")]
+    merchant_id: Option<String>,
     gateway: Option<String>,
+    #[serde(alias = "attempted_connector")]
     attempted_connector: Option<crate::types::decide::DecideConnector>,
+    #[serde(alias = "gateway_reference_id")]
     gateway_reference_id: Option<String>,
+    #[serde(deserialize_with = "txn_status_any_case")]
     status: TxnStatus,
+    #[serde(alias = "payment_id")]
     payment_id: String,
+    #[serde(alias = "enforce_dynamic_routing_failure")]
     enforce_dynamic_routing_failure: Option<bool>,
+    #[serde(alias = "txn_latency")]
     txn_latency: Option<TransactionLatency>,
+    #[serde(alias = "error_info")]
     error_info: Option<crate::gsm::GsmErrorInfo>,
+    #[serde(alias = "is_smart_retry")]
     is_smart_retry: Option<bool>,
+}
+
+fn txn_status_any_case<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TxnStatus, D::Error> {
+    let status = String::deserialize(deserializer)?.to_ascii_uppercase();
+    TxnStatus::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(
+        status,
+    ))
 }
 
 impl TryFrom<UpdateScoreRequest> for UpdateScorePayload {
@@ -290,7 +314,8 @@ impl TryFrom<UpdateScoreRequest> for UpdateScorePayload {
             (None, None) => return Err("missing field `gateway`".to_string()),
         };
         Ok(Self {
-            merchant_id,
+            merchant_id: merchant_id.clone().unwrap_or_default(),
+            named_merchant: merchant_id,
             gateway,
             attempted_connector,
             gateway_reference_id,
@@ -671,6 +696,38 @@ mod tests {
                 { "connector": "worldpay", "merchant_connector_id": "mca_wp" },
                 { "connector": "adyen", "merchant_connector_id": null },
             ])
+        );
+    }
+
+    // The `/decide` spelling of each field reads the same update as the camelCase one.
+    #[test]
+    fn an_update_reads_snake_case_without_a_merchant_and_any_status_case() {
+        let camel: UpdateScorePayload = serde_json::from_value(serde_json::json!({
+            "merchantId": "m", "paymentId": "p", "status": "CHARGED",
+            "attemptedConnector": {"connector": "stripe", "merchant_connector_id": "mca_s"},
+            "gatewayReferenceId": "ref", "txnLatency": {"gatewayLatency": 12.0},
+            "errorInfo": {"flow": "authorize", "subFlow": "sale", "errorCode": "05"},
+            "isSmartRetry": true
+        }))
+        .expect("a camelCase update");
+        let snake: UpdateScorePayload = serde_json::from_value(serde_json::json!({
+            "payment_id": "p", "status": "charged",
+            "attempted_connector": {"connector": "stripe", "merchant_connector_id": "mca_s"},
+            "gateway_reference_id": "ref", "txn_latency": {"gateway_latency": 12.0},
+            "error_info": {"flow": "authorize", "sub_flow": "sale", "error_code": "05"},
+            "is_smart_retry": true
+        }))
+        .expect("a snake_case update");
+        assert_eq!(camel.named_merchant.as_deref(), Some("m"));
+        // The handler sets the caller's own merchant when the body names none.
+        assert_eq!(snake.named_merchant, None);
+        assert_eq!(
+            serde_json::to_value(UpdateScorePayload {
+                merchant_id: "m".to_string(),
+                ..snake
+            })
+            .expect("serializes"),
+            serde_json::to_value(camel).expect("serializes")
         );
     }
 }

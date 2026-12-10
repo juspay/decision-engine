@@ -727,6 +727,6 @@ pub enum ChargeName {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransactionLatency {
-    #[serde(rename = "gatewayLatency")]
+    #[serde(rename = "gatewayLatency", alias = "gateway_latency")]
     pub gateway_latency: Option<f64>,
 }

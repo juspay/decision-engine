@@ -172,6 +172,7 @@ function expectFieldMapParity(decide: DecideResponse, hybrid: any) {
       connector_mga_id_map: legacy.gateway_mga_id_map,
       rust_based_decider: legacy.is_rust_based_decider,
     })
+    expect(decide.success_rate!.down_connectors.map(identifierOf)).toEqual(legacy.down_gateways ?? [])
     expect(Boolean(decide.volume_steering)).toBe(Boolean(legacy.volume_steer_info))
     expect(Boolean(decide.debit_routing)).toBe(Boolean(legacy.debit_routing_output))
   } else if (sr?.status === 'fallback') {

@@ -1,6 +1,6 @@
 use crate::decider::gatewaydecider::types::{DomainDeciderRequestForApiCallV2, RankingAlgorithm};
 use crate::euclid::ast::{ConnectorInfo, MetadataValue, ValueType};
-use crate::euclid::types::{KeyDataType, RoutingRequest, TomlConfig};
+use crate::euclid::types::{AlgorithmType, KeyDataType, RoutingRequest, TomlConfig};
 use crate::types::hybrid_routing::HybridRoutingRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -58,14 +58,23 @@ pub struct DecideRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecideCard {
+    #[serde(alias = "bin")]
     pub card_isin: Option<String>,
+    #[serde(alias = "extended_bin")]
     pub card_extended_bin: Option<String>,
+    #[serde(alias = "network")]
     pub card_network: Option<String>,
+    #[serde(alias = "type")]
     pub card_type: Option<String>,
+    #[serde(alias = "issuer")]
     pub card_issuer: Option<String>,
+    #[serde(alias = "issuing_country")]
     pub card_issuing_country_code: Option<String>,
+    #[serde(alias = "subtype")]
     pub card_subtype: Option<String>,
+    #[serde(alias = "discovery")]
     pub card_discovery: Option<String>,
+    #[serde(alias = "switch_provider")]
     pub card_switch_provider: Option<String>,
 }
 
@@ -79,9 +88,23 @@ pub struct DecideRoutingConfig {
     pub decision_arm: Option<DecisionArm>,
     pub elimination_enabled: Option<bool>,
     pub enable_multi_objective: Option<bool>,
+    /// In any case: `sr_based_routing` and `SR_BASED_ROUTING` are the same.
+    #[serde(default, deserialize_with = "ranking_algorithm_any_case")]
     pub ranking_algorithm: Option<RankingAlgorithm>,
     pub eligible_connectors: Vec<DecideConnector>,
     pub preferred_connectors: Option<Vec<DecideConnector>>,
+}
+
+fn ranking_algorithm_any_case<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RankingAlgorithm>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|name| {
+            RankingAlgorithm::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(
+                name.to_ascii_uppercase(),
+            ))
+        })
+        .transpose()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +328,18 @@ impl DecideRequest {
             if value.trim().is_empty() {
                 return Err(format!("{name} must not be empty"));
             }
+        }
+        // A misspelt type would find no active algorithm and route by the candidates alone.
+        if !matches!(
+            self.routing_config.algorithm_for.parse(),
+            Ok(AlgorithmType::Payment
+                | AlgorithmType::Payout
+                | AlgorithmType::ThreeDsAuthentication)
+        ) {
+            return Err(
+                "routing_config.algorithm_for must be one of payment, payout, three_ds_authentication"
+                    .to_string(),
+            );
         }
         for connector in self
             .routing_config
@@ -750,6 +785,56 @@ mod tests {
         let mut blank = flat;
         blank.routing_config.eligible_connectors[0].merchant_connector_id = Some(" ".into());
         assert!(blank.to_hybrid_request(&config()?).is_err());
+        Ok(())
+    }
+    #[test]
+    fn decide_reads_short_card_names_as_the_full_ones() -> Result<(), Box<dyn std::error::Error>> {
+        let full = serde_json::to_value(request()?.to_hybrid_request(&config()?)?)?;
+        let mut body = serde_json::to_value(request()?)?;
+        body["card"] = json!({
+            "bin": "001234", "extended_bin": "00123456", "network": "Visa",
+            "type": "credit", "issuing_country": "US"
+        });
+        let short = serde_json::to_value(parse("pro_demo", body)?.to_hybrid_request(&config()?)?)?;
+        assert_eq!(short, full);
+        Ok(())
+    }
+
+    #[test]
+    fn decide_reads_the_ranking_algorithm_in_any_case() -> Result<(), Box<dyn std::error::Error>> {
+        let baseline = serde_json::to_value(request()?)?;
+        for name in ["SR_BASED_ROUTING", "sr_based_routing", "Sr_Based_Routing"] {
+            let mut body = baseline.clone();
+            body["routing_config"]["ranking_algorithm"] = json!(name);
+            assert_eq!(
+                parse("pro_demo", body)?.routing_config.ranking_algorithm,
+                Some(RankingAlgorithm::SrBasedRouting)
+            );
+        }
+        let mut unknown = baseline;
+        unknown["routing_config"]["ranking_algorithm"] = json!("fastest");
+        assert!(parse("pro_demo", unknown).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decide_accepts_only_routable_algorithm_types() -> Result<(), Box<dyn std::error::Error>> {
+        for (algorithm_for, accepted) in [
+            ("payment", true),
+            ("payout", true),
+            ("three_ds_authentication", true),
+            ("volume_commitment", false),
+            ("payments", false),
+            ("Payment", false),
+        ] {
+            let mut request = request()?;
+            request.routing_config.algorithm_for = algorithm_for.to_string();
+            assert_eq!(
+                request.to_hybrid_request(&config()?).is_ok(),
+                accepted,
+                "{algorithm_for}"
+            );
+        }
         Ok(())
     }
 }

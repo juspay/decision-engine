@@ -110,6 +110,15 @@ pub fn set_metric_log_data(decider_flow: &mut DeciderFlow<'_>, log_data: SRMetri
     decider_flow.writer.srMetricLogData = log_data;
 }
 
+/// Records gateways as down for this payment, each once.
+fn mark_down<'a>(decider_flow: &mut DeciderFlow<'_>, gateways: impl Iterator<Item = &'a String>) {
+    for gateway in gateways {
+        if !decider_flow.writer.down_gateways.contains(gateway) {
+            decider_flow.writer.down_gateways.push(gateway.clone());
+        }
+    }
+}
+
 pub fn reset_metric_log_data(decider_flow: &mut DeciderFlow<'_>) {
     decider_flow.writer.srMetricLogData = SRMetricLogData {
         gatewayAfterEvaluation: None,
@@ -1673,6 +1682,12 @@ pub async fn update_gateway_score_based_on_global_success_rate(
                     "filtered_gateway_success_rate_inputs{:?}",
                     filtered_gateway_success_rate_inputs
                 );
+                mark_down(
+                    decider_flow,
+                    filtered_gateway_success_rate_inputs
+                        .iter()
+                        .map(|input| &input.gateway),
+                );
 
                 reset_metric_log_data(decider_flow);
                 let init_metric_log_data = decider_flow.writer.srMetricLogData.clone();
@@ -2592,6 +2607,12 @@ pub async fn update_gateway_score_based_on_success_rate(
                                 .unwrap_or(false)
                         })
                         .collect();
+                mark_down(
+                    decider_flow,
+                    filtered_gateway_success_rate_inputs
+                        .iter()
+                        .map(|input| &input.gateway),
+                );
 
                 reset_metric_log_data(decider_flow);
                 let init_metric_log_data = decider_flow.writer.srMetricLogData.clone();

@@ -475,6 +475,8 @@ pub struct DeciderState {
     pub multi_objective_info: Option<super::multi_objective::MultiObjectiveInfo>,
     /// Why the volume-commitment nudge did or did not move this payment.
     pub volume_steer_info: Option<super::volume_commitment::VolumeSteerInfo>,
+    /// The candidates whose elimination score fell under the threshold for this payment.
+    pub down_gateways: Vec<String>,
 }
 
 pub fn initial_decider_state(date_created: String) -> DeciderState {
@@ -521,6 +523,7 @@ pub fn initial_decider_state(date_created: String) -> DeciderState {
         gateway_reference_id: None,
         multi_objective_info: None,
         volume_steer_info: None,
+        down_gateways: vec![],
         gateway_scoring_data: GatewayScoringData {
             merchantId: String::new(),
             instrument: PaymentInstrument::default(),
@@ -1667,6 +1670,10 @@ pub struct DecidedGateway {
     pub latency: Option<u64>,
     pub multi_objective_info: Option<super::multi_objective::MultiObjectiveInfo>,
     pub volume_steer_info: Option<super::volume_commitment::VolumeSteerInfo>,
+    /// The candidates whose elimination score is under the threshold, so the decider treated
+    /// them as down for this payment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub down_gateways: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Clone, Deserialize)]

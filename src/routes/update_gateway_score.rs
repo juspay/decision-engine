@@ -114,8 +114,13 @@ pub async fn update_gateway_score(
         "Incoming request headers"
     );
     let update_score_request = match request {
-        Ok(ScopedJson { payload, body, .. }) => {
+        Ok(ScopedJson {
+            mut payload,
+            body,
+            merchant,
+        }) => {
             crate::logger::debug!(tag = "UpdateGatewayScore", "Body: {:?}", body);
+            payload.merchant_id = merchant.as_str().to_string();
             Ok(payload)
         }
         Err(ScopedJsonRejection::Parse { body, error }) => {
@@ -174,18 +179,12 @@ pub async fn update_gateway_score(
                 )
             }
             .emit();
-            // The payment's scoring context, read once when a step before the response needs it and
-            // handed to the score update, so every step works from the same decision.
-            let mut context = match payload.attempted_connector {
-                Some(_) => Some(load_scoring_context(&merchant_id, &payment_id).await),
-                None => None,
-            };
+            // The payment's scoring context, read once before responding and handed to the score
+            // update, so every step works from the same decision and the answer can say when there
+            // is none to score against.
+            let context = load_scoring_context(&merchant_id, &payment_id).await;
             // An update naming its attemptedConnector is only scored for a connector /decide offered.
-            let checked = match context.as_ref() {
-                Some(read) => crate::feedback::attempted_connector::check(&payload, read),
-                None => Ok(()),
-            };
-            if let Err(refusal) = checked {
+            if let Err(refusal) = crate::feedback::attempted_connector::check(&payload, &context) {
                 let error_response = refusal.into_error_response(&payload);
                 crate::analytics::DomainAnalyticsEvent {
                     merchant_id: Some(merchant_id.clone()),
@@ -220,12 +219,7 @@ pub async fn update_gateway_score(
             // A retryable failure gets the connectors to retry on, so the caller need not ask again.
             let gsm_info = match rule {
                 Some(rule) if rule.decision == crate::gsm::GsmDecision::Retry.to_string() => {
-                    let read = match context.take() {
-                        Some(read) => read,
-                        None => load_scoring_context(&merchant_id, &payment_id).await,
-                    };
-                    let retry_connectors = RetryConnectors::new(&payload).find(&read).await;
-                    context = Some(read);
+                    let retry_connectors = RetryConnectors::new(&payload).find(&context).await;
                     Some(UpdateScoreGsmInfo {
                         rule,
                         retry_connectors: Some(retry_connectors),
@@ -247,8 +241,18 @@ pub async fn update_gateway_score(
             }
 
             let analytics_gsm_info = gsm_info.clone();
+            let no_decision = matches!(
+                context.context,
+                crate::feedback::gateway_scoring_service::ScoringContext::Absent
+            );
             let response = UpdateScoreResponse {
-                message: "Gateway score updated successfully".to_string(),
+                message: if no_decision {
+                    format!(
+                        "No /decide decision is stored for payment {payment_id}, so no score was updated"
+                    )
+                } else {
+                    "Gateway score updated successfully".to_string()
+                },
                 merchant_id: merchant_id.clone(),
                 gateway: gateway.clone(),
                 payment_id: payment_id.clone(),
@@ -265,7 +269,7 @@ pub async fn update_gateway_score(
                     .trim_matches('"')
                     .to_string();
 
-                match check_and_update_gateway_score_(payload.clone(), context).await {
+                match check_and_update_gateway_score_(payload.clone(), Some(context)).await {
                     Ok(outcome) => {
                         // A payment without a scoring context had no score to update.
                         if outcome != SCORE_UPDATE_SKIPPED {

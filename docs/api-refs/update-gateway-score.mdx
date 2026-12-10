@@ -39,10 +39,42 @@ curl --location "$BASE_URL/update-gateway-score" \
 ```
 
 A connector the payment's stored decision did not offer is refused with `422` `CONNECTOR_NOT_OFFERED`.
-A payment without a stored decision is answered as a `gateway` update would be.
+
+Every field is also accepted in snake_case, as `/decide` spells its fields, and `merchantId` may be
+left out when the credential is a session or API key, which act on their own merchant:
+
+```bash
+curl --location "$BASE_URL/update-gateway-score" \
+  --header "$AUTH_HEADER" \
+  --header "Content-Type: application/json" \
+  --data '{
+    "payment_id": "sr_001",
+    "attempted_connector": { "connector": "stripe", "merchant_connector_id": "mca_stripe" },
+    "status": "charged"
+  }'
+```
+
+## Status
+
+`status` is read in any case.
+
+| Status | Effect |
+| --- | --- |
+| `CHARGED`, `AUTHORIZED`, and the other completed states | Raises the connector's success rate. |
+| `AUTHORIZATION_FAILED`, `AUTHENTICATION_FAILED`, `JUSPAY_DECLINED`, `DECLINED`, `FAILURE` | Lowers its success rate. |
+| `PENDING_VBV`, `STARTED` | Lowers its elimination score, for payments decided with `elimination_enabled`. Enough of them mark the connector down. |
 
 ## Response
 
-```text
-Success
+```json
+{
+  "message": "Gateway score updated successfully",
+  "merchant_id": "merchant_demo",
+  "gateway": "stripe:mca_stripe",
+  "payment_id": "sr_001"
+}
 ```
+
+When the payment has no stored decision (it was not decided with success-rate routing on, or its
+decision has expired), nothing is scored and `message` says so:
+`No /decide decision is stored for payment sr_001, so no score was updated`.
