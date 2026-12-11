@@ -15,10 +15,12 @@ spec:
       app.kubernetes.io/component: {{ .Values.decisionEngine.metadata.labels.component }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
+        # These values reach the pod through a Secret, so a change to them alone would not roll the pod
+        checksum/secret-values: {{ list .Values.decisionEngine.secrets.adminSecret .Values.decisionEngine.secrets.jwtSecret .Values.decisionEngine.hyperswitchService.apiKey | toJson | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
       labels:
         {{- include "decision-engine.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: {{ .Values.decisionEngine.metadata.labels.component }}
@@ -39,7 +41,7 @@ spec:
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
-          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.postgresqlHost" . }} 5432; do echo waiting for postgresql; sleep 2; done;']
+          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.postgresqlHost" . }} {{ .Values.postgresql.port }}; do echo waiting for postgresql; sleep 2; done;']
         {{- end }}
         {{- if .Values.decisionEngine.useRedis }}
         - name: wait-for-redis
@@ -47,21 +49,23 @@ spec:
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
-          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.redisHost" . }} 6379; do echo waiting for redis; sleep 2; done;']
+          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.redisHost" . }} {{ .Values.redis.port }}; do echo waiting for redis; sleep 2; done;']
         {{- end }}
+        {{- if .Values.groovyRunner.enabled }}
         - name: wait-for-groovy-runner
           image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
           command: ['sh', '-c', 'until nc -z {{ include "decision-engine.groovyRunnerName" . }} {{ .Values.groovyRunner.service.port }}; do echo waiting for groovy-runner; sleep 2; done;']
+        {{- end }}
         {{- if .Values.decisionEngine.useMySQL }}
         - name: wait-for-mysql
           image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
-          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.mysqlHost" . }} 3306; do echo waiting for mysql; sleep 2; done;']
+          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.mysqlHost" . }} {{ .Values.mysql.port }}; do echo waiting for mysql; sleep 2; done;']
         {{- end }}
       {{- end }}
       containers:
@@ -76,30 +80,21 @@ spec:
               containerPort: {{ .targetPort }}
               protocol: {{ .protocol | default "TCP" }}
             {{- end }}
+          # The ConfigMap carries the full upstream config for this appVersion. Only the values that
+          # differ per deployment are overridden here, through DECISION_ENGINE__<section>__<key>
+          # (src/config.rs: prefix DECISION_ENGINE, separator __).
+          # A name also set in extraEnvVars is left to extraEnvVars so it is never listed twice
           env:
-            - name: GROOVY_RUNNER_HOST
-              value: "{{ include "decision-engine.groovyRunnerName" . }}:{{ .Values.groovyRunner.service.port }}"
-            {{- if .Values.groovyRunner.enabled }}
-            {{- include "decision-engine.groovyRunnerAuthTokenEnv" . | nindent 12 }}
-            {{- end }}
-            - name: DECISION_ENGINE__SERVER__ALLOW_PLACEHOLDER_SECRETS
-              value: {{ .Values.decisionEngine.server.allowPlaceholderSecrets | toString | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__ENABLED
-              value: {{ ternary "true" "false" .Values.analytics.enabled | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__KAFKA__BROKERS
-              value: {{ .Values.analytics.kafka.brokers | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__KAFKA__API_TOPIC
-              value: {{ .Values.analytics.kafka.apiTopic | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__KAFKA__DOMAIN_TOPIC
-              value: {{ .Values.analytics.kafka.domainTopic | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__URL
-              value: {{ printf "http://%s:%v" .Values.analytics.clickhouse.host .Values.analytics.clickhouse.httpPort | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__DATABASE
-              value: {{ .Values.analytics.clickhouse.database | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__USER
-              value: {{ .Values.analytics.clickhouse.user | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__PASSWORD
-              value: {{ .Values.analytics.clickhouse.password | quote }}
+          {{- $extraEnv := .Values.extraEnvVars | default dict }}
+          {{- $chartEnv := include "decision-engine.env" . | fromYamlArray }}
+          {{- if and $chartEnv (hasKey (first $chartEnv) "Error") }}
+          {{- fail (printf "decision-engine.env does not render a valid YAML list: %v" (first $chartEnv).Error) }}
+          {{- end }}
+          {{- range $e := $chartEnv }}
+          {{- if not (hasKey $extraEnv $e.name) }}
+            - {{ toYaml $e | nindent 14 | trim }}
+          {{- end }}
+          {{- end }}
           {{- range $name, $value := .Values.extraEnvVars }}
             - name: {{ $name }}
             {{- if and (kindIs "map" $value) $value.valueFrom }}
