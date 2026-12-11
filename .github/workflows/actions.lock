@@ -34,6 +34,7 @@ workflows:
         - 'docker/setup-qemu-action@v3.7.0'
     '.github/workflows/nightly-build.yml':
         - 'actions/checkout@v4.4.0'
+        - 'azure/setup-helm@v4.3.1'
         - 'docker/build-push-action@v5.4.0'
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
