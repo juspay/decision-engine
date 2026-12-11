@@ -3,7 +3,6 @@ use std::pin::Pin;
 
 use error_stack::Result;
 use error_stack::ResultExt;
-use fred::prelude::RedisKey;
 use fred::types::SetOptions;
 use fred::{
     clients::Transaction,
@@ -11,7 +10,7 @@ use fred::{
         HashesInterface, HyperloglogInterface, KeysInterface, ListInterface, SetsInterface,
         TransactionInterface,
     },
-    types::{Expiration, FromRedis, MultipleValues},
+    types::{Expiration, FromRedis},
 };
 use redis_interface::{errors, types::DelReply, RedisConnectionPool, RedisConnectionWithContext};
 use std::fmt::Debug;
@@ -544,14 +543,6 @@ impl RedisConnectionWrapper {
             .map(Some)
     }
 
-    pub async fn get_list_length(&self, key: &str) -> Result<usize, errors::RedisError> {
-        self.conn
-            .pool
-            .llen(key)
-            .await
-            .change_context(errors::RedisError::GetListLengthFailed)
-    }
-
     pub async fn get_list_range(
         &self,
         key: &str,
@@ -563,34 +554,6 @@ impl RedisConnectionWrapper {
             .lrange(key, start, stop)
             .await
             .change_context(errors::RedisError::GetListLengthFailed)
-    }
-
-    pub async fn append_to_list_start<V>(
-        &self,
-        key: &RedisKey,
-        elements: V,
-    ) -> Result<(), errors::RedisError>
-    where
-        V: TryInto<MultipleValues> + Debug + Send,
-        V::Error: Into<fred::error::RedisError> + Send,
-    {
-        self.conn
-            .pool
-            .lpush(key, elements)
-            .await
-            .change_context(errors::RedisError::AppendElementsToListFailed)
-    }
-
-    pub async fn remove_from_list_end(
-        &self,
-        key: &str,
-        count: Option<usize>,
-    ) -> Result<Vec<String>, errors::RedisError> {
-        self.conn
-            .pool
-            .rpop(key, count)
-            .await
-            .change_context(errors::RedisError::PopListElementsFailed)
     }
 
     pub async fn delete_key(&self, key: &str) -> Result<DelReply, errors::RedisError> {
@@ -647,23 +610,6 @@ impl RedisConnectionWrapper {
         self.conn
             .pool
             .incr(key)
-            .await
-            .change_context(errors::RedisError::IncrementHashFieldFailed)
-    }
-
-    /// `INCRBYFLOAT` — atomically add `delta` and return the resulting total.
-    ///
-    /// The returned total is what makes this usable as a shared cap: subtracting `delta` from it
-    /// gives the value the caller would have observed had it held a lock, so concurrent callers
-    /// each see a distinct "before" and only one can be the one that crossed the line.
-    pub async fn increment_key_by_float(
-        &self,
-        key: &str,
-        delta: f64,
-    ) -> Result<f64, errors::RedisError> {
-        self.conn
-            .pool
-            .incr_by_float(key, delta)
             .await
             .change_context(errors::RedisError::IncrementHashFieldFailed)
     }
@@ -950,41 +896,6 @@ impl RedisConnectionWrapper {
     }
 
     // Redis Hash Operations
-    /// `HSET key field value`, then refresh the key's TTL. The TTL covers the whole hash, so every
-    /// write extends the lifetime of all its fields.
-    pub async fn hset_with_ttl(
-        &self,
-        key: &str,
-        field: &str,
-        value: String,
-        ttl: i64,
-    ) -> Result<(), errors::RedisError> {
-        let _: i64 = self
-            .conn
-            .pool
-            .hset(key, (field, value))
-            .await
-            .change_context(errors::RedisError::SetHashFailed)?;
-        if let Err(e) = self.expire_key(key, ttl).await {
-            // A hash left without a TTL would never expire, so it is removed instead.
-            let _ = self.delete_key(key).await;
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    /// `HGETALL` as raw field → string value pairs; empty when the key does not exist.
-    pub async fn hgetall_strings(
-        &self,
-        key: &str,
-    ) -> Result<std::collections::HashMap<String, String>, errors::RedisError> {
-        self.conn
-            .pool
-            .hgetall(key)
-            .await
-            .change_context(errors::RedisError::GetFailed)
-    }
-
     pub async fn hget<T>(
         &self,
         key: &str,

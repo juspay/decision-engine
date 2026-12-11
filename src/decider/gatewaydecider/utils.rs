@@ -55,7 +55,6 @@ use crate::types::order as ETO;
 use crate::types::txn_details::types as ETTD;
 use crate::types::txn_offer as ETTO;
 // use juspay::extra::parsing as P;
-use crate::error::StorageError;
 use crate::redis::cache as RService;
 use crate::types::gateway_card_info::ValidationType;
 use crate::types::gateway_routing_input::{GatewayScore, GatewaySuccessRateBasedRoutingInput};
@@ -326,10 +325,6 @@ pub fn set_is_sr_v3_metric_enabled(decider_flow: &mut DeciderFlow<'_>, is_enable
     decider_flow.writer.isSrV3MetricEnabled = is_enabled;
 }
 
-pub fn set_is_primary_gateway(decider_flow: &mut DeciderFlow<'_>, is_enabled: bool) {
-    decider_flow.writer.isPrimaryGateway = Some(is_enabled);
-}
-
 pub fn set_is_experiment_tag(decider_flow: &mut DeciderFlow<'_>, exp_tag: Option<String>) {
     decider_flow.writer.experiment_tag = exp_tag;
 }
@@ -351,16 +346,8 @@ pub fn set_mgas(
     decider_flow.writer.mgas = Some(mgas);
 }
 
-pub fn get_routing_dimension(decider_flow: &DeciderFlow<'_>) -> Option<String> {
-    decider_flow.writer.routing_dimension.clone()
-}
-
 pub fn set_routing_dimension(decider_flow: &mut DeciderFlow<'_>, dim: String) {
     decider_flow.writer.routing_dimension = Some(dim);
-}
-
-pub fn get_routing_dimension_level(decider_flow: &DeciderFlow<'_>) -> Option<String> {
-    decider_flow.writer.routing_dimension_level.clone()
 }
 
 pub fn set_routing_dimension_level(decider_flow: &mut DeciderFlow<'_>, val: String) {
@@ -447,12 +434,6 @@ pub fn is_txn_type_enabled(
     supported_txn_type
         .and_then(|s| get_value::<Vec<String>>(payment_method_type, s))
         .is_none_or(|types| types.contains(&txn_type.to_string()))
-}
-pub fn get_value_from_text(key: &str, t: &Value) -> Option<Value> {
-    match t {
-        Value::Object(map) => map.get(key).cloned(),
-        _ => None,
-    }
 }
 
 fn decode_metadata(text: &str) -> HashMap<String, String> {
@@ -1343,15 +1324,6 @@ pub fn get_juspay_bank_code_from_internal_metadata(txn_detail: &ETTD::TxnDetail)
     })
 }
 
-pub fn get_ref_id_value(
-    maybe_ref_id: Option<ETM::merchant_gateway_account::MgaReferenceId>,
-) -> String {
-    match maybe_ref_id {
-        Some(value) => value.mga_reference_id,
-        _ => String::new(),
-    }
-}
-
 pub async fn get_common_gateway_ref_id(
     decider_flow: &mut DeciderFlow<'_>,
 ) -> (bool, Option<String>) {
@@ -1439,21 +1411,6 @@ pub fn decode_and_log_error(
             None
         }
     }
-}
-
-pub fn compute_block_weights(
-    weight_arr: &[(f64, i32)],
-    num_blocks: i32,
-    prev_block_weight: f64,
-) -> f64 {
-    find_weight_and_index(weight_arr, num_blocks) * prev_block_weight
-}
-
-pub fn find_weight_and_index(weight_arr: &[(f64, i32)], i: i32) -> f64 {
-    weight_arr
-        .iter()
-        .find(|&&(_, t)| t == 0 || t < i)
-        .map_or(1.0, |&(score, _)| score)
 }
 
 pub fn get_date_in_format(date_text: &str, format_text: &str) -> Result<String, String> {
@@ -1782,86 +1739,6 @@ pub fn get_payment_method(
         source_object
     } else {
         pm
-    }
-}
-
-pub async fn delete_score_key_if_bucket_size_changes(
-    decider_flow: &mut DeciderFlow<'_>,
-    merchant_bucket_size: i32,
-    sr_gateway_redis_key_map: GatewayRedisKeyMap,
-) {
-    for gateway_redis_key in (sr_gateway_redis_key_map).into_iter() {
-        // Check if the bucket size has changed
-        match check_if_bucket_size_changed(
-            decider_flow,
-            merchant_bucket_size,
-            gateway_redis_key.clone(),
-        )
-        .await
-        {
-            true => {
-                // If bucket size changed, delete the score key
-                let (_, sr_redis_key) = gateway_redis_key.clone();
-                match get_tenant_app_state()
-                    .await
-                    .redis_conn
-                    .commands()
-                    .delete_key(&[sr_redis_key, "}score".to_string()].concat().into())
-                    .await
-                {
-                    Ok(_res) => (),
-                    Err(err) => {
-                        logger::error!(
-                            action = "deleteScoreKeyIfBucketSizeChanges",
-                            tag = "deleteScoreKeyIfBucketSizeChanges",
-                            "Error while deleting score key in redis: {}",
-                            err
-                        );
-                    }
-                }
-            }
-            _ => (), // Skip if bucket size hasn't changed or there's an error
-        }
-    }
-}
-
-pub fn intercalate<S: AsRef<str>>(separator: &str, strings: &[S]) -> String {
-    strings
-        .iter()
-        .map(|s| s.as_ref())
-        .collect::<Vec<&str>>()
-        .join(separator)
-}
-
-// Function to check if the bucket size has changed for a specific gateway
-pub async fn check_if_bucket_size_changed(
-    _decider_flow: &mut DeciderFlow<'_>,
-    merchant_bucket_size: i32,
-    gateway_redis_key: (String, String),
-) -> bool {
-    let (_, sr_redis_key) = gateway_redis_key;
-
-    // Construct the queue key
-    let queue_key = intercalate("", &[sr_redis_key, "}queue".to_string()]);
-
-    // Check the length of the queue in Redis
-    match get_tenant_app_state()
-        .await
-        .redis_conn
-        .commands()
-        .get_list_length(&queue_key.into())
-        .await
-    {
-        Ok(redis_bucket_size) => redis_bucket_size != merchant_bucket_size as usize,
-        Err(err) => {
-            logger::error!(
-                action = "checkIfBucketSizeChanged",
-                tag = "checkIfBucketSizeChanged",
-                "Error while getting queue size in redis - returning True: {}",
-                err
-            );
-            true
-        }
     }
 }
 
@@ -2966,56 +2843,6 @@ pub fn get_reset_score(min_threshold: f64, penalty_factor: f64, max_allowed_fail
     let denominator = reduction_factor.powf(power);
     let result = min_threshold / denominator;
     result.min(1.0)
-}
-
-pub async fn writeToCacheWithTTL(
-    key: String,
-    cached_gateway_score: GatewayScore,
-    ttl: i64,
-    redis_compression_config: Option<RedisCompressionConfigCombined>,
-) -> Result<i32, StorageError> {
-    //from CachedGatewayScore convert encoded_score to a encoded json that can be used as a value for redis sextx
-    let encoded_score =
-        serde_json::to_string(&cached_gateway_score).unwrap_or_else(|_| "".to_string());
-
-    let primary_write = addToCacheWithExpiry(
-        "kv_redis".to_string(),
-        key.clone(),
-        encoded_score,
-        ttl,
-        redis_compression_config,
-    )
-    .await;
-
-    match primary_write {
-        Ok(_) => Ok(0),
-        Err(err) => Err(err),
-    }
-}
-
-// Original Haskell function: addToCacheWithExpiry
-pub async fn addToCacheWithExpiry(
-    _redis_name: String,
-    key: String,
-    value: String,
-    ttl: i64,
-    redis_compression_config: Option<RedisCompressionConfigCombined>,
-) -> Result<(), StorageError> {
-    let app_state = get_tenant_app_state().await;
-    let cached_resp = app_state
-        .redis_conn
-        .setx(
-            &key,
-            &value,
-            ttl,
-            redis_compression_config,
-            RedisDataStruct::STRING,
-        )
-        .await;
-    match cached_resp {
-        Ok(_) => Ok(()),
-        Err(_error) => Err(StorageError::InsertError),
-    }
 }
 
 pub async fn get_penality_factor_(

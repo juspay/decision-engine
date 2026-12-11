@@ -8,7 +8,6 @@ use crate::error::ContainerError;
 use crate::euclid::types::{FieldValidationRules, KeyConfig, RoutingRule, TomlConfig};
 use rand::distributions::WeightedIndex;
 use rand::prelude::*;
-use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -70,20 +69,6 @@ pub fn parse_enum_values(key_config: &KeyConfig) -> Vec<String> {
     }
 }
 
-/// Helper function to get all enum keys and their possible values from TomlConfig
-pub fn get_all_enum_definitions(config: &TomlConfig) -> HashMap<String, Vec<String>> {
-    let mut result = HashMap::new();
-    for (key, key_config) in &config.keys.keys {
-        if key_config.data_type == KeyDataType::Enum {
-            let values = parse_enum_values(key_config);
-            if !values.is_empty() {
-                result.insert(key.clone(), values);
-            }
-        }
-    }
-    result
-}
-
 /// Helper function to check if a value is valid for a given enum key
 pub fn is_valid_enum_value(config: &TomlConfig, key: &str, value: &str) -> bool {
     if let Some(key_config) = config.keys.keys.get(key) {
@@ -93,22 +78,6 @@ pub fn is_valid_enum_value(config: &TomlConfig, key: &str, value: &str) -> bool 
         }
     }
     false
-}
-
-/// Helper function to get all defined keys by their data types
-pub fn get_keys_by_type(config: &TomlConfig) -> HashMap<String, Vec<String>> {
-    let mut result = HashMap::new();
-    result.insert("enum".to_string(), Vec::new());
-    result.insert("integer".to_string(), Vec::new());
-    result.insert("udf".to_string(), Vec::new());
-    result.insert("str_value".to_string(), Vec::new());
-    for (key, key_config) in &config.keys.keys {
-        let type_str = key_config.data_type.as_str().to_string();
-        if let Some(keys) = result.get_mut(&type_str) {
-            keys.push(key.clone());
-        }
-    }
-    result
 }
 
 /// Coerces condition values to the representation their key's configured data type expects.

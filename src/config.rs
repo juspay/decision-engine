@@ -1023,7 +1023,7 @@ pub fn fee_components(
 /// The percentage rate can be expressed two ways: the blended `pct_bps` (legacy), or the explicit
 /// contract components `interchange_bps` + `scheme_bps` + `markup_bps` (what a merchant negotiates).
 /// When any component is set, the effective rate is their sum and `pct_bps` is ignored — see
-/// [`fee_components`] and [`SeedFeeModel::effective_pct_bps`].
+/// [`fee_components`].
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SeedFeeModel {
     #[serde(default)]
@@ -1035,20 +1035,6 @@ pub struct SeedFeeModel {
     pub scheme_bps: Option<f64>,
     #[serde(default)]
     pub markup_bps: Option<f64>,
-}
-
-impl SeedFeeModel {
-    /// Effective percentage rate (bps): the sum of the contract components when any is present,
-    /// else the blended `pct_bps`.
-    pub fn effective_pct_bps(&self) -> f64 {
-        let (i, s, m) = fee_components(
-            self.pct_bps,
-            self.interchange_bps,
-            self.scheme_bps,
-            self.markup_bps,
-        );
-        i + s + m
-    }
 }
 
 /// A fee override scoped to a card scenario. Each field is matched against the same-named
@@ -1101,20 +1087,6 @@ pub struct SeedCostTier {
     /// Representative ticket amount for this scenario, used to pre-fill the simulation preview.
     #[serde(default)]
     pub example_amount: Option<f64>,
-}
-
-impl SeedCostTier {
-    /// Effective percentage rate (bps): the sum of the contract components when any is present,
-    /// else the blended `pct_bps`.
-    pub fn effective_pct_bps(&self) -> f64 {
-        let (i, s, m) = fee_components(
-            self.pct_bps,
-            self.interchange_bps,
-            self.scheme_bps,
-            self.markup_bps,
-        );
-        i + s + m
-    }
 }
 
 /// The seed pricing for one PSP: a `default` fee used when no tier matches, plus optional

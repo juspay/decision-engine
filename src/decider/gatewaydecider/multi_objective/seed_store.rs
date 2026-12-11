@@ -18,14 +18,6 @@ fn seed_costs_name(merchant_id: &str) -> String {
     format!("cost_seed_costs::{merchant_id}")
 }
 
-/// The merchant's stored seed table, if they have saved one. Returns `None` on any miss (never
-/// stored, empty value, or a parse/store failure) so the caller falls back to the config default.
-pub async fn get_seed_table(
-    merchant: &crate::auth::AuthorizedMerchant,
-) -> Option<Vec<SeedCostEntry>> {
-    read_seed_table(merchant.as_str()).await
-}
-
 async fn read_seed_table(merchant_id: &str) -> Option<Vec<SeedCostEntry>> {
     let stored = service_configuration::find_config_by_name(seed_costs_name(merchant_id))
         .await

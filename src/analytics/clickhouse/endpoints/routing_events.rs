@@ -40,47 +40,25 @@ pub async fn load(
 
     Ok(RoutingEventsResponse {
         merchant_id: query.merchant_id.clone(),
-        range: format_range(query),
+        range: crate::analytics::models::range_label(query.start_ms, query.end_ms, &query.range),
         events,
         generated_at_ms: now_ms(),
     })
 }
 
+/// Snapshot rows are per-transaction, so the window is capped to bound scan volume: one week
+/// normally, one hour in second-granularity mode.
 fn effective_window_bounds(query: &RoutingEventsQuery) -> (i64, i64) {
-    let now = now_ms();
-    let end_ms = query.end_ms.unwrap_or(now).min(now);
-    // Snapshot rows are per-transaction; cap the window to bound scan volume —
-    // one week normally, one hour in second-granularity mode.
     let max_window_ms = if query.bucket_ms == ROUTING_EVENTS_SECOND_BUCKET_MS {
         ROUTING_EVENTS_SECOND_BUCKET_MAX_WINDOW_MS
     } else {
         AnalyticsRange::W1.window_ms()
     };
-    let min_start_ms = end_ms.saturating_sub(max_window_ms);
-    let start_ms = query
-        .start_ms
-        .filter(|start_ms| *start_ms >= 0 && *start_ms < end_ms)
-        .unwrap_or_else(|| end_ms.saturating_sub(query.range.window_ms()))
-        .max(min_start_ms);
-    (start_ms, end_ms)
+    super::super::time::window_bounds(query.start_ms, query.end_ms, &query.range, max_window_ms)
 }
 
 fn staleness_horizon_ms(bucket_ms: i64) -> i64 {
     (ROUTING_EVENTS_STALENESS_BUCKETS * bucket_ms).max(ROUTING_EVENTS_STALENESS_FLOOR_MS)
-}
-
-fn format_range(query: &RoutingEventsQuery) -> String {
-    if query.start_ms.is_some() && query.end_ms.is_some() {
-        return "custom".to_string();
-    }
-
-    match query.range {
-        AnalyticsRange::M15 => "15m".to_string(),
-        AnalyticsRange::H1 => "1h".to_string(),
-        AnalyticsRange::H12 => "12h".to_string(),
-        AnalyticsRange::D1 => "1d".to_string(),
-        AnalyticsRange::W1 => "1w".to_string(),
-    }
 }
 
 #[derive(Debug, Clone)]

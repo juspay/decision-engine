@@ -98,10 +98,6 @@ pub fn set_is_scheduled_outage(decider_flow: &mut DeciderFlow<'_>, is_scheduled_
     decider_flow.writer.isScheduledOutage = is_scheduled_outage;
 }
 
-pub fn get_sr_elimination_approach_info(decider_flow: &DeciderFlow<'_>) -> Vec<String> {
-    decider_flow.writer.srElminiationApproachInfo.clone()
-}
-
 pub fn set_sr_elimination_approach_info(decider_flow: &mut DeciderFlow<'_>, approach: Vec<T>) {
     decider_flow.writer.srElminiationApproachInfo = approach;
 }
@@ -3153,7 +3149,7 @@ pub async fn reset_gateway_score(
             } else {
                 remaining_ttl as i64
             };
-            let result = Utils::writeToCacheWithTTL(
+            let result = crate::feedback::utils::writeToCacheWithTTL(
                 key.clone(),
                 reset_cached_gateway_score.clone(),
                 safe_remaining_ttl,

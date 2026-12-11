@@ -59,17 +59,6 @@ impl From<DBFeature> for Feature {
     }
 }
 
-// Generic Diesel Implementation
-pub async fn get_feature_by_name(feature_name: &str) -> Option<Feature> {
-    // Try to find the feature using diesel
-    let app_state = get_tenant_app_state().await;
-    match DBFeature::find_optional(&app_state.db, dsl::name.eq(feature_name.to_owned())).await {
-        Ok(Some(db_feature)) => Some(db_feature.into()),
-        Ok(None) => None,
-        Err(_) => None, // Silently handle any errors by returning None
-    }
-}
-
 pub async fn get_db_feature_enabled(
     feature_name: &str,
     mid: &MerchantId,

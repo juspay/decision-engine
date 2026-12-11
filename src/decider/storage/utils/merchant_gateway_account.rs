@@ -86,16 +86,6 @@ fn filter_morpheus(
         .collect()
 }
 
-pub fn is_only_one_paylater(
-    mgas: &Vec<ETM::merchant_gateway_account::MerchantGatewayAccount>,
-) -> bool {
-    match mgas.as_slice() {
-        [] => false,
-        [mga] => mga.gateway == "PAYLATER",
-        _ => false,
-    }
-}
-
 pub fn is_tpv_only_gateway(mga: &ETM::merchant_gateway_account::MerchantGatewayAccount) -> bool {
     check_if_enabled_in_mga(mga, "TPV_ONLY", "tpvOnly")
 }

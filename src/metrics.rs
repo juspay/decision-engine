@@ -288,11 +288,6 @@ impl HistogramTimer {
         self.observe_now();
     }
 
-    /// Drops the timer without recording anything.
-    pub fn stop_and_discard(mut self) {
-        self.observed = true;
-    }
-
     fn observe_now(&mut self) {
         if !self.observed {
             self.observed = true;

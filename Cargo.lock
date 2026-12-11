@@ -4026,7 +4026,6 @@ dependencies = [
  "lettre",
  "merchant_scoped_derive",
  "mysqlclient-sys",
- "nanoid",
  "once_cell",
  "opentelemetry",
  "opentelemetry-otlp",

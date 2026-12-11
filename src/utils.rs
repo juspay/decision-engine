@@ -14,12 +14,152 @@ use serde::Deserialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 /// Date-time utilities.
 pub mod date_time {
-    use time::{OffsetDateTime, PrimitiveDateTime};
+    use serde::{Deserialize, Deserializer};
+    use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
     /// Create a new [`PrimitiveDateTime`] with the current date and time in UTC.
     pub fn now() -> PrimitiveDateTime {
         let utc_date_time = OffsetDateTime::now_utc();
         PrimitiveDateTime::new(utc_date_time.date(), utc_date_time.time())
+    }
+
+    /// An optional `YYYY-MM-DDTHH:MM:SS` field. Each part is read as a plain number, so unpadded
+    /// parts and a short year are accepted. Any other text is a deserialization error.
+    pub fn deserialize_optional_datetime<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<PrimitiveDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer)?
+            .map(|text| parse_numeric_parts(&text).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+
+    /// An optional `YYYY-MM-DDTHH:MM:SS` field, zero-padded. Text in any other form reads as absent.
+    pub fn deserialize_optional_datetime_or_none<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<PrimitiveDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let format =
+            time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]");
+        Ok(Option::<String>::deserialize(deserializer)?
+            .and_then(|text| PrimitiveDateTime::parse(&text, &format).ok()))
+    }
+
+    fn parse_numeric_parts(text: &str) -> Result<PrimitiveDateTime, String> {
+        let parts: Vec<&str> = text.split('T').collect();
+        let [date, time] = parts[..] else {
+            return Err("Invalid datetime format".to_string());
+        };
+        let date_parts: Vec<&str> = date.split('-').collect();
+        let [year, month, day] = date_parts[..] else {
+            return Err("Invalid date format".to_string());
+        };
+        let year: i32 = year.parse().map_err(|e| format!("{e}"))?;
+        let month: u8 = month.parse().map_err(|e| format!("{e}"))?;
+        let month = Month::try_from(month).map_err(|_| "Invalid month".to_string())?;
+        let day: u8 = day.parse().map_err(|e| format!("{e}"))?;
+
+        let time_parts: Vec<&str> = time.split(':').collect();
+        let [hour, minute, second] = time_parts[..] else {
+            return Err("Invalid time format".to_string());
+        };
+        let hour: u8 = hour.parse().map_err(|e| format!("{e}"))?;
+        let minute: u8 = minute.parse().map_err(|e| format!("{e}"))?;
+        let second: u8 = second.parse().map_err(|e| format!("{e}"))?;
+
+        let date = Date::from_calendar_date(year, month, day).map_err(|e| format!("{e}"))?;
+        let time = Time::from_hms(hour, minute, second).map_err(|e| format!("{e}"))?;
+        Ok(PrimitiveDateTime::new(date, time))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use time::macros::datetime;
+
+        #[derive(serde::Deserialize)]
+        struct Strict {
+            #[serde(deserialize_with = "deserialize_optional_datetime")]
+            v: Option<PrimitiveDateTime>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct OrNone {
+            #[serde(deserialize_with = "deserialize_optional_datetime_or_none")]
+            v: Option<PrimitiveDateTime>,
+        }
+
+        fn strict(json: &str) -> Result<Option<PrimitiveDateTime>, String> {
+            serde_json::from_str::<Strict>(&format!("{{\"v\":{json}}}"))
+                .map(|row| row.v)
+                .map_err(|e| e.to_string())
+        }
+
+        fn or_none(json: &str) -> Option<PrimitiveDateTime> {
+            serde_json::from_str::<OrNone>(&format!("{{\"v\":{json}}}"))
+                .map(|row| row.v)
+                .expect("a string or null always deserializes")
+        }
+
+        #[test]
+        fn both_read_a_padded_value_and_null() {
+            let expected = datetime!(2024-03-05 07:08:09);
+            assert_eq!(strict(r#""2024-03-05T07:08:09""#), Ok(Some(expected)));
+            assert_eq!(or_none(r#""2024-03-05T07:08:09""#), Some(expected));
+            assert_eq!(strict(r#""+2024-03-05T07:08:09""#), Ok(Some(expected)));
+            assert_eq!(or_none(r#""+2024-03-05T07:08:09""#), Some(expected));
+            assert_eq!(strict("null"), Ok(None));
+            assert_eq!(or_none("null"), None);
+        }
+
+        #[test]
+        fn only_the_strict_form_reads_unpadded_parts() {
+            assert_eq!(
+                strict(r#""2024-3-5T7:8:9""#),
+                Ok(Some(datetime!(2024-03-05 07:08:09)))
+            );
+            assert_eq!(
+                strict(r#""24-03-05T07:08:09""#),
+                Ok(Some(datetime!(0024-03-05 07:08:09)))
+            );
+            assert_eq!(or_none(r#""2024-3-5T7:8:9""#), None);
+            assert_eq!(or_none(r#""24-03-05T07:08:09""#), None);
+        }
+
+        #[test]
+        fn other_text_is_an_error_or_absent() {
+            for text in [
+                r#""2024-03-05T07:08:09.5""#,
+                r#""2024-03-05T07:08:09Z""#,
+                r#""2024-03-05 07:08:09""#,
+                r#""garbage""#,
+                r#""""#,
+                r#""2024-13-01T00:00:00""#,
+                r#""2024-02-30T00:00:00""#,
+                r#"" 2024-03-05T07:08:09""#,
+                r#""2024-03-05T07:08""#,
+            ] {
+                assert!(strict(text).is_err(), "{text} should be refused");
+                assert_eq!(or_none(text), None, "{text} should read as absent");
+            }
+        }
+
+        #[test]
+        fn the_strict_form_names_what_is_wrong() {
+            for (text, message) in [
+                (r#""garbage""#, "Invalid datetime format"),
+                (r#""2024-03T07:08:09""#, "Invalid date format"),
+                (r#""2024-13-01T00:00:00""#, "Invalid month"),
+                (r#""2024-03-05T07:08""#, "Invalid time format"),
+            ] {
+                let error = strict(text).expect_err(text);
+                assert!(error.starts_with(message), "{text}: {error}");
+            }
+        }
     }
 }
 

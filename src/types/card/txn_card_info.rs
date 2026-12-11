@@ -2,7 +2,7 @@ use crate::error::ApiError;
 use crate::types::card::card_type::CardType;
 use crate::types::payment_instrument::PaymentInstrument;
 use masking::{PeekInterface, Secret};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, PrimitiveDateTime};
 // use crate::types::transaction::id::TransactionId;
 // use crate::types::txn_details::types::TxnDetailId;
@@ -124,28 +124,6 @@ pub struct TokenBinPaymentSource {
     pub is_token_bin: bool,
 }
 
-pub fn deserialize_optional_primitive_datetime<'de, D>(
-    deserializer: D,
-) -> Result<Option<PrimitiveDateTime>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let s: Option<String> = Deserialize::deserialize(deserializer)?;
-    if s.is_none() {
-        return Ok(None);
-    }
-
-    let format = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]");
-
-    match time::PrimitiveDateTime::parse(&s.unwrap(), &format) {
-        Ok(o) => Ok(Some(o)),
-        Err(err) => {
-            crate::logger::debug!("Error: {:?}", err);
-            Ok(None)
-        }
-    }
-}
-
 /// A transaction's card and payment method details. `instrument` is the payment method in
 /// Decision Engine's canonical form. On the wire, the legacy APIs send the legacy
 /// fields instead (`paymentMethodType` is the category, `paymentMethod` the specific method); see
@@ -210,7 +188,7 @@ struct TxnCardInfoWire {
     #[serde(rename = "authType")]
     authType: Option<AuthType>,
     #[serde(rename = "partitionKey")]
-    #[serde(deserialize_with = "deserialize_optional_primitive_datetime")]
+    #[serde(deserialize_with = "crate::utils::date_time::deserialize_optional_datetime_or_none")]
     partitionKey: Option<PrimitiveDateTime>,
 }
 
@@ -305,7 +283,7 @@ pub struct SafeTxnCardInfo {
     #[serde(rename = "authType")]
     pub authType: Option<String>,
     #[serde(rename = "partitionKey")]
-    #[serde(deserialize_with = "deserialize_optional_primitive_datetime")]
+    #[serde(deserialize_with = "crate::utils::date_time::deserialize_optional_datetime_or_none")]
     pub partitionKey: Option<PrimitiveDateTime>,
 }
 
