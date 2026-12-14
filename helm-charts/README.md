@@ -152,8 +152,10 @@ stripping the prefix on the way. Both halves matter: the bundle calls the API on
 (`website/src/lib/api.ts`) and the application has no CORS layer, so the two have to answer on one
 hostname.
 
+The dashboard is deployed by default. To leave it out:
+
 ```bash
-helm upgrade --install my-release ./helm-charts --set dashboard.enabled=true
+helm upgrade --install my-release ./helm-charts --set dashboard.enabled=false
 ```
 
 Nothing is built and no dashboard image is pulled. The assets come from the tag in `image.version`,
@@ -168,7 +170,7 @@ its own for the dashboard to work.
 
 ### Hosting the assets yourself
 
-To serve the bundle from S3, a CDN or any other host instead, leave `dashboard.enabled` off and
+To serve the bundle from S3, a CDN or any other host instead, set `dashboard.enabled=false` and
 route it there. The one thing to get right is that the bundle calls the API on its own origin, so
 whatever fronts the assets has to forward `/decision-engine/api/` to the Decision Engine service -
 a CloudFront behavior, an Ingress rule, whatever your edge uses. Serving the files alone leaves a
@@ -179,7 +181,7 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 
 | Name                                     | Description                                                | Value           |
 |------------------------------------------|------------------------------------------------------------|-----------------|
-| `dashboard.enabled`                      | Deploy the dashboard                                       | `false`         |
+| `dashboard.enabled`                      | Deploy the dashboard                                       | `true`          |
 | `dashboard.replicaCount`                 | Number of dashboard replicas                               | `1`             |
 | `dashboard.assets.image.repository`      | Image that fetches and unpacks the assets                  | `public.ecr.aws/docker/library/alpine` |
 | `dashboard.assets.image.tag`             | Fetch image tag                                            | `3.20`          |
@@ -288,7 +290,14 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 
 ### Analytics Configuration
 
-The chart can wire Decision Engine to external Kafka and ClickHouse analytics infrastructure. It does not deploy a production Kafka or ClickHouse cluster by default.
+The chart can wire Decision Engine to external Kafka and ClickHouse analytics infrastructure. It
+deploys neither, so `analytics.enabled` stays off until both hosts point at running servers. Kafka has
+to be reachable when the pod starts, otherwise the server keeps analytics off until it restarts.
+
+With `analytics.enabled`, a post-install/post-upgrade Job creates the ClickHouse database and runs
+`clickhouse/scripts` from the source tarball at `image.version`, the same scripts docker-compose runs.
+They are safe to run on every upgrade and keep the stored events. Set
+`analytics.clickhouse.bootstrap.enabled=false` when the schema is managed elsewhere.
 
 | Name | Description | Value |
 |------|-------------|-------|
@@ -302,7 +311,10 @@ The chart can wire Decision Engine to external Kafka and ClickHouse analytics in
 | `analytics.clickhouse.database` | ClickHouse analytics database | `"decision_engine_analytics"` |
 | `analytics.clickhouse.user` | ClickHouse user | `"decision_engine"` |
 | `analytics.clickhouse.password` | ClickHouse password | `"decision_engine"` |
-| `analytics.clickhouse.bootstrap.enabled` | Run the ClickHouse schema bootstrap job | `false` |
+| `analytics.clickhouse.kafkaBrokerList` | Kafka brokers as ClickHouse reaches them | `"kafka:19092"` |
+| `analytics.clickhouse.apiConsumerGroup` | ClickHouse consumer group for the API topic | `"decision-engine-analytics-api-v1"` |
+| `analytics.clickhouse.domainConsumerGroup` | ClickHouse consumer group for the domain topic | `"decision-engine-analytics-domain-v1"` |
+| `analytics.clickhouse.bootstrap.enabled` | Create the ClickHouse schema when `analytics.enabled` is on | `true` |
 
 ### Groovy Runner Configuration
 
@@ -420,8 +432,6 @@ analytics:
     database: "decision_engine_analytics"
     user: "decision_engine"
     password: "<from-secret>"
-    bootstrap:
-      enabled: true
 ```
 
 ## Upgrading

@@ -160,6 +160,8 @@ decisionEngine:
     labels:
       component: decision-engine
 
+# The chart deploys no Kafka or ClickHouse. Turn this on once both hosts below point at running
+# servers, as Kafka has to be reachable when the pod starts or analytics stays off until a restart
 analytics:
   enabled: false
   kafka:
@@ -176,12 +178,19 @@ analytics:
     kafkaBrokerList: "kafka:19092"
     apiConsumerGroup: "decision-engine-analytics-api-v1"
     domainConsumerGroup: "decision-engine-analytics-domain-v1"
+    # Creates the analytics schema by running `clickhouse/scripts` from the source tarball at
+    # `image.version`, on every install and upgrade. It runs only when `analytics.enabled` is also
+    # true. The scripts are safe to run again and keep the stored events
     bootstrap:
-      enabled: false
+      enabled: true
       image:
         repository: "clickhouse/clickhouse-server"
         tag: "26.1"
         pullPolicy: "IfNotPresent"
+      # The image's `clickhouse` user
+      securityContext:
+        runAsUser: 101
+        runAsGroup: 101
 
 mysql:
   enabled: false
@@ -281,7 +290,7 @@ groovyRunner:
 # unpacks it into a volume and nginx serves it, proxying the API prefix to the Decision Engine so
 # both answer on one origin (the application has no CORS layer). Nothing is built or pulled here.
 dashboard:
-  enabled: false
+  enabled: true
   replicaCount: 1
   assets:
     image:
