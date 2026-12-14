@@ -167,8 +167,7 @@ pub async fn signup(
         .map(|s| s.global_config.clone())
         .ok_or(UserAuthError::StorageError)?;
 
-    let admin_secret_ok =
-        crate::auth::presents_admin_secret(&headers, global_config.admin_secret.secret.peek());
+    let admin_secret_ok = global_config.admin_secret.presented_in(&headers);
 
     if global_config.user_auth.signup_requires_admin_secret && !admin_secret_ok {
         return Err(error::ContainerError::from(UserAuthError::Unauthorized));

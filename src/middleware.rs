@@ -219,11 +219,10 @@ pub fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> Respons
 /// Admit only callers presenting the deployment's admin secret. Layered on the admin route group
 /// (see `admin_routes` in `app.rs`), so its handlers never see any other caller.
 pub async fn require_admin_secret(mut req: Request<Body>, next: Next) -> Response<Body> {
-    let expected = APP_STATE
+    let admitted = APP_STATE
         .get()
-        .map(|state| state.global_config.admin_secret.secret.peek().as_str())
-        .unwrap_or_default();
-    if !auth::presents_admin_secret(req.headers(), expected) {
+        .is_some_and(|state| state.global_config.admin_secret.presented_in(req.headers()));
+    if !admitted {
         return axum::response::IntoResponse::into_response((
             StatusCode::UNAUTHORIZED,
             error::ApiErrorResponse::new(
@@ -334,10 +333,11 @@ pub async fn authenticate(
     // `AdminCaller` — these callers scope requests off the body/path, and extractors that require
     // an AuthContext (e.g. analytics) keep rejecting them.
     if req.headers().contains_key(auth::ADMIN_SECRET_HEADER) {
-        if auth::presents_admin_secret(
-            req.headers(),
-            app_state.global_config.admin_secret.secret.peek(),
-        ) {
+        if app_state
+            .global_config
+            .admin_secret
+            .presented_in(req.headers())
+        {
             req.extensions_mut().insert(auth::AdminCaller);
             return Ok(next.run(req).await);
         }

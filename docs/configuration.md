@@ -349,6 +349,18 @@ secret = "test_admin"
 
 Used to authenticate the `POST /merchant-account/create` endpoint (admin bootstrap). Change this in production.
 
+To rotate the secret without rejecting service callers (such as Hyperswitch) mid-change, accept both values for a while:
+
+1. Deploy with the new value in `secret` and the current value in `previous_secret` (`DECISION_ENGINE__ADMIN_SECRET__PREVIOUS_SECRET`). Both are accepted.
+2. Switch every caller to the new value.
+3. Remove `previous_secret` and redeploy. The old value is rejected from then on.
+
+```toml
+[admin_secret]
+secret = "new_admin_secret"
+previous_secret = "old_admin_secret"
+```
+
 ### Placeholder Secrets
 
 ```toml
