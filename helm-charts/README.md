@@ -23,7 +23,16 @@ The application refuses to start on the placeholder admin secret and JWT signing
 | `decisionEngine.secrets.adminSecret` / `jwtSecret` | Plain values. They end up in your values files and the Helm release history |
 | Nothing set | The chart generates a random value into `<release>-decision-engine-secrets` |
 
-The generated values are read back from the cluster on `helm upgrade`, so they survive it.
+The generated values are read back from the cluster on `helm upgrade`, so they survive it. That
+read uses `lookup`, which returns nothing under `helm template` or Argo CD, so there a new value is
+generated on every render, signing users out and breaking admin callers. Deploy that way with
+`existingSecret`, the plain values or `extraEnvVars`.
+
+With `decisionEngine.secrets.secretsManager` set to a KMS, the server decrypts every secret at boot,
+including the database password and the Hyperswitch API key. Generated and empty values cannot be
+decrypted, so the chart refuses to render until the admin secret, JWT secret and API key come as
+ciphertext from one of the sources above. The database password has to be ciphertext as well, which
+the bundled PostgreSQL cannot use, so KMS mode needs an external database.
 
 Read a generated admin secret back for `x-admin-secret` calls:
 
@@ -188,10 +197,10 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 | `dashboard.assets.refs`                  | Git reference kind: `tags` or `heads`                      | `tags`          |
 | `dashboard.assets.sourceRef`             | Git reference to take assets from. Defaults to `image.version` | `""`        |
 | `dashboard.assets.sourceUrl`             | Full tarball URL. Defaults to `source.repoUrl` plus the reference | `""`     |
-| `dashboard.assets.forceRefresh`          | Fetch again even when the volume already holds those assets | `false`        |
 | `dashboard.assets.resources`             | Resources for the fetch container                          | 50m / 64Mi      |
-| `dashboard.nginx.repository`             | Image serving the assets                                   | `nginx`         |
+| `dashboard.nginx.repository`             | Image serving the assets. Must run as non-root             | `nginxinc/nginx-unprivileged` |
 | `dashboard.nginx.tag`                    | nginx image tag                                            | `alpine`        |
+| `dashboard.nginx.securityContext`        | Overrides `securityContext` for the nginx container        | `runAsUser: 101, runAsGroup: 101` |
 | `dashboard.service.port`                 | Dashboard service port                                     | `80`            |
 | `dashboard.containerPort`                | Port nginx listens on inside the container                 | `8080`          |
 | `dashboard.basePath`                     | Path the bundle is served from. Fixed by the build         | `/decision-engine/` |
@@ -229,7 +238,7 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 | `decisionEngine.useMySQL`                  | Use MySQL instead of PostgreSQL                            | `false`         |
 | `decisionEngine.usePostgreSQL`             | Use PostgreSQL                                             | `true`          |
 | `decisionEngine.useRedis`                  | Use Redis                                                  | `true`          |
-| `decisionEngine.logging.level`             | Logging level                                              | `"DEBUG"`       |
+| `decisionEngine.logging.level`             | Logging level                                              | `"INFO"`        |
 | `decisionEngine.logging.format`            | Logging format                                             | `"default"`     |
 | `decisionEngine.telemetry.metricsEnabled`  | Export metrics over OTLP/gRPC                              | `false`         |
 | `decisionEngine.telemetry.ignoreErrors`    | Continue if the exporter cannot be built                  | `true`          |
@@ -358,7 +367,7 @@ again on every `helm upgrade` unless you pass `--no-hooks` or set `dbMigration.e
 | `dbMigration.postgresql.image.repository` | Base image for the Job. Needs `bash`, `apt-get` and network access | `debian:trixie-slim` |
 | `dbMigration.postgresql.image.pullPolicy` | Migration image pull policy                                | `"IfNotPresent"` |
 | `dbMigration.postgresql.migrations.path`  | Migration directory inside the source tree                 | `"migrations_pg"` |
-| `dbMigration.postgresql.dieselInstaller`  | Installer used to place `diesel_cli` in the Job            | diesel-rs release installer |
+| `dbMigration.postgresql.dieselInstaller`  | Installer used to place `diesel_cli` in the Job            | diesel `v2.4.1` release installer |
 | `dbMigration.postgresql.securityContext`  | Overrides `securityContext` for the migration container. Root with only the capabilities apt-get and dpkg need | `runAsUser: 0`, caps `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID` |
 | `dbMigration.mysql.enabled`               | Run the MySQL migration Job                                | `false`         |
 | `dbMigration.mysql.image.repository`      | MySQL migration image. Must ship the `mysql` client and `curl` | `mysql` |
@@ -436,6 +445,19 @@ analytics:
 
 ## Upgrading
 
+### To 0.2.0
+
+- The bundled sub-charts move to versions that still have free images: postgresql `15.5.38`
+  (PostgreSQL 16.1) and redis `18.6.1` (Redis 7.2), on `bitnamilegacy/*`. A release installed from an
+  earlier chart with the bundled databases and persistent volumes has data written by a newer major
+  version, which these images cannot open. Move that data first or point `postgresql.hostname` and
+  `redis.hostname` at the existing servers.
+- `bitnamilegacy/*` images are frozen and receive no security updates. Use your own PostgreSQL and
+  Redis for anything beyond evaluation.
+- The ClickHouse scripts no longer drop the data tables. A later change to their columns is not
+  picked up by `CREATE TABLE IF NOT EXISTS` and ships as its own `ALTER` script, as
+  `038_cost_card_product.sh` does.
+
 ### To 1.0.0
 
 This is the first stable release of the chart.
@@ -444,4 +466,4 @@ This is the first stable release of the chart.
 
 - The chart deploys the Decision Engine with PostgreSQL and Redis by default
 - Database migrations are run as Kubernetes Jobs during Helm install/upgrade
-- The Groovy Runner is required for the Decision Engine to function properly
+- The Groovy Runner runs priority logic scripts. With `groovyRunner.enabled=false` the Decision Engine still runs, and merchants using those scripts fall back to the default priority

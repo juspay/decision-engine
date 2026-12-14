@@ -112,7 +112,7 @@ decisionEngine:
   usePostgreSQL: true
   useRedis: true
   logging:
-    level: "DEBUG"
+    level: "INFO"
     format: "default"
   telemetry:
     metricsEnabled: false
@@ -199,6 +199,8 @@ mysql:
   image:
     repository: bitnamilegacy/mysql
     tag: 8.0.35-debian-11-r3
+  # The server connects as auth.username (default root) with auth.rootPassword, so a non-root
+  # username also needs its password in rootPassword. MySQL is the legacy path
   auth:
     rootPassword: "root"
     database: "jdb"
@@ -300,17 +302,20 @@ dashboard:
     refs: tags
     sourceRef: ""
     sourceUrl: ""
-    forceRefresh: false
     resources:
       requests:
         cpu: 50m
         memory: 64Mi
       limits:
         memory: 256Mi
+  # Runs as uid 101 and keeps its pid and cache files under /tmp, so it starts as non-root
   nginx:
-    repository: nginx
+    repository: nginxinc/nginx-unprivileged
     tag: alpine
     pullPolicy: IfNotPresent
+    securityContext:
+      runAsUser: 101
+      runAsGroup: 101
   service:
     type: ClusterIP
     port: 80
@@ -357,9 +362,8 @@ dbMigration:
       pullPolicy: "IfNotPresent"
     migrations:
       path: "migrations_pg"
-    # -- Installer used to place diesel_cli in the migration Job. Pin a release tag instead of
-    # `latest` if you need the CLI version to be reproducible
-    dieselInstaller: https://github.com/diesel-rs/diesel/releases/latest/download/diesel_cli-installer.sh
+    # -- Installer used to place diesel_cli in the migration Job, pinned to a diesel release
+    dieselInstaller: https://github.com/diesel-rs/diesel/releases/download/v2.4.1/diesel_cli-installer.sh
   mysql:
     enabled: false
     # Ships the mysql client and curl, so nothing is installed at runtime.

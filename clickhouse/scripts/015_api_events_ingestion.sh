@@ -7,15 +7,17 @@ set -eu
 CLICKHOUSE_DATABASE="${CLICKHOUSE_DATABASE:-default}"
 CLICKHOUSE_USER="${CLICKHOUSE_USER:-default}"
 CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-}"
-API_GROUP_NAME="${ANALYTICS_KAFKA_API_TOPIC}"
+CLICKHOUSE_HOST="${CLICKHOUSE_HOST:-localhost}"
+CLICKHOUSE_PORT="${CLICKHOUSE_PORT:-9000}"
+API_GROUP_NAME="${ANALYTICS_KAFKA_API_GROUP:-${ANALYTICS_KAFKA_API_TOPIC}}"
 
-auth_args="--database=${CLICKHOUSE_DATABASE} --user=${CLICKHOUSE_USER}"
+auth_args="--host=${CLICKHOUSE_HOST} --port=${CLICKHOUSE_PORT} --database=${CLICKHOUSE_DATABASE} --user=${CLICKHOUSE_USER}"
 if [ -n "${CLICKHOUSE_PASSWORD}" ]; then
   auth_args="${auth_args} --password=${CLICKHOUSE_PASSWORD}"
 fi
 
 clickhouse-client ${auth_args} --multiquery <<SQL
-CREATE TABLE analytics_api_events (
+CREATE TABLE IF NOT EXISTS analytics_api_events (
     event_id String,
     merchant_id Nullable(String),
     payment_id Nullable(String),

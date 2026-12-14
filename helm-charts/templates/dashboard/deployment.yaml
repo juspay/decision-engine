@@ -40,11 +40,6 @@ spec:
           args:
             - |-
               set -e
-              MARKER=/usr/share/nginx/html/.dashboard-version
-              if [ "$FORCE_REFRESH" != "true" ] && [ -f "$MARKER" ] && [ "$(cat $MARKER)" = "$SOURCE_REF" ]; then
-                echo "Assets for $SOURCE_REF are already present."
-                exit 0
-              fi
               echo "Fetching $SOURCE_URL"
               rm -rf /tmp/src && mkdir -p /tmp/src
               wget -qO /tmp/src.tgz "$SOURCE_URL"
@@ -53,17 +48,13 @@ spec:
                 echo "No website/dist in $SOURCE_REF - the tag must carry the built assets." >&2
                 exit 1
               fi
-              rm -rf /usr/share/nginx/html/* /usr/share/nginx/html/.dashboard-version
               cp -r /tmp/src/website/dist/. /usr/share/nginx/html/
-              echo "$SOURCE_REF" > "$MARKER"
               echo "Done"
           env:
             - name: SOURCE_REF
               value: {{ include "decision-engine.dashboardSourceRef" . | quote }}
             - name: SOURCE_URL
               value: {{ include "decision-engine.dashboardSourceUrl" . | quote }}
-            - name: FORCE_REFRESH
-              value: {{ .Values.dashboard.assets.forceRefresh | quote }}
           resources:
             {{- toYaml .Values.dashboard.assets.resources | nindent 12 }}
           volumeMounts:
@@ -72,7 +63,7 @@ spec:
       containers:
         - name: dashboard
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- include "decision-engine.containerSecurityContext" (dict "global" .Values.securityContext "component" .Values.dashboard.nginx.securityContext) | nindent 12 }}
           image: "{{ .Values.dashboard.nginx.repository }}:{{ .Values.dashboard.nginx.tag }}"
           imagePullPolicy: {{ .Values.dashboard.nginx.pullPolicy }}
           ports:
