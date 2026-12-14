@@ -125,9 +125,9 @@ pub fn get_txn_card_info_from_api_payload(
 ) -> ETCa::txn_card_info::TxnCardInfo {
     ETCa::txn_card_info::TxnCardInfo {
         id: ETCa::txn_card_info::to_txn_card_info_pid(1),
-        card_isin: None,
+        card_isin: gateway_scoring_data.cardIsIn.clone(),
         cardIssuerBankName: None,
-        cardSwitchProvider: None,
+        cardSwitchProvider: gateway_scoring_data.cardSwitchProvider.clone(),
         card_type: None,
         card_program: None,
         card_issuer_country: None,
@@ -605,3 +605,101 @@ pub fn get_time_from_txn_created_in_mills(txn: TxnDetail) -> u128 {
 // pub fn dateToMilliSeconds(date: Date) -> f64 {
 //     1000.0 * DTC::nominalDiffTimeToSeconds(DTP::utcTimeToPOSIXSeconds(date.getDate())) as f64
 // }
+
+#[cfg(test)]
+mod card_network_feedback_tests {
+    use super::get_txn_card_info_from_api_payload;
+    use crate::decider::gatewaydecider::types::{
+        SrRoutingDimensions, SrV3InputConfig, SrV3SubLevelInputConfig,
+    };
+    use crate::decider::gatewaydecider::utils::{
+        get_default_gateway_scoring_data, get_sr_v3_bucket_size,
+    };
+    use crate::types::payment_instrument::PaymentInstrument;
+
+    /// Feedback must size the SR v3 window the same as `/decide` for a per-network override.
+    /// Feedback trims the score queue to its bucket size and `/decide` reads at most that many
+    /// outcomes, so a VISA override above the default (225 > 200) is capped at 200 unless
+    /// feedback carries the card network `/decide` saved.
+    #[test]
+    fn feedback_uses_the_card_network_bucket_size_decide_uses() {
+        // Default bucket 200; VISA cards overridden to 225 (as Autopilot sets it).
+        let config = SrV3InputConfig {
+            defaultLatencyThreshold: None,
+            defaultBucketSize: Some(200),
+            defaultHedgingPercent: None,
+            defaultLowerResetFactor: None,
+            defaultUpperResetFactor: None,
+            defaultGatewayExtraScore: None,
+            subLevelInputConfig: Some(vec![SrV3SubLevelInputConfig {
+                paymentMethodType: None,
+                paymentMethod: Some("CARD".to_string()),
+                cardNetwork: Some("VISA".to_string()),
+                cardIsIn: None,
+                currency: None,
+                country: None,
+                authType: None,
+                latencyThreshold: None,
+                bucketSize: Some(225),
+                hedgingPercent: None,
+                lowerResetFactor: None,
+                upperResetFactor: None,
+                gatewayExtraScore: None,
+                source: None,
+            }]),
+        };
+        let dimensions = |card_network: Option<String>| SrRoutingDimensions {
+            card_network,
+            card_isin: None,
+            currency: None,
+            country: None,
+            auth_type: None,
+        };
+
+        // The scoring context `/decide` saves for a VISA card payment.
+        let context = get_default_gateway_scoring_data(
+            "merchant_1".to_string(),
+            "ORDER_PAYMENT".to_string(),
+            PaymentInstrument::parse("card", Some("debit")).expect("valid instrument"),
+            false,
+            false,
+            time::OffsetDateTime::now_utc(),
+            None,
+            Some("VISA".to_string()),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+        );
+        let decide_bucket = get_sr_v3_bucket_size(
+            Some(config.clone()),
+            "CARD",
+            "DEBIT",
+            &dimensions(context.cardSwitchProvider.clone()),
+            true,
+        );
+
+        // `/update-gateway-score` rebuilds the card info from that context.
+        let payload = serde_json::from_value(serde_json::json!({
+            "merchantId": "merchant_1",
+            "gateway": "stripe",
+            "status": "CHARGED",
+            "paymentId": "pay_1",
+        }))
+        .expect("valid update-gateway-score body");
+        let card_info = get_txn_card_info_from_api_payload(payload, context);
+        let feedback_bucket = get_sr_v3_bucket_size(
+            Some(config),
+            "CARD",
+            "DEBIT",
+            &dimensions(card_info.cardSwitchProvider),
+            true,
+        );
+
+        assert_eq!(decide_bucket, Some(225));
+        assert_eq!(feedback_bucket, decide_bucket);
+    }
+}
