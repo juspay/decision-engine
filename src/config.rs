@@ -354,12 +354,17 @@ const DEFAULT_JWT_SECRET: &str = "change_me_in_production_use_32chars!!";
 pub struct AdminSecretConfig {
     /// Secret required in `x-admin-secret` header to call privileged endpoints (e.g. merchant create)
     pub secret: masking::Secret<String>,
+    /// Also accepted while callers move from it to `secret`, so the secret can be rotated without
+    /// rejecting callers still sending the old one. Remove it once every caller sends `secret`.
+    #[serde(default)]
+    pub previous_secret: Option<masking::Secret<String>>,
 }
 
 impl Default for AdminSecretConfig {
     fn default() -> Self {
         Self {
             secret: DEFAULT_ADMIN_SECRET.to_string().into(),
+            previous_secret: None,
         }
     }
 }
@@ -367,6 +372,13 @@ impl Default for AdminSecretConfig {
 impl AdminSecretConfig {
     pub fn is_default(&self) -> bool {
         self.secret.peek() == DEFAULT_ADMIN_SECRET
+    }
+
+    /// Whether `headers` carry `secret` or, during a rotation, `previous_secret`.
+    pub fn presented_in(&self, headers: &axum::http::HeaderMap) -> bool {
+        std::iter::once(&self.secret)
+            .chain(self.previous_secret.as_ref())
+            .any(|secret| crate::auth::presents_admin_secret(headers, secret.peek()))
     }
 }
 
@@ -1359,6 +1371,17 @@ impl GlobalConfig {
                 "admin_secret_secret",
             ))?;
 
+        if let Some(previous_secret) = self.admin_secret.previous_secret.take() {
+            self.admin_secret.previous_secret = Some(
+                secret_management_client
+                    .get_secret(previous_secret)
+                    .await
+                    .change_context(error::ConfigurationError::KmsDecryptError(
+                        "admin_secret_previous_secret",
+                    ))?,
+            );
+        }
+
         if !self.user_auth.two_factor_auth.secret_key.peek().is_empty() {
             self.user_auth.two_factor_auth.secret_key = secret_management_client
                 .get_secret(self.user_auth.two_factor_auth.secret_key.clone())
@@ -1495,6 +1518,26 @@ mod tests {
     struct TestDeser {
         #[serde(default)]
         pub secrets_management: SecretsManagementConfig,
+    }
+
+    #[test]
+    fn the_previous_admin_secret_is_accepted_until_removed() {
+        let headers = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(crate::auth::ADMIN_SECRET_HEADER, value.parse().unwrap());
+            headers
+        };
+        let mut config = AdminSecretConfig {
+            secret: "new-secret".to_string().into(),
+            previous_secret: Some("old-secret".to_string().into()),
+        };
+        assert!(config.presented_in(&headers("new-secret")));
+        assert!(config.presented_in(&headers("old-secret")));
+        assert!(!config.presented_in(&headers("other-secret")));
+
+        config.previous_secret = None;
+        assert!(config.presented_in(&headers("new-secret")));
+        assert!(!config.presented_in(&headers("old-secret")));
     }
 
     // Only the dev config opts into the placeholders.
