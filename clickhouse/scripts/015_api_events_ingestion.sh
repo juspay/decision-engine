@@ -48,7 +48,7 @@ ORDER BY (
     request_id,
     event_id
 )
-TTL created_at + INTERVAL 18 MONTH;
+TTL toDateTime(created_at) + INTERVAL 18 MONTH;
 
 DROP TABLE IF EXISTS analytics_api_events_mv;
 DROP TABLE IF EXISTS analytics_api_events_queue;

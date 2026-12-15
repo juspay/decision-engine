@@ -64,7 +64,7 @@ ORDER BY (
     flow_type,
     event_id
 )
-TTL created_at + INTERVAL 18 MONTH
+TTL toDateTime(created_at) + INTERVAL 18 MONTH
 SETTINGS allow_nullable_key = 1;
 
 DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets_mv;
@@ -101,7 +101,7 @@ ORDER BY (
     bucket_start,
     lookup_key
 )
-TTL bucket_start + INTERVAL 18 MONTH;
+TTL toDateTime(bucket_start) + INTERVAL 18 MONTH;
 
 CREATE TABLE IF NOT EXISTS analytics_payment_audit_lookup_summaries (
     merchant_id String,

@@ -1,4 +1,4 @@
-{{- if and .Values.analytics.enabled .Values.analytics.clickhouse.bootstrap.enabled -}}
+{{- if and .Values.analytics.enabled (or .Values.clickhouse.enabled .Values.analytics.clickhouse.bootstrap.enabled) -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -37,7 +37,7 @@ spec:
           command:
             - sh
             - -c
-            - until nc -z {{ .Values.analytics.clickhouse.host }} {{ .Values.analytics.clickhouse.nativePort }}; do echo waiting for clickhouse; sleep 2; done;
+            - until nc -z {{ include "decision-engine.clickhouseHost" . }} {{ .Values.analytics.clickhouse.nativePort }}; do echo waiting for clickhouse; sleep 2; done;
       {{- end }}
       containers:
         - name: analytics-clickhouse-init
@@ -66,7 +66,7 @@ spec:
             - name: SOURCE_URL
               value: {{ include "decision-engine.migrationSourceUrl" . | quote }}
             - name: CLICKHOUSE_HOST
-              value: {{ .Values.analytics.clickhouse.host | quote }}
+              value: {{ include "decision-engine.clickhouseHost" . | quote }}
             - name: CLICKHOUSE_PORT
               value: {{ .Values.analytics.clickhouse.nativePort | quote }}
             - name: CLICKHOUSE_DATABASE
@@ -77,7 +77,7 @@ spec:
               value: {{ .Values.analytics.clickhouse.password | quote }}
             # ClickHouse consumes Kafka itself, so these are the brokers as ClickHouse reaches them
             - name: ANALYTICS_KAFKA_BROKERS
-              value: {{ .Values.analytics.clickhouse.kafkaBrokerList | quote }}
+              value: {{ include "decision-engine.clickhouseKafkaBrokers" . | quote }}
             - name: ANALYTICS_KAFKA_API_TOPIC
               value: {{ .Values.analytics.kafka.apiTopic | quote }}
             - name: ANALYTICS_KAFKA_DOMAIN_TOPIC

@@ -160,14 +160,22 @@ decisionEngine:
     labels:
       component: decision-engine
 
-# The chart deploys no Kafka or ClickHouse. Turn this on once both hosts below point at running
-# servers, as Kafka has to be reachable when the pod starts or analytics stays off until a restart
+# Turns on the Decision Audit analytics. Point the hosts below at an existing Kafka and ClickHouse,
+# or set kafka.enabled and clickhouse.enabled to deploy both with the release, which then replaces
+# kafka.brokers, clickhouse.host and clickhouse.kafkaBrokerList. The pod waits for Kafka before it
+# starts, since analytics stays off until a restart if Kafka is down at boot
 analytics:
   enabled: false
   kafka:
     brokers: "kafka:19092"
     apiTopic: "decision-engine.analytics.api.v1"
     domainTopic: "decision-engine.analytics.domain.v1"
+    # Create both topics before the pod starts, with the image in kafka.image. Always on with
+    # kafka.enabled. Turn it on for an existing Kafka whose topics nothing else creates
+    topics:
+      create: false
+      partitions: 4
+      replicationFactor: 1
   clickhouse:
     host: "clickhouse"
     httpPort: 8123
@@ -179,10 +187,11 @@ analytics:
     apiConsumerGroup: "decision-engine-analytics-api-v1"
     domainConsumerGroup: "decision-engine-analytics-domain-v1"
     # Creates the analytics schema by running `clickhouse/scripts` from the source tarball at
-    # `image.version`, on every install and upgrade. It runs only when `analytics.enabled` is also
-    # true. The scripts are safe to run again and keep the stored events
+    # `image.version`, on every install and upgrade, when `analytics.enabled` is on. Always runs with
+    # clickhouse.enabled. Turn it on for an existing ClickHouse whose schema nothing else creates. The
+    # scripts are safe to run again and keep the stored events
     bootstrap:
-      enabled: true
+      enabled: false
       image:
         repository: "clickhouse/clickhouse-server"
         tag: "26.1"
@@ -191,6 +200,51 @@ analytics:
       securityContext:
         runAsUser: 101
         runAsGroup: 101
+
+# Single-node Kafka in KRaft mode, as docker-compose runs it. Used only with analytics.enabled.
+# kafka.image also creates the topics on an existing Kafka
+kafka:
+  enabled: false
+  image:
+    repository: apache/kafka
+    tag: "3.8.1"
+    pullPolicy: IfNotPresent
+  port: 9092
+  # JVM heap, as KAFKA_HEAP_OPTS
+  heapOpts: "-Xms512m -Xmx512m"
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+  resources: {}
+  # The image's `appuser`
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+  podSecurityContext:
+    fsGroup: 1000
+  nodeSelector: {}
+
+# Single-node ClickHouse, as docker-compose runs it. Used only with analytics.enabled. It takes its
+# database, user, password and ports from analytics.clickhouse
+clickhouse:
+  enabled: false
+  image:
+    repository: clickhouse/clickhouse-server
+    tag: "26.1"
+    pullPolicy: IfNotPresent
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+  resources: {}
+  # The image's `clickhouse` user
+  securityContext:
+    runAsUser: 101
+    runAsGroup: 101
+  podSecurityContext:
+    fsGroup: 101
+  nodeSelector: {}
 
 mysql:
   enabled: false
@@ -249,7 +303,7 @@ redis:
       size: 8Gi
 
 groovyRunner:
-  enabled: true
+  enabled: false
   # The image's `groovy` user, which owns /home/groovy. The root filesystem is
   # read-only; /tmp is an emptyDir.
   securityContext:

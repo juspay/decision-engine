@@ -4,7 +4,7 @@ A Helm chart for deploying the Decision Engine with PostgreSQL and Redis support
 
 ## Introduction
 
-This chart bootstraps a [Decision Engine](https://github.com/juspay/decision-engine) deployment on a Kubernetes cluster using the Helm package manager. It optionally deploys a PostgreSQL and Redis instance using the Bitnami charts as dependencies.
+This chart bootstraps a [Decision Engine](https://github.com/juspay/decision-engine) deployment on a Kubernetes cluster using the Helm package manager. It optionally deploys a PostgreSQL and Redis instance using the Bitnami charts as dependencies, and a single-node Kafka and ClickHouse for analytics.
 
 ## Prerequisites
 
@@ -299,31 +299,73 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 
 ### Analytics Configuration
 
-The chart can wire Decision Engine to external Kafka and ClickHouse analytics infrastructure. It
-deploys neither, so `analytics.enabled` stays off until both hosts point at running servers. Kafka has
-to be reachable when the pod starts, otherwise the server keeps analytics off until it restarts.
+Analytics needs Kafka and ClickHouse. Point the chart at existing servers, or set `kafka.enabled`
+and `clickhouse.enabled` to deploy a single node of each with the release, as docker-compose runs them.
+Both are off by default, and so is `analytics.enabled`.
 
-With `analytics.enabled`, a post-install/post-upgrade Job creates the ClickHouse database and runs
+```bash
+helm upgrade --install my-release ./helm-charts \
+  --set analytics.enabled=true --set kafka.enabled=true --set clickhouse.enabled=true
+```
+
+The server keeps analytics off until it restarts if Kafka is down when it starts, so the pod waits
+for Kafka first. With the chart's Kafka it also creates the two topics. Set
+`analytics.kafka.topics.create=true` to create them on an existing Kafka as well.
+
+With the chart's ClickHouse, a post-install/post-upgrade Job creates the database and runs
 `clickhouse/scripts` from the source tarball at `image.version`, the same scripts docker-compose runs.
 They are safe to run on every upgrade and keep the stored events. Set
-`analytics.clickhouse.bootstrap.enabled=false` when the schema is managed elsewhere.
+`analytics.clickhouse.bootstrap.enabled=true` to run them on an existing ClickHouse as well. It stays
+off there by default, as such a schema is usually managed elsewhere.
 
 | Name | Description | Value |
 |------|-------------|-------|
 | `analytics.enabled` | Enable analytics config in the Decision Engine deployment | `false` |
-| `analytics.kafka.brokers` | Kafka bootstrap brokers used by the API server producer | `"kafka:19092"` |
+| `analytics.kafka.brokers` | Kafka brokers for the server, unused with `kafka.enabled` | `"kafka:19092"` |
 | `analytics.kafka.apiTopic` | Raw API event topic | `"decision-engine.analytics.api.v1"` |
 | `analytics.kafka.domainTopic` | Domain analytics event topic | `"decision-engine.analytics.domain.v1"` |
-| `analytics.clickhouse.host` | External ClickHouse host | `"clickhouse"` |
+| `analytics.kafka.topics.create` | Create both topics on an existing Kafka before the pod starts, with `kafka.image`. Always on with `kafka.enabled` | `false` |
+| `analytics.kafka.topics.partitions` | Partitions of each topic | `4` |
+| `analytics.kafka.topics.replicationFactor` | Replication factor of each topic | `1` |
+| `analytics.clickhouse.host` | ClickHouse host, unused with `clickhouse.enabled` | `"clickhouse"` |
 | `analytics.clickhouse.httpPort` | ClickHouse HTTP port used by readers | `8123` |
 | `analytics.clickhouse.nativePort` | ClickHouse native port used by init jobs | `9000` |
 | `analytics.clickhouse.database` | ClickHouse analytics database | `"decision_engine_analytics"` |
 | `analytics.clickhouse.user` | ClickHouse user | `"decision_engine"` |
 | `analytics.clickhouse.password` | ClickHouse password | `"decision_engine"` |
-| `analytics.clickhouse.kafkaBrokerList` | Kafka brokers as ClickHouse reaches them | `"kafka:19092"` |
+| `analytics.clickhouse.kafkaBrokerList` | Kafka brokers as ClickHouse reaches them, unused with `kafka.enabled` | `"kafka:19092"` |
 | `analytics.clickhouse.apiConsumerGroup` | ClickHouse consumer group for the API topic | `"decision-engine-analytics-api-v1"` |
 | `analytics.clickhouse.domainConsumerGroup` | ClickHouse consumer group for the domain topic | `"decision-engine-analytics-domain-v1"` |
-| `analytics.clickhouse.bootstrap.enabled` | Create the ClickHouse schema when `analytics.enabled` is on | `true` |
+| `analytics.clickhouse.bootstrap.enabled` | Create the schema on an existing ClickHouse. Always on with `clickhouse.enabled` | `false` |
+
+The chart's own Kafka and ClickHouse replace `analytics.kafka.brokers`, `analytics.clickhouse.host`
+and `analytics.clickhouse.kafkaBrokerList`. ClickHouse takes its database, user, password and ports
+from `analytics.clickhouse`. Both run as non-root and keep their data on a PVC.
+
+| Name | Description | Value |
+|------|-------------|-------|
+| `kafka.enabled` | Deploy a single-node Kafka (KRaft) with the release | `false` |
+| `kafka.image.repository` | Kafka image, also used to create the topics | `apache/kafka` |
+| `kafka.image.tag` | Kafka image tag | `"3.8.1"` |
+| `kafka.port` | Kafka port | `9092` |
+| `kafka.heapOpts` | JVM heap, as `KAFKA_HEAP_OPTS` | `"-Xms512m -Xmx512m"` |
+| `kafka.persistence.enabled` | Keep Kafka data on a PVC, `emptyDir` otherwise | `true` |
+| `kafka.persistence.size` | Kafka PVC size | `8Gi` |
+| `kafka.persistence.storageClass` | Kafka PVC storage class | `""` |
+| `kafka.resources` | Kafka resources | `{}` |
+| `kafka.securityContext` | Kafka container securityContext, merged with `securityContext` | `{runAsUser: 1000, runAsGroup: 1000}` |
+| `kafka.podSecurityContext` | Kafka pod securityContext, merged with `podSecurityContext` | `{fsGroup: 1000}` |
+| `kafka.nodeSelector` | Kafka nodeSelector, `nodeSelector` when empty | `{}` |
+| `clickhouse.enabled` | Deploy a single-node ClickHouse with the release | `false` |
+| `clickhouse.image.repository` | ClickHouse image | `clickhouse/clickhouse-server` |
+| `clickhouse.image.tag` | ClickHouse image tag | `"26.1"` |
+| `clickhouse.persistence.enabled` | Keep ClickHouse data on a PVC, `emptyDir` otherwise | `true` |
+| `clickhouse.persistence.size` | ClickHouse PVC size | `8Gi` |
+| `clickhouse.persistence.storageClass` | ClickHouse PVC storage class | `""` |
+| `clickhouse.resources` | ClickHouse resources | `{}` |
+| `clickhouse.securityContext` | ClickHouse container securityContext, merged with `securityContext` | `{runAsUser: 101, runAsGroup: 101}` |
+| `clickhouse.podSecurityContext` | ClickHouse pod securityContext, merged with `podSecurityContext` | `{fsGroup: 101}` |
+| `clickhouse.nodeSelector` | ClickHouse nodeSelector, `nodeSelector` when empty | `{}` |
 
 ### Groovy Runner Configuration
 

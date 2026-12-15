@@ -203,6 +203,57 @@ Define the MySQL hostname
 {{- end }}
 
 {{/*
+Names of the Kafka and ClickHouse this chart deploys when kafka.enabled or clickhouse.enabled
+*/}}
+{{- define "decision-engine.kafkaName" -}}
+{{- printf "%s-kafka" (include "decision-engine.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "decision-engine.clickhouseName" -}}
+{{- printf "%s-clickhouse" (include "decision-engine.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+Kafka brokers for the Decision Engine and for ClickHouse's Kafka engine. The chart's own Kafka
+when kafka.enabled, the analytics values otherwise
+*/}}
+{{- define "decision-engine.kafkaBrokers" -}}
+{{- if .Values.kafka.enabled }}
+{{- printf "%s.%s.svc:%v" (include "decision-engine.kafkaName" .) .Release.Namespace .Values.kafka.port }}
+{{- else }}
+{{- .Values.analytics.kafka.brokers }}
+{{- end }}
+{{- end }}
+
+{{- define "decision-engine.clickhouseKafkaBrokers" -}}
+{{- if .Values.kafka.enabled }}
+{{- include "decision-engine.kafkaBrokers" . }}
+{{- else }}
+{{- .Values.analytics.clickhouse.kafkaBrokerList }}
+{{- end }}
+{{- end }}
+
+{{- define "decision-engine.clickhouseHost" -}}
+{{- if .Values.clickhouse.enabled }}
+{{- printf "%s.%s.svc" (include "decision-engine.clickhouseName" .) .Release.Namespace }}
+{{- else }}
+{{- .Values.analytics.clickhouse.host }}
+{{- end }}
+{{- end }}
+
+{{/*
+Pod securityContext: the chart-wide .Values.podSecurityContext with the component's keys laid over it
+Usage: include "decision-engine.podSecurityContext" (dict "global" .Values.podSecurityContext "component" .Values.x.podSecurityContext)
+*/}}
+{{- define "decision-engine.podSecurityContext" -}}
+{{- $sc := deepCopy (.global | default dict) -}}
+{{- range $key, $value := (.component | default dict) }}
+{{- $_ := set $sc $key $value }}
+{{- end }}
+{{- toYaml $sc }}
+{{- end }}
+
+{{/*
 Container securityContext: the chart-wide .Values.securityContext with the
 component's own keys laid over it. Keys are set one by one rather than with
 merge/mergeOverwrite, because those treat an explicit `false` as empty and
@@ -329,7 +380,7 @@ twice, which server-side apply rejects.
 - name: DECISION_ENGINE__ANALYTICS__KAFKA__ENABLED
   value: {{ ternary "true" "false" .Values.analytics.enabled | quote }}
 - name: DECISION_ENGINE__ANALYTICS__KAFKA__BROKERS
-  value: {{ .Values.analytics.kafka.brokers | quote }}
+  value: {{ include "decision-engine.kafkaBrokers" . | quote }}
 - name: DECISION_ENGINE__ANALYTICS__KAFKA__API_TOPIC
   value: {{ .Values.analytics.kafka.apiTopic | quote }}
 - name: DECISION_ENGINE__ANALYTICS__KAFKA__DOMAIN_TOPIC
@@ -337,7 +388,7 @@ twice, which server-side apply rejects.
 - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__ENABLED
   value: {{ ternary "true" "false" .Values.analytics.enabled | quote }}
 - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__URL
-  value: {{ printf "http://%s:%v" .Values.analytics.clickhouse.host .Values.analytics.clickhouse.httpPort | quote }}
+  value: {{ printf "http://%s:%v" (include "decision-engine.clickhouseHost" .) .Values.analytics.clickhouse.httpPort | quote }}
 - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__DATABASE
   value: {{ .Values.analytics.clickhouse.database | quote }}
 - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__USER
