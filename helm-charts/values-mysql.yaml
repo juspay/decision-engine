@@ -1,4 +1,4 @@
-# Use the MySQL image instead of the chart's PostgreSQL default.
+# MySQL instead of the PostgreSQL default
 image:
   repository: ghcr.io/juspay/decision-engine
 

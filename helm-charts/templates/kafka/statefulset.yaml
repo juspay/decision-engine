@@ -41,7 +41,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # The image reads every KAFKA_* variable as broker config, and service links would add some
+      # The image reads KAFKA_* vars as broker config, and service links would add some
       enableServiceLinks: false
       securityContext:
         {{- include "decision-engine.podSecurityContext" (dict "global" .Values.podSecurityContext "component" .Values.kafka.podSecurityContext) | nindent 8 }}

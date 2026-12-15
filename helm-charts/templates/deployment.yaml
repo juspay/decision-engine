@@ -16,7 +16,7 @@ spec:
   template:
     metadata:
       annotations:
-        # These values reach the pod through a Secret, so a change to them alone would not roll the pod
+        # Rolls the pod when a Secret value changes
         checksum/secret-values: {{ list .Values.decisionEngine.secrets.adminSecret .Values.decisionEngine.secrets.jwtSecret .Values.decisionEngine.hyperswitchService.apiKey | toJson | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -81,7 +81,7 @@ spec:
         {{- end }}
         {{- end }}
         {{- if $createTopics }}
-        # Waits for Kafka and creates the analytics topics, as the chart's Kafka does not auto-create them
+        # Creates the analytics topics once Kafka is up
         - name: create-kafka-topics
           image: "{{ .Values.kafka.image.repository }}:{{ .Values.kafka.image.tag }}"
           imagePullPolicy: {{ .Values.kafka.image.pullPolicy }}
@@ -125,10 +125,7 @@ spec:
               containerPort: {{ .targetPort }}
               protocol: {{ .protocol | default "TCP" }}
             {{- end }}
-          # The ConfigMap carries the full upstream config for this appVersion. Only the values that
-          # differ per deployment are overridden here, through DECISION_ENGINE__<section>__<key>
-          # (src/config.rs: prefix DECISION_ENGINE, separator __).
-          # A name also set in extraEnvVars is left to extraEnvVars so it is never listed twice
+          # Per-deployment config as DECISION_ENGINE__<section>__<key>. A name in extraEnvVars is left to it
           env:
           {{- $extraEnv := .Values.extraEnvVars | default dict }}
           {{- $chartEnv := include "decision-engine.env" . | fromYamlArray }}

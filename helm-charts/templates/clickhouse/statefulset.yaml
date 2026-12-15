@@ -58,8 +58,7 @@ spec:
             - name: native
               containerPort: 9000
               protocol: TCP
-          # The image creates this database and user on first start. The schema comes from the
-          # analytics ClickHouse Job
+          # The image creates the database and user, the Job creates the schema
           env:
             - name: CLICKHOUSE_DB
               value: {{ .Values.analytics.clickhouse.database | quote }}

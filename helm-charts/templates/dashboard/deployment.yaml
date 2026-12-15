@@ -15,7 +15,7 @@ spec:
   template:
     metadata:
       annotations:
-        # nginx reads the config only at startup.
+        # nginx reads the config only at startup
         checksum/nginx-config: {{ include (print $.Template.BasePath "/dashboard/configmap.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -32,7 +32,7 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       initContainers:
-        # The release tarball ships website/dist already built, so this only unpacks it.
+        # The tarball ships website/dist prebuilt, so this only unpacks it
         - name: fetch-dashboard
           image: "{{ .Values.dashboard.assets.image.repository }}:{{ .Values.dashboard.assets.image.tag }}"
           imagePullPolicy: {{ .Values.dashboard.assets.image.pullPolicy }}

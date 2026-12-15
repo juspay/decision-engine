@@ -49,8 +49,7 @@ spec:
               set -eo pipefail
               apt-get update -qq
               apt-get install -y -qq curl tar xz-utils libpq5 ca-certificates
-              # diesel_cli comes from the upstream installer rather than `cargo install`, which
-              # would compile it from source on every run (minutes) and needs a Rust toolchain.
+              # The release installer, as cargo install would compile diesel_cli on every run
               curl --proto '=https' --tlsv1.2 -LsSf "$DIESEL_INSTALLER" | sh
               export PATH="$HOME/.cargo/bin:$PATH"
               diesel --version

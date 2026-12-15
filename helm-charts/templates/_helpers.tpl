@@ -76,7 +76,7 @@ Create the name for the Dashboard
 {{- end }}
 
 {{/*
-Git reference the dashboard is built from. Defaults to the image tag, which is a released tag.
+Git ref of the dashboard, the image tag by default
 */}}
 {{- define "decision-engine.dashboardSourceRef" -}}
 {{- .Values.dashboard.assets.sourceRef | default .Values.image.version | default .Chart.AppVersion }}
@@ -203,7 +203,7 @@ Define the MySQL hostname
 {{- end }}
 
 {{/*
-Names of the Kafka and ClickHouse this chart deploys when kafka.enabled or clickhouse.enabled
+Names of the chart's Kafka and ClickHouse
 */}}
 {{- define "decision-engine.kafkaName" -}}
 {{- printf "%s-kafka" (include "decision-engine.fullname" .) | trunc 63 | trimSuffix "-" }}
@@ -214,8 +214,7 @@ Names of the Kafka and ClickHouse this chart deploys when kafka.enabled or click
 {{- end }}
 
 {{/*
-Kafka brokers for the Decision Engine and for ClickHouse's Kafka engine. The chart's own Kafka
-when kafka.enabled, the analytics values otherwise
+The chart's Kafka and ClickHouse when enabled, the analytics values otherwise
 */}}
 {{- define "decision-engine.kafkaBrokers" -}}
 {{- if .Values.kafka.enabled }}
@@ -242,8 +241,7 @@ when kafka.enabled, the analytics values otherwise
 {{- end }}
 
 {{/*
-Pod securityContext: the chart-wide .Values.podSecurityContext with the component's keys laid over it
-Usage: include "decision-engine.podSecurityContext" (dict "global" .Values.podSecurityContext "component" .Values.x.podSecurityContext)
+Pod securityContext, the chart-wide one with the component's keys laid over it
 */}}
 {{- define "decision-engine.podSecurityContext" -}}
 {{- $sc := deepCopy (.global | default dict) -}}
@@ -269,10 +267,8 @@ Usage: include "decision-engine.containerSecurityContext" (dict "global" .Values
 {{- end }}
 
 {{/*
-Environment the chart sets on the Decision Engine container, as a YAML list.
-deployment.yaml drops any entry whose name extraEnvVars also sets, so a deployment that already
-passes a variable through extraEnvVars keeps its own value and the container never lists a name
-twice, which server-side apply rejects.
+Env the chart sets on the server. deployment.yaml skips any name extraEnvVars also sets, as
+server-side apply rejects a repeated name
 */}}
 {{- define "decision-engine.env" -}}
 {{- if .Values.groovyRunner.enabled }}
@@ -375,8 +371,7 @@ twice, which server-side apply rejects.
 - name: DECISION_ENGINE__API_CLIENT__IDENTITY
   value: {{ . | quote }}
 {{- end }}
-# analytics.kafka.enabled / analytics.clickhouse.enabled are the real switches; there is
-# no top-level `analytics.enabled` field in the config schema.
+# The config has no analytics.enabled, so it drives both switches
 - name: DECISION_ENGINE__ANALYTICS__KAFKA__ENABLED
   value: {{ ternary "true" "false" .Values.analytics.enabled | quote }}
 - name: DECISION_ENGINE__ANALYTICS__KAFKA__BROKERS

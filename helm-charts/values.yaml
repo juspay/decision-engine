@@ -13,7 +13,7 @@ autoscaling:
 image:
   repository: ghcr.io/juspay/decision-engine/postgres
   pullPolicy: Always
-  # Also used as the git tag for migrations; use a released tag.
+  # Also the git tag the Jobs and dashboard fetch, so it must be a released tag
   version: "nightly-2026.12.09"
 
 imagePullSecrets: []
@@ -97,9 +97,6 @@ tolerations: []
 
 affinity: {}
 
-# Where the migration Job and the dashboard assets are fetched from. Point `repoUrl` at
-# a mirror when the cluster cannot reach github.com; override a `sourceUrl` below for a mirror that
-# does not serve GitHub-style `archive/refs/<kind>/<ref>.tar.gz` paths.
 source:
   repoUrl: https://github.com/juspay/decision-engine
 
@@ -118,7 +115,6 @@ decisionEngine:
     metricsEnabled: false
     ignoreErrors: true
     otelExporterOtlpEndpoint: "http://otel-collector:4317"
-    # Milliseconds per export request.
     otelExporterOtlpTimeout: 10000
   server:
     host: "0.0.0.0"
@@ -133,23 +129,15 @@ decisionEngine:
     maxCapacity: 5000
   secrets:
     openRouterPrivateKey: ""
-    # Admin secret for x-admin-secret calls and the JWT signing secret. Empty generates a random
-    # value, kept across helm upgrade.
     adminSecret: ""
     jwtSecret: ""
-    # Secret with the keys admin-secret, jwt-secret and hyperswitch-api-key (which may be empty).
-    # When set the chart creates no Secret of its own.
     existingSecret: ""
     secretsManager: "no_encryption"
     awsKms:
       keyId: "us-west-2"
       region: "abc"
-  # Hyperswitch, called for BIN enrichment on the routing path and for the GSM lookup.
   hyperswitchService:
-    # Empty skips every call to Hyperswitch. The shipped config carries a placeholder key that would
-    # otherwise send those calls to integ.hyperswitch.io.
     apiKey: ""
-    # Base URL including /api, e.g. http://<hyperswitch-router>/api. Empty keeps the config file value.
     baseUrl: ""
     tenantId: ""
   apiClient:
@@ -160,18 +148,12 @@ decisionEngine:
     labels:
       component: decision-engine
 
-# Turns on the Decision Audit analytics. Point the hosts below at an existing Kafka and ClickHouse,
-# or set kafka.enabled and clickhouse.enabled to deploy both with the release, which then replaces
-# kafka.brokers, clickhouse.host and clickhouse.kafkaBrokerList. The pod waits for Kafka before it
-# starts, since analytics stays off until a restart if Kafka is down at boot
 analytics:
   enabled: false
   kafka:
     brokers: "kafka:19092"
     apiTopic: "decision-engine.analytics.api.v1"
     domainTopic: "decision-engine.analytics.domain.v1"
-    # Create both topics before the pod starts, with the image in kafka.image. Always on with
-    # kafka.enabled. Turn it on for an existing Kafka whose topics nothing else creates
     topics:
       create: false
       partitions: 4
@@ -186,23 +168,16 @@ analytics:
     kafkaBrokerList: "kafka:19092"
     apiConsumerGroup: "decision-engine-analytics-api-v1"
     domainConsumerGroup: "decision-engine-analytics-domain-v1"
-    # Creates the analytics schema by running `clickhouse/scripts` from the source tarball at
-    # `image.version`, on every install and upgrade, when `analytics.enabled` is on. Always runs with
-    # clickhouse.enabled. Turn it on for an existing ClickHouse whose schema nothing else creates. The
-    # scripts are safe to run again and keep the stored events
     bootstrap:
       enabled: false
       image:
         repository: "clickhouse/clickhouse-server"
         tag: "26.1"
         pullPolicy: "IfNotPresent"
-      # The image's `clickhouse` user
       securityContext:
         runAsUser: 101
         runAsGroup: 101
 
-# Single-node Kafka in KRaft mode, as docker-compose runs it. Used only with analytics.enabled.
-# kafka.image also creates the topics on an existing Kafka
 kafka:
   enabled: false
   image:
@@ -210,14 +185,12 @@ kafka:
     tag: "3.8.1"
     pullPolicy: IfNotPresent
   port: 9092
-  # JVM heap, as KAFKA_HEAP_OPTS
   heapOpts: "-Xms512m -Xmx512m"
   persistence:
     enabled: true
     size: 8Gi
     storageClass: ""
   resources: {}
-  # The image's `appuser`
   securityContext:
     runAsUser: 1000
     runAsGroup: 1000
@@ -225,8 +198,6 @@ kafka:
     fsGroup: 1000
   nodeSelector: {}
 
-# Single-node ClickHouse, as docker-compose runs it. Used only with analytics.enabled. It takes its
-# database, user, password and ports from analytics.clickhouse
 clickhouse:
   enabled: false
   image:
@@ -238,7 +209,6 @@ clickhouse:
     size: 8Gi
     storageClass: ""
   resources: {}
-  # The image's `clickhouse` user
   securityContext:
     runAsUser: 101
     runAsGroup: 101
@@ -253,8 +223,7 @@ mysql:
   image:
     repository: bitnamilegacy/mysql
     tag: 8.0.35-debian-11-r3
-  # The server connects as auth.username (default root) with auth.rootPassword, so a non-root
-  # username also needs its password in rootPassword. MySQL is the legacy path
+  # The server logs in with auth.rootPassword, so a non-root username needs its password there too
   auth:
     rootPassword: "root"
     database: "jdb"
@@ -263,9 +232,6 @@ mysql:
       enabled: true
       size: 8Gi
 
-# PostgreSQL sub-chart, used when `decisionEngine.usePostgreSQL` is true.
-# Set `enabled: false` and point `hostname` at an existing server when running inside a stack that
-# already has one - two enabled sub-charts in the same release would both claim `<release>-postgresql`.
 postgresql:
   enabled: true
   hostname: ""
@@ -282,7 +248,6 @@ postgresql:
       enabled: true
       size: 8Gi
 
-# Redis sub-chart. Same collision caveat as postgresql above.
 redis:
   enabled: true
   hostname: ""
@@ -342,9 +307,6 @@ groovyRunner:
     labels:
       component: groovy-runner
 
-# The dashboard: `website/dist`, which ships already built in the release tarball. An init container
-# unpacks it into a volume and nginx serves it, proxying the API prefix to the Decision Engine so
-# both answer on one origin (the application has no CORS layer). Nothing is built or pulled here.
 dashboard:
   enabled: true
   replicaCount: 1
@@ -362,7 +324,6 @@ dashboard:
         memory: 64Mi
       limits:
         memory: 256Mi
-  # Runs as uid 101 and keeps its pid and cache files under /tmp, so it starts as non-root
   nginx:
     repository: nginxinc/nginx-unprivileged
     tag: alpine
@@ -374,9 +335,9 @@ dashboard:
     type: ClusterIP
     port: 80
   containerPort: 8080
-  # -- Path the bundle is served from. Baked in at build time by website/vite.config.ts
+  # -- Must match website/vite.config.ts
   basePath: /decision-engine/
-  # -- Path prefix proxied to the Decision Engine. Must match `website/src/lib/api.ts`
+  # -- Must match website/src/lib/api.ts
   apiBasePath: /decision-engine/api
   proxyReadTimeout: 60s
   ingress:
@@ -393,8 +354,6 @@ dbMigration:
   version: ""
   postgresql:
     enabled: true
-    # -- The Job installs packages with apt-get, so it runs as root with only the capabilities
-    # apt-get and dpkg need. Every other container in the chart stays non-root
     securityContext:
       runAsUser: 0
       runAsGroup: 0
@@ -410,13 +369,10 @@ dbMigration:
           - SETGID
     image:
       registry: docker.io
-      # -- Base image for the migration Job. It needs `bash`, `apt-get` and network access: the Job
-      # installs diesel_cli into it, as the hyperswitch-app chart does
       repository: debian:trixie-slim
       pullPolicy: "IfNotPresent"
     migrations:
       path: "migrations_pg"
-    # -- Installer used to place diesel_cli in the migration Job, pinned to a diesel release
     dieselInstaller: https://github.com/diesel-rs/diesel/releases/download/v2.4.1/diesel_cli-installer.sh
   mysql:
     enabled: false
@@ -445,7 +401,6 @@ routingConfig:
     enabled: false
     mountPath: /app
 
-# Values may be plain or a `valueFrom` reference (e.g. a Secret key).
 extraEnvVars: {}
   # Simple value example:
   # MY_VAR: "my-value"

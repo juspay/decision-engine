@@ -51,7 +51,7 @@ spec:
           args:
             - |-
               set -eu
-              # The same scripts docker-compose runs, taken from the tag the server runs
+              # The scripts docker-compose runs, at the server's tag
               wget -q -T 60 -O decision-engine.tar.gz "$SOURCE_URL"
               tar -xzf decision-engine.tar.gz --strip-components=1 --wildcards '*/clickhouse/scripts/*'
               clickhouse-client --host "$CLICKHOUSE_HOST" --port "$CLICKHOUSE_PORT" \
@@ -75,7 +75,7 @@ spec:
               value: {{ .Values.analytics.clickhouse.user | quote }}
             - name: CLICKHOUSE_PASSWORD
               value: {{ .Values.analytics.clickhouse.password | quote }}
-            # ClickHouse consumes Kafka itself, so these are the brokers as ClickHouse reaches them
+            # Brokers as ClickHouse reaches them
             - name: ANALYTICS_KAFKA_BROKERS
               value: {{ include "decision-engine.clickhouseKafkaBrokers" . | quote }}
             - name: ANALYTICS_KAFKA_API_TOPIC

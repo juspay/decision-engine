@@ -7,13 +7,13 @@ metadata:
     {{- include "decision-engine.labels" . | nindent 4 }}
     app.kubernetes.io/component: {{ .Values.dashboard.metadata.labels.component }}
 data:
-  # Serves the bundle and proxies the API prefix, which the bundle calls on its own origin.
+  # Serves the bundle and proxies the API on the same origin
   default.conf: |
     server {
         listen {{ .Values.dashboard.containerPort }};
         server_name _;
         root /usr/share/nginx/html;
-        # Path-only redirects; nginx would otherwise use its listen port, not the Ingress one.
+        # Path-only redirects, else nginx uses its listen port instead of the Ingress one
         absolute_redirect off;
 
         location = /healthz {
@@ -22,7 +22,7 @@ data:
         }
 
         location {{ .Values.dashboard.apiBasePath | trimSuffix "/" }}/ {
-            # The trailing slash strips the prefix.
+            # The trailing slash strips the prefix
             proxy_pass http://{{ include "decision-engine.fullname" . }}:{{ (first .Values.service.ports).port }}/;
             proxy_http_version 1.1;
             proxy_set_header Host $host;
@@ -32,7 +32,7 @@ data:
             proxy_read_timeout {{ .Values.dashboard.proxyReadTimeout }};
         }
 
-        # SPA fallback for client-side routes.
+        # SPA fallback for client-side routes
         location {{ .Values.dashboard.basePath }} {
             try_files $uri $uri/ {{ .Values.dashboard.basePath }}index.html;
         }

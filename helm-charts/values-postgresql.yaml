@@ -1,4 +1,4 @@
-# PostgreSQL profile. Matches the chart defaults, kept as an explicit example.
+# PostgreSQL profile, same as the defaults
 decisionEngine:
   useMySQL: false
   usePostgreSQL: true
