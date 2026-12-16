@@ -1,26 +1,48 @@
-import { useState } from 'react'
-import { X } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { X, Upload, ClipboardPaste } from 'lucide-react'
+import {
+  parseValueList,
+  summarizeValueList,
+  type ParsedValueList,
+  type ValueListRules,
+} from '../../../features/routing/euclid/valueList'
 
 /** Values past this many are hidden behind a toggle, so a 500-value list stays a few lines tall. */
 const COLLAPSED_LIMIT = 8
 
+/** A list holds at most 10,000 short values, so a file this large is not one. */
+const MAX_FILE_BYTES = 2 * 1024 * 1024
+
+/** Invalid values named individually in the confirmation before the rest are counted. */
+const MAX_SHOWN_REJECTIONS = 5
+
 /**
  * Free-text list of values for a list-type routing key, where the choices are the merchant's own
  * data rather than a fixed vocabulary, so `SearchableSelect` has nothing to offer.
+ *
+ * A list can be typed, pasted or uploaded as a CSV. An upload is read in the browser and parsed
+ * into the values below; the file itself is never sent anywhere or kept.
  */
 export function ValueListInput({
   values,
   onChange,
+  rules = {},
   placeholder = 'Add values…',
   dataCy,
 }: {
   values: string[]
   onChange: (values: string[]) => void
+  rules?: ValueListRules
   placeholder?: string
   dataCy?: string
 }) {
   const [draft, setDraft] = useState('')
   const [expanded, setExpanded] = useState(false)
+  const [pending, setPending] = useState<ParsedValueList | null>(null)
+  const [pasteOpen, setPasteOpen] = useState(false)
+  const [pasteText, setPasteText] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
 
   function commit(raw: string) {
     // Typing or pasting a comma-separated run adds each value, which is how most lists arrive.
@@ -33,76 +55,217 @@ export function ValueListInput({
     setDraft('')
   }
 
+  /** Nothing is added until the counts have been shown and confirmed. */
+  function review(text: string) {
+    setError(null)
+    const result = parseValueList(text, rules, values)
+    if (result.total === 0) {
+      setError('No values found in that list.')
+      return
+    }
+    setPending(result)
+  }
+
+  async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    // Cleared so the same file can be picked again after a cancel.
+    e.target.value = ''
+    if (!file) return
+    if (file.size > MAX_FILE_BYTES) {
+      setError('That file is too large to be a value list.')
+      return
+    }
+    try {
+      review(await file.text())
+    } catch {
+      setError('That file could not be read.')
+    }
+  }
+
+  function applyPending() {
+    if (pending) onChange([...values, ...pending.valid])
+    dismissPending()
+  }
+
+  function dismissPending() {
+    setPending(null)
+    setPasteOpen(false)
+    setPasteText('')
+  }
+
   const shown = expanded ? values : values.slice(0, COLLAPSED_LIMIT)
   const hidden = values.length - shown.length
 
   return (
-    <div
-      data-cy={dataCy}
-      className="flex w-full flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-transparent px-2 py-1.5 dark:border-[#222226]"
-    >
-      {shown.map((value) => (
-        <span
-          key={value}
-          className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs dark:bg-[#1c1c24]"
-        >
-          {value}
+    <div data-cy={dataCy} className="flex w-full flex-col gap-1.5">
+      <div className="flex w-full flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-transparent px-2 py-1.5 dark:border-[#222226]">
+        {shown.map((value) => (
+          <span
+            key={value}
+            className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs dark:bg-[#1c1c24]"
+          >
+            {value}
+            <button
+              type="button"
+              onClick={() => onChange(values.filter((v) => v !== value))}
+              aria-label={`Remove ${value}`}
+              className="text-slate-400 transition-colors hover:text-red-600"
+            >
+              <X size={11} />
+            </button>
+          </span>
+        ))}
+
+        {hidden > 0 && (
           <button
             type="button"
-            onClick={() => onChange(values.filter((v) => v !== value))}
-            aria-label={`Remove ${value}`}
-            className="text-slate-400 transition-colors hover:text-red-600"
+            onClick={() => setExpanded(true)}
+            className="rounded px-1.5 py-0.5 text-xs text-slate-500 hover:text-brand-500 dark:text-slate-400"
           >
-            <X size={11} />
+            +{hidden} more
           </button>
-        </span>
-      ))}
+        )}
+        {expanded && values.length > COLLAPSED_LIMIT && (
+          <button
+            type="button"
+            onClick={() => setExpanded(false)}
+            className="rounded px-1.5 py-0.5 text-xs text-slate-500 hover:text-brand-500 dark:text-slate-400"
+          >
+            Show fewer
+          </button>
+        )}
 
-      {hidden > 0 && (
+        <input
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ',') {
+              e.preventDefault()
+              commit(draft)
+            } else if (e.key === 'Backspace' && !draft && values.length > 0) {
+              onChange(values.slice(0, -1))
+            }
+          }}
+          onBlur={() => commit(draft)}
+          placeholder={values.length > 0 ? '' : placeholder}
+          aria-label="Add a value"
+          className="min-w-[6rem] flex-1 bg-transparent px-1 py-0.5 text-sm focus:outline-none"
+        />
+
+        {values.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onChange([])}
+            className="shrink-0 px-1 text-xs text-slate-500 transition-colors hover:text-red-600 dark:text-slate-400"
+          >
+            Clear
+          </button>
+        )}
+      </div>
+
+      <div className="flex items-center gap-3 text-xs">
         <button
           type="button"
-          onClick={() => setExpanded(true)}
-          className="rounded px-1.5 py-0.5 text-xs text-slate-500 hover:text-brand-500 dark:text-slate-400"
+          onClick={() => fileRef.current?.click()}
+          data-cy="value-list-upload"
+          className="inline-flex items-center gap-1 text-slate-500 transition-colors hover:text-brand-500 dark:text-slate-400"
         >
-          +{hidden} more
+          <Upload size={12} /> Upload CSV
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            setPasteOpen((open) => !open)
+            setError(null)
+          }}
+          className="inline-flex items-center gap-1 text-slate-500 transition-colors hover:text-brand-500 dark:text-slate-400"
+        >
+          <ClipboardPaste size={12} /> Paste list
+        </button>
+        {values.length > 0 && (
+          <span className="ml-auto text-slate-400">
+            {values.length} value{values.length === 1 ? '' : 's'}
+          </span>
+        )}
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".csv,.txt,text/csv,text/plain"
+          onChange={handleFile}
+          className="hidden"
+        />
+      </div>
+
+      {pasteOpen && !pending && (
+        <div className="flex flex-col gap-1.5">
+          <textarea
+            value={pasteText}
+            onChange={(e) => setPasteText(e.target.value)}
+            rows={4}
+            placeholder="One value per line, or comma separated"
+            aria-label="Paste a list of values"
+            className="w-full rounded-lg border border-slate-200 bg-transparent px-2 py-1.5 font-mono text-xs focus:outline-none dark:border-[#222226]"
+          />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => review(pasteText)}
+              className="rounded-lg border border-slate-200 px-2 py-1 text-xs transition-colors hover:border-brand-500 dark:border-[#222226]"
+            >
+              Review
+            </button>
+            <button
+              type="button"
+              onClick={dismissPending}
+              className="px-1 text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
-      {expanded && values.length > COLLAPSED_LIMIT && (
-        <button
-          type="button"
-          onClick={() => setExpanded(false)}
-          className="rounded px-1.5 py-0.5 text-xs text-slate-500 hover:text-brand-500 dark:text-slate-400"
-        >
-          Show fewer
-        </button>
-      )}
 
-      <input
-        type="text"
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ',') {
-            e.preventDefault()
-            commit(draft)
-          } else if (e.key === 'Backspace' && !draft && values.length > 0) {
-            onChange(values.slice(0, -1))
-          }
-        }}
-        onBlur={() => commit(draft)}
-        placeholder={values.length > 0 ? '' : placeholder}
-        aria-label="Add a value"
-        className="min-w-[6rem] flex-1 bg-transparent px-1 py-0.5 text-sm focus:outline-none"
-      />
+      {error && <p className="text-xs text-red-600">{error}</p>}
 
-      {values.length > 0 && (
-        <button
-          type="button"
-          onClick={() => onChange([])}
-          className="shrink-0 px-1 text-xs text-slate-500 transition-colors hover:text-red-600 dark:text-slate-400"
+      {pending && (
+        <div
+          data-cy="value-list-confirm"
+          className="flex flex-col gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-xs dark:border-[#222226]"
         >
-          Clear
-        </button>
+          <p className="font-medium">{summarizeValueList(pending)}</p>
+
+          {pending.rejected.length > 0 && (
+            <ul className="flex flex-col gap-0.5 text-slate-500 dark:text-slate-400">
+              {pending.rejected.slice(0, MAX_SHOWN_REJECTIONS).map((item, index) => (
+                <li key={`${item.value}-${index}`}>
+                  <span className="font-mono">{item.value || '(empty)'}</span> — {item.reason}
+                </li>
+              ))}
+              {pending.rejected.length > MAX_SHOWN_REJECTIONS && (
+                <li>and {pending.rejected.length - MAX_SHOWN_REJECTIONS} more</li>
+              )}
+            </ul>
+          )}
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={applyPending}
+              disabled={pending.valid.length === 0}
+              className="rounded-lg border border-slate-200 px-2 py-1 transition-colors hover:border-brand-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#222226]"
+            >
+              Add {pending.valid.length} value{pending.valid.length === 1 ? '' : 's'}
+            </button>
+            <button
+              type="button"
+              onClick={dismissPending}
+              className="px-1 text-slate-500 hover:text-slate-700 dark:text-slate-400"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
     </div>
   )

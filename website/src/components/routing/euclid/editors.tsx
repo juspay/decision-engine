@@ -611,6 +611,7 @@ export function ConditionRowEditor({
               dataCy="cond-val"
               values={selectedValues}
               onChange={(vals) => onChange({ ...row, value: vals })}
+              rules={keyInfo}
             />
           </div>
         ) : isEnum && isMulti ? (
