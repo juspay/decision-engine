@@ -560,6 +560,9 @@ pub enum KeyDataType {
     StrValue,
     #[serde(rename = "global_ref")]
     GlobalRef,
+    /// A list of strings in the condition, matched against the one value the payment supplies.
+    #[serde(rename = "str_value_array")]
+    StrValueArray,
 }
 
 impl KeyDataType {
@@ -570,6 +573,7 @@ impl KeyDataType {
             Self::Udf => "udf",
             Self::StrValue => "str_value",
             Self::GlobalRef => "global_ref",
+            Self::StrValueArray => "str_value_array",
         }
     }
 }

@@ -659,6 +659,10 @@ impl PaymentFieldFilter {
             Some(KeyDataType::Integer) => {
                 Err("payment_fields cannot filter numeric fields; use min_amount and max_amount")
             }
+            // No payment carries a list key, so a filter on one would always be empty.
+            Some(KeyDataType::StrValueArray) => Err(
+                "payment_fields cannot filter list fields; filter the single-value field instead",
+            ),
             Some(_) => {
                 let country_name = matches!(
                     name,
