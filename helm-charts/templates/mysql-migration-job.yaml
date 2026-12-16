@@ -33,7 +33,7 @@ spec:
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
-          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.mysqlHost" . }} 3306; do echo waiting for mysql; sleep 2; done;']
+          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.mysqlHost" . }} {{ .Values.mysql.port }}; do echo waiting for mysql; sleep 2; done;']
       {{- end }}
       containers:
         - name: migration
@@ -52,14 +52,14 @@ spec:
             - -c
             - |
               # Download and execute SQL scripts (mysql client and curl ship with the image)
-              version={{ .Values.image.version }}
               host={{ include "decision-engine.mysqlHost" . }}
+              port={{ .Values.mysql.port }}
               db_name={{ .Values.mysql.auth.database  }}
               {{- range $url := .Values.dbMigration.mysql.scriptUrls }}
               echo "Downloading {{ $url }}"
               curl -sSL "{{ $url }}" -o /work/init.sql
               if [ -f /work/init.sql ]; then
-                mysql --host="$host" -u root -p"$MYSQL_ROOT_PASSWORD" -e "SOURCE /work/init.sql" $db_name
+                mysql --host="$host" --port="$port" -u root -p"$MYSQL_ROOT_PASSWORD" -e "SOURCE /work/init.sql" $db_name
               else
                 echo "Error: /work/init.sql not found"
                 exit 1

@@ -7,11 +7,13 @@ set -eu
 CLICKHOUSE_DATABASE="${CLICKHOUSE_DATABASE:-default}"
 CLICKHOUSE_USER="${CLICKHOUSE_USER:-default}"
 CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-}"
-DOMAIN_GROUP_NAME="${ANALYTICS_KAFKA_DOMAIN_TOPIC}"
-SUMMARY_BUCKET_GROUP_NAME="${ANALYTICS_KAFKA_DOMAIN_TOPIC}_payment_audit_summary_buckets"
-LOOKUP_SUMMARY_GROUP_NAME="${ANALYTICS_KAFKA_DOMAIN_TOPIC}_payment_audit_lookup_summaries"
+CLICKHOUSE_HOST="${CLICKHOUSE_HOST:-localhost}"
+CLICKHOUSE_PORT="${CLICKHOUSE_PORT:-9000}"
+DOMAIN_GROUP_NAME="${ANALYTICS_KAFKA_DOMAIN_GROUP:-${ANALYTICS_KAFKA_DOMAIN_TOPIC}}"
+SUMMARY_BUCKET_GROUP_NAME="${DOMAIN_GROUP_NAME}_payment_audit_summary_buckets"
+LOOKUP_SUMMARY_GROUP_NAME="${DOMAIN_GROUP_NAME}_payment_audit_lookup_summaries"
 
-auth_args="--database=${CLICKHOUSE_DATABASE} --user=${CLICKHOUSE_USER}"
+auth_args="--host=${CLICKHOUSE_HOST} --port=${CLICKHOUSE_PORT} --database=${CLICKHOUSE_DATABASE} --user=${CLICKHOUSE_USER}"
 if [ -n "${CLICKHOUSE_PASSWORD}" ]; then
   auth_args="${auth_args} --password=${CLICKHOUSE_PASSWORD}"
 fi
@@ -62,13 +64,11 @@ ORDER BY (
     flow_type,
     event_id
 )
-TTL created_at + INTERVAL 18 MONTH
+TTL toDateTime(created_at) + INTERVAL 18 MONTH
 SETTINGS allow_nullable_key = 1;
 
 DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets_mv;
-DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets;
 DROP TABLE IF EXISTS analytics_payment_audit_lookup_summaries_mv;
-DROP TABLE IF EXISTS analytics_payment_audit_lookup_summaries;
 DROP TABLE IF EXISTS analytics_domain_events_mv;
 DROP TABLE IF EXISTS analytics_payment_audit_summary_buckets_queue;
 DROP TABLE IF EXISTS analytics_payment_audit_lookup_summaries_queue;
@@ -101,7 +101,7 @@ ORDER BY (
     bucket_start,
     lookup_key
 )
-TTL bucket_start + INTERVAL 18 MONTH;
+TTL toDateTime(bucket_start) + INTERVAL 18 MONTH;
 
 CREATE TABLE IF NOT EXISTS analytics_payment_audit_lookup_summaries (
     merchant_id String,

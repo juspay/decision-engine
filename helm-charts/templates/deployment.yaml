@@ -15,10 +15,12 @@ spec:
       app.kubernetes.io/component: {{ .Values.decisionEngine.metadata.labels.component }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
+        # Rolls the pod when a Secret value changes
+        checksum/secret-values: {{ list .Values.decisionEngine.secrets.adminSecret .Values.decisionEngine.secrets.jwtSecret .Values.decisionEngine.hyperswitchService.apiKey | toJson | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
       labels:
         {{- include "decision-engine.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: {{ .Values.decisionEngine.metadata.labels.component }}
@@ -31,15 +33,17 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 35 }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- if .Values.initContainers.enabled }}
+      {{- $createTopics := and .Values.analytics.enabled (or .Values.kafka.enabled .Values.analytics.kafka.topics.create) }}
+      {{- if or .Values.initContainers.enabled $createTopics }}
       initContainers:
+        {{- if .Values.initContainers.enabled }}
         {{- if .Values.decisionEngine.usePostgreSQL }}
         - name: wait-for-postgresql
           image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
-          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.postgresqlHost" . }} 5432; do echo waiting for postgresql; sleep 2; done;']
+          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.postgresqlHost" . }} {{ .Values.postgresql.port }}; do echo waiting for postgresql; sleep 2; done;']
         {{- end }}
         {{- if .Values.decisionEngine.useRedis }}
         - name: wait-for-redis
@@ -47,21 +51,66 @@ spec:
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
-          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.redisHost" . }} 6379; do echo waiting for redis; sleep 2; done;']
+          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.redisHost" . }} {{ .Values.redis.port }}; do echo waiting for redis; sleep 2; done;']
         {{- end }}
+        {{- if .Values.groovyRunner.enabled }}
         - name: wait-for-groovy-runner
           image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
           command: ['sh', '-c', 'until nc -z {{ include "decision-engine.groovyRunnerName" . }} {{ .Values.groovyRunner.service.port }}; do echo waiting for groovy-runner; sleep 2; done;']
+        {{- end }}
         {{- if .Values.decisionEngine.useMySQL }}
         - name: wait-for-mysql
           image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
           securityContext:
             {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
-          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.mysqlHost" . }} 3306; do echo waiting for mysql; sleep 2; done;']
+          command: ['sh', '-c', 'until nc -z {{ include "decision-engine.mysqlHost" . }} {{ .Values.mysql.port }}; do echo waiting for mysql; sleep 2; done;']
+        {{- end }}
+        {{- if and .Values.analytics.enabled (not $createTopics) }}
+        {{- $broker := first (splitList "," (include "decision-engine.kafkaBrokers" .)) | trim }}
+        # Analytics stays off until a restart if Kafka is down at boot
+        - name: wait-for-kafka
+          image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
+          imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
+          command: ['sh', '-c', 'until nc -z {{ regexReplaceAll ":[0-9]+$" $broker "" }} {{ regexFind "[0-9]+$" $broker | default "9092" }}; do echo waiting for kafka; sleep 2; done;']
+        {{- end }}
+        {{- end }}
+        {{- if $createTopics }}
+        # Creates the analytics topics once Kafka is up
+        - name: create-kafka-topics
+          image: "{{ .Values.kafka.image.repository }}:{{ .Values.kafka.image.tag }}"
+          imagePullPolicy: {{ .Values.kafka.image.pullPolicy }}
+          securityContext:
+            {{- include "decision-engine.containerSecurityContext" (dict "global" .Values.securityContext "component" .Values.kafka.securityContext) | nindent 12 }}
+          command: ['/bin/bash', '-c']
+          #language=sh
+          args:
+            - |-
+              for topic in "$API_TOPIC" "$DOMAIN_TOPIC"; do
+                until /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$BROKERS" --create --if-not-exists \
+                  --topic "$topic" --partitions "$PARTITIONS" --replication-factor "$REPLICATION_FACTOR"; do
+                  echo "waiting for kafka"
+                  sleep 5
+                done
+              done
+          env:
+            - name: BROKERS
+              value: {{ include "decision-engine.kafkaBrokers" . | quote }}
+            - name: API_TOPIC
+              value: {{ .Values.analytics.kafka.apiTopic | quote }}
+            - name: DOMAIN_TOPIC
+              value: {{ .Values.analytics.kafka.domainTopic | quote }}
+            - name: PARTITIONS
+              value: {{ .Values.analytics.kafka.topics.partitions | quote }}
+            - name: REPLICATION_FACTOR
+              value: {{ .Values.analytics.kafka.topics.replicationFactor | quote }}
+            - name: KAFKA_HEAP_OPTS
+              value: "-Xmx256m"
         {{- end }}
       {{- end }}
       containers:
@@ -76,30 +125,18 @@ spec:
               containerPort: {{ .targetPort }}
               protocol: {{ .protocol | default "TCP" }}
             {{- end }}
+          # Per-deployment config as DECISION_ENGINE__<section>__<key>. A name in extraEnvVars is left to it
           env:
-            - name: GROOVY_RUNNER_HOST
-              value: "{{ include "decision-engine.groovyRunnerName" . }}:{{ .Values.groovyRunner.service.port }}"
-            {{- if .Values.groovyRunner.enabled }}
-            {{- include "decision-engine.groovyRunnerAuthTokenEnv" . | nindent 12 }}
-            {{- end }}
-            - name: DECISION_ENGINE__SERVER__ALLOW_PLACEHOLDER_SECRETS
-              value: {{ .Values.decisionEngine.server.allowPlaceholderSecrets | toString | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__ENABLED
-              value: {{ ternary "true" "false" .Values.analytics.enabled | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__KAFKA__BROKERS
-              value: {{ .Values.analytics.kafka.brokers | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__KAFKA__API_TOPIC
-              value: {{ .Values.analytics.kafka.apiTopic | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__KAFKA__DOMAIN_TOPIC
-              value: {{ .Values.analytics.kafka.domainTopic | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__URL
-              value: {{ printf "http://%s:%v" .Values.analytics.clickhouse.host .Values.analytics.clickhouse.httpPort | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__DATABASE
-              value: {{ .Values.analytics.clickhouse.database | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__USER
-              value: {{ .Values.analytics.clickhouse.user | quote }}
-            - name: DECISION_ENGINE__ANALYTICS__CLICKHOUSE__PASSWORD
-              value: {{ .Values.analytics.clickhouse.password | quote }}
+          {{- $extraEnv := .Values.extraEnvVars | default dict }}
+          {{- $chartEnv := include "decision-engine.env" . | fromYamlArray }}
+          {{- if and $chartEnv (hasKey (first $chartEnv) "Error") }}
+          {{- fail (printf "decision-engine.env does not render a valid YAML list: %v" (first $chartEnv).Error) }}
+          {{- end }}
+          {{- range $e := $chartEnv }}
+          {{- if not (hasKey $extraEnv $e.name) }}
+            - {{ toYaml $e | nindent 14 | trim }}
+          {{- end }}
+          {{- end }}
           {{- range $name, $value := .Values.extraEnvVars }}
             - name: {{ $name }}
             {{- if and (kindIs "map" $value) $value.valueFrom }}

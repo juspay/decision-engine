@@ -16,15 +16,17 @@ set -eu
 CLICKHOUSE_DATABASE="${CLICKHOUSE_DATABASE:-default}"
 CLICKHOUSE_USER="${CLICKHOUSE_USER:-default}"
 CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-}"
+CLICKHOUSE_HOST="${CLICKHOUSE_HOST:-localhost}"
+CLICKHOUSE_PORT="${CLICKHOUSE_PORT:-9000}"
 
-auth_args="--database=${CLICKHOUSE_DATABASE} --user=${CLICKHOUSE_USER}"
+auth_args="--host=${CLICKHOUSE_HOST} --port=${CLICKHOUSE_PORT} --database=${CLICKHOUSE_DATABASE} --user=${CLICKHOUSE_USER}"
 if [ -n "${CLICKHOUSE_PASSWORD}" ]; then
   auth_args="${auth_args} --password=${CLICKHOUSE_PASSWORD}"
 fi
 
 clickhouse-client ${auth_args} --multiquery <<SQL
 -- One row per recovered segment of a NON_LINEAR/tiered cluster, per snapshot. A GOOD (single-line)
--- cluster produces NO rows here — its whole-cluster `cost_fee_model` row already prices it. Keyed by
+-- cluster produces NO rows here — its whole-cluster cost_fee_model row already prices it. Keyed by
 -- (connector, account, merchant_id, report_date, cluster…, seg_idx) so a refit REPLACES cleanly.
 CREATE TABLE IF NOT EXISTS cost_fee_model_segment (
     report_date      Date,
