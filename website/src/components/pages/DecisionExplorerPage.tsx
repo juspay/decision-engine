@@ -19,7 +19,7 @@ import { CHART_TOOLTIP_ITEM_STYLE, CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYL
 import { DecideGatewayResponse, GatewayConnector, MultiObjectiveInfo, PaymentAuditEvent, PaymentAuditResponse, RankedPsp, UpdateScoreResponse } from '../../types/api'
 import { ROUTING_APPROACH_COLORS } from '../../lib/constants'
 import { smartRetryGateway } from '../../features/routing/simulator/decide'
-import { useDynamicRoutingConfig } from '../../hooks/useDynamicRoutingConfig'
+import { useDynamicRoutingConfig, type RoutingKeyType } from '../../hooks/useDynamicRoutingConfig'
 import { useDebitRoutingFlag } from '../../hooks/useDebitRoutingFlag'
 import { FEATURE_FLAGS } from '../../lib/featureFlags'
 import { overlayInsetClass } from '../../lib/embedMode'
@@ -425,7 +425,7 @@ function extractVolumeConnector(response: RuleEvaluateResponse) {
 }
 
 function mapRoutingTypeToRuleParamType(
-  keyType?: 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref'
+  keyType?: RoutingKeyType
 ): RuleEvaluateParams['type'] {
   if (keyType === 'enum') return 'enum_variant'
   if (keyType === 'integer') return 'number'
