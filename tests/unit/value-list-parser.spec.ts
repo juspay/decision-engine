@@ -10,8 +10,16 @@ import {
  * without a server or a browser; the upload that uses it is covered in tests/e2e.
  */
 
-/** The constraints config/development.toml declares for card_bins. */
-const BIN = { exact_length: 6, regex: '^[0-9]{6}$' }
+/**
+ * The constraints config/development.toml declares for card_bins, in the shape the API sends them:
+ * constraints the key does not set come back as null, not absent.
+ */
+const BIN = {
+  exact_length: 6,
+  regex: '^[0-9]{6}$',
+  min_length: null,
+  max_length: null,
+}
 
 test.describe('value list parsing', () => {
   test('reads a plain column', () => {
@@ -78,6 +86,13 @@ test.describe('value list parsing', () => {
       { value: '4242', reason: 'expected 6 characters, got 4' },
       { value: 'abcdef', reason: 'unexpected format' },
     ])
+  })
+
+  test('treats a null constraint as no constraint', () => {
+    // An unset length arrived as null and was read as a zero bound, rejecting every valid BIN.
+    expect(parseValueList('424242', { max_length: null }).valid).toEqual(['424242'])
+    expect(parseValueList('424242', { min_length: null }).valid).toEqual(['424242'])
+    expect(parseValueList('424242', { exact_length: null, regex: null }).valid).toEqual(['424242'])
   })
 
   test('accepts anything when the key declares no rules', () => {
