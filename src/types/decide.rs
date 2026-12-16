@@ -446,6 +446,28 @@ mod tests {
     }
 
     #[test]
+    fn a_list_key_takes_the_single_value_the_payment_supplies(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // A list key is declared in development.toml, but no request field carries one: the value
+        // comes from the scalar, so the parameters a request maps to must not gain a list key.
+        let config = config()?;
+        assert_eq!(
+            config.keys.keys.get("card_bins").map(|key| &key.data_type),
+            Some(&KeyDataType::StrValueArray)
+        );
+
+        let actual = serde_json::to_value(request()?.to_hybrid_request(&config)?)?;
+        let parameters = &actual["static_routing_request"]["parameters"];
+        assert_eq!(
+            parameters["card_bin"],
+            json!({"type": "str_value", "value": "001234"})
+        );
+        assert!(parameters.get("card_bins").is_none());
+        assert!(parameters.get("extended_card_bins").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn decide_maps_the_full_contract_to_existing_rule_keys(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let request = request()?;

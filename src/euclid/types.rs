@@ -714,3 +714,72 @@ impl crate::analytics::payload::ApiEventPayload for RoutingRequest {
         self.payment_id.as_deref()
     }
 }
+
+#[cfg(test)]
+mod list_key_tests {
+    use super::*;
+
+    fn context_of(pairs: Vec<(&str, Option<ValueType>)>) -> Context {
+        Context::new(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect::<HashMap<_, _>>(),
+        )
+    }
+
+    fn str_value(value: &str) -> Option<ValueType> {
+        Some(ValueType::StrValue(value.to_string()))
+    }
+
+    #[test]
+    fn the_list_key_type_round_trips_through_serde() {
+        let parsed: KeyDataType =
+            serde_json::from_str(r#""str_value_array""#).expect("the wire name parses");
+        assert_eq!(parsed, KeyDataType::StrValueArray);
+        assert_eq!(parsed.as_str(), "str_value_array");
+        assert_eq!(
+            serde_json::to_string(&KeyDataType::StrValueArray).expect("serializes"),
+            r#""str_value_array""#
+        );
+    }
+
+    #[test]
+    fn a_scalar_is_mirrored_onto_its_list_key() {
+        let ctx = context_of(vec![
+            ("card_bin", str_value("424242")),
+            ("extended_card_bin", str_value("42424242")),
+        ]);
+        assert_eq!(ctx.get("card_bins"), Some(&str_value("424242")));
+        assert_eq!(ctx.get("extended_card_bins"), Some(&str_value("42424242")));
+    }
+
+    #[test]
+    fn a_caller_supplied_list_value_is_kept() {
+        let ctx = context_of(vec![
+            ("card_bin", str_value("424242")),
+            ("card_bins", str_value("555555")),
+        ]);
+        assert_eq!(ctx.get("card_bins"), Some(&str_value("555555")));
+    }
+
+    #[test]
+    fn no_list_key_is_added_without_its_scalar() {
+        let ctx = context_of(vec![("amount", Some(ValueType::Number(1000)))]);
+        assert!(!ctx.contains_key("card_bins"));
+        assert!(!ctx.contains_key("extended_card_bins"));
+    }
+
+    #[test]
+    fn a_scalar_that_is_not_a_string_is_left_alone() {
+        // Only strings are compared against a list, so a number is not mirrored.
+        let ctx = context_of(vec![("card_bin", Some(ValueType::Number(424242)))]);
+        assert!(!ctx.contains_key("card_bins"));
+    }
+
+    #[test]
+    fn an_absent_scalar_value_adds_nothing() {
+        let ctx = context_of(vec![("card_bin", None)]);
+        assert!(!ctx.contains_key("card_bins"));
+    }
+}

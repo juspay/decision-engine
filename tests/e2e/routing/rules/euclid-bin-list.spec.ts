@@ -1,0 +1,117 @@
+import { test, expect } from '../../../fixtures/test'
+import { EuclidRuleBuilder } from '../../../pages/euclid-page'
+
+/**
+ * The list-type condition editor: `card_bins` is declared `str_value_array`, so the field renders a
+ * value list rather than a text box, and a few hundred BINs can arrive by CSV rather than by hand.
+ *
+ * The value list is not a SearchableSelect — the choices are the merchant's own BINs — so these
+ * locators address its own input, chips and confirmation rather than the portal-rendered dropdown
+ * the enum specs use.
+ */
+
+test.use({ viewport: { width: 1600, height: 1200 } })
+
+test.describe('BIN list conditions', () => {
+  let euclid: EuclidRuleBuilder
+
+  test.beforeEach(async ({ sharedPage }) => {
+    euclid = new EuclidRuleBuilder(sharedPage)
+    await euclid.goto('/routing/rules/new')
+    await euclid.addRuleBlock()
+    await euclid.selectCondLhs(0, 'card_bins')
+  })
+
+  /** The value list for the first condition of the first rule block. */
+  function valueList() {
+    return euclid.ruleBlock(0).locator('[data-cy="cond-val"]').first()
+  }
+
+  test('offers only membership operators for a list field', async () => {
+    const operator = euclid.ruleBlock(0).locator('select.cond-select').first()
+
+    await expect(operator.locator('option')).toHaveCount(2)
+    await expect(operator.locator('option', { hasText: 'is one of' }).first()).toHaveCount(1)
+    await expect(operator.locator('option', { hasText: 'is not one of' }).first()).toHaveCount(1)
+  })
+
+  test('adds typed values and removes them again', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+
+    await input.fill('424242')
+    await input.press('Enter')
+    await input.fill('555555')
+    await input.press('Enter')
+    await expect(list.getByText('2 values', { exact: true })).toBeVisible()
+
+    await list.getByRole('button', { name: 'Remove 424242' }).click()
+    await expect(list.getByText('1 value', { exact: true })).toBeVisible()
+  })
+
+  test('splits a comma-separated run into separate values', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+
+    await input.fill('424242,555555,401288')
+    await input.press('Enter')
+    await expect(list.getByText('3 values', { exact: true })).toBeVisible()
+  })
+
+  test('reviews a pasted list and discards it on cancel', async () => {
+    const list = valueList()
+    await list.getByRole('button', { name: 'Paste list' }).click()
+    await list
+      .getByRole('textbox', { name: 'Paste a list of values' })
+      .fill('424242, 555555, 401288')
+    await list.getByRole('button', { name: 'Review' }).click()
+
+    const confirmation = list.locator('[data-cy="value-list-confirm"]')
+    await expect(confirmation).toContainText('3 values to add')
+
+    await confirmation.getByRole('button', { name: 'Cancel' }).click()
+    await expect(confirmation).toHaveCount(0)
+    await expect(list.getByText('values', { exact: false })).toHaveCount(0)
+  })
+
+  test('uploads a CSV, counting duplicates and rejections before adding', async () => {
+    const list = valueList()
+    // A header row, two good BINs, one too short, and a repeat of the first.
+    const csv = ['bin', '424242', '555555', '4242', '424242'].join('\n')
+
+    await list.locator('input[type="file"]').setInputFiles({
+      name: 'bins.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(csv),
+    })
+
+    const confirmation = list.locator('[data-cy="value-list-confirm"]')
+    await expect(confirmation).toBeVisible()
+    await expect(confirmation).toContainText('2 values to add')
+    await expect(confirmation).toContainText('1 duplicate')
+    await expect(confirmation).toContainText('1 invalid')
+    await expect(confirmation).toContainText('expected 6 characters')
+
+    await confirmation.getByRole('button', { name: 'Add 2 values' }).click()
+    await expect(confirmation).toHaveCount(0)
+    await expect(list.getByText('2 values', { exact: true })).toBeVisible()
+  })
+
+  test('collapses a long uploaded list', async () => {
+    const list = valueList()
+    const csv = Array.from({ length: 50 }, (_, index) => String(index).padStart(6, '0')).join('\n')
+
+    await list.locator('input[type="file"]').setInputFiles({
+      name: 'bins.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(csv),
+    })
+    await list.getByRole('button', { name: 'Add 50 values' }).click()
+
+    await expect(list.getByText('50 values', { exact: true })).toBeVisible()
+    // Eight chips are shown; the rest sit behind the toggle.
+    await expect(list.getByRole('button', { name: '+42 more' })).toBeVisible()
+    await list.getByRole('button', { name: '+42 more' }).click()
+    await expect(list.getByRole('button', { name: 'Show fewer' })).toBeVisible()
+  })
+})
