@@ -513,6 +513,59 @@ jobs:
           fi
           echo "✓ Tag pushed successfully!"
 
+  publish-helm-chart:
+    # Runs after the tag is pushed because the chart's migration Job and dashboard download source at that tag
+    needs: [create-tag, push-tag]
+    if: needs.create-tag.outputs.is_main == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4.3.1
+
+      - name: Package and push the chart
+        env:
+          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_REPO: oci://ghcr.io/${{ github.repository_owner }}/helm-charts
+        run: |
+          set -euo pipefail
+
+          # A chart version must be SemVer, so nightly-2026.12.09-rc1 becomes 2026.12.9-rc1
+          VERSION="${TAG_NAME#nightly-}"
+          DATE="${VERSION%%-*}"
+          SUFFIX=""
+          if [[ "$VERSION" == *-* ]]; then
+            SUFFIX="-${VERSION#*-}"
+          fi
+          IFS=. read -r YEAR MONTH DAY <<< "$DATE"
+          CHART_VERSION="$((10#$YEAR)).$((10#$MONTH)).$((10#$DAY))${SUFFIX//_/-}"
+          if [[ ! "$CHART_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: cannot turn tag ${TAG_NAME} into a chart version (got ${CHART_VERSION})"
+            exit 1
+          fi
+          echo "Chart version ${CHART_VERSION}, app version ${TAG_NAME}"
+
+          # The chart defaults to the images built by this run
+          TAG_NAME="$TAG_NAME" yq -i \
+            '.image.version = strenv(TAG_NAME) | .groovyRunner.image.version = strenv(TAG_NAME)' \
+            helm-charts/values.yaml
+
+          helm lint helm-charts
+          helm package helm-charts --version "$CHART_VERSION" --app-version "$TAG_NAME"
+
+          echo "$REGISTRY_TOKEN" | helm registry login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          helm push "decision-engine-${CHART_VERSION}.tgz" "$CHART_REPO"
+          echo "Published ${CHART_REPO}/decision-engine:${CHART_VERSION}"
+
   notify-completion:
     needs: [create-tag, push-tag]
     runs-on: ubuntu-latest
