@@ -687,6 +687,7 @@ impl From<DecidedGateway> for Layers {
             latency,
             multi_objective_info,
             volume_steer_info,
+            volume_commitment_test_cycle: _,
         } = decision;
         let cost: Option<CostSection> = multi_objective_info.map(Into::into);
         let volume_steering: Option<VolumeSteeringSection> = volume_steer_info.map(Into::into);

@@ -268,9 +268,7 @@ interface DebitRoutingFormState {
 
 interface SimulationConfig {
   totalPayments: string
-  // Number of transactions fired concurrently per batch. 1 = the original strictly
-  // sequential loop; higher values send more feedback per unit time so gateway scores
-  // move faster. Read once at run start (see `runSimulation`).
+  // Payments started per second; the run is throttled to it.
   tps: number
   // Inclusive amount range each multi-objective transaction's amount is drawn from
   // (uniform). Drives how much the fixed-fee term shows up in cost.
@@ -586,9 +584,7 @@ const SIMULATION_TOTAL_PAYMENTS = '5000'
  */
 const TX_TABLE_MAX_ROWS = 200
 
-// Default / ceiling for the parallel-requests (TPS) lever. 1 preserves the original
-// sequential cadence; the ceiling caps how many decide+feedback round-trips we fan out
-// at once so a slider drag can't flood the backend.
+// Default and ceiling for TPS (payments started per second).
 const DEFAULT_SIMULATION_TPS = 1
 const MAX_SIMULATION_TPS = 50
 
@@ -2482,10 +2478,19 @@ export function DecisionSimulatorPage() {
 
     const isMultiObjective = form.ranking_algorithm === 'SR_MULTI_OBJECTIVE'
 
-    // Parallel-requests (TPS) lever: how many transactions we keep in flight at once (the worker
-    // pool size below). Read once here so a mid-run slider change can't reshape an in-flight run.
-    // 1 reproduces the original strictly-sequential loop.
-    const concurrency = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(simulationConfig.tps) || 1))
+    // Read once so a mid-run change can't reshape an in-flight run.
+    const tps = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(simulationConfig.tps) || 1))
+    // Two seconds of requests in flight: the rate holds while a request takes under 2s.
+    const concurrency = tps * 2
+    const slotMs = 1000 / tps
+    let nextSlotAt = 0
+    // Claim the next send slot, never earlier than now, so a pause isn't followed by a burst.
+    const waitForSlot = async () => {
+      const now = Date.now()
+      const at = Math.max(nextSlotAt, now)
+      nextSlotAt = at + slotMs
+      if (at > now) await new Promise(resolve => setTimeout(resolve, at - now))
+    }
     const endpoint = simulationConfig.endpoint
 
     // One full transaction (decide → score → optional smart retry). Returns the row to
@@ -2692,6 +2697,10 @@ export function DecisionSimulatorPage() {
             continue
           }
 
+          if (dispatched >= total) return
+          await waitForSlot()
+          // Re-checked after the wait: the run may have been stopped, paused or finished meanwhile.
+          if (simulationAbortRef.current || !isCurrentRun() || simulationPausedRef.current) continue
           const i = dispatched
           if (i >= total) return
           dispatched++
@@ -4121,11 +4130,8 @@ export function DecisionSimulatorPage() {
               // just reset — stop rather than quietly mis-attribute it.
               simulationAbortRef.current = true
             }}
-            onLoad={({ gateways, ticket }) => {
-              // Who the payments may go to, and what each one is worth. The rate stays this page's
-              // own — a contract run goes as fast as any other — but the ticket is a contract term:
-              // every goal on the card is denominated in it, and the card derives it from the
-              // volume the document declares per contract day.
+            onLoad={({ gateways, ticket, tps, totalPayments }) => {
+              // The card sizes TPS × ticket to the declared daily volume.
               //
               // Both amount inputs are set, because which one a payment reads depends on the
               // ranking algorithm: SR routing sends `form.amount`, multi-objective draws from the
@@ -4141,11 +4147,13 @@ export function DecisionSimulatorPage() {
                 SIMULATION_AMOUNT_BOUND_MAX,
                 Math.max(SIMULATION_AMOUNT_BOUND_MIN, Math.round(ticket)),
               )
-              setSimulationConfig(c =>
-                c.minAmount === pinned && c.maxAmount === pinned
-                  ? c
-                  : { ...c, minAmount: pinned, maxAmount: pinned },
-              )
+              setSimulationConfig(c => ({
+                ...c,
+                minAmount: pinned,
+                maxAmount: pinned,
+                ...(tps == null ? {} : { tps }),
+                ...(totalPayments == null ? {} : { totalPayments: String(totalPayments) }),
+              }))
             }}
           />
         )}

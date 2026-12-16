@@ -535,6 +535,7 @@ pub async fn run_decider_flow(
                 latency: Some(cpu_time),
                 multi_objective_info: None,
                 volume_steer_info: None,
+                volume_commitment_test_cycle: false,
             })
         }
         _ => {
@@ -787,38 +788,46 @@ pub async fn run_decider_flow(
                         decider_flow.writer.multi_objective_info = Some(outcome.info);
                     }
 
-                    // Volume-commitment nudge runs last on its own flag; fails open when flag,
-                    // deps or plan is absent. Under hedging the flag is not even read.
-                    let volume_commitment_on = !hedging_on
-                        && functional_preferred_connector.is_none()
-                        && is_feature_enabled(
-                            volume_commitment::FEATURE_FLAG.to_string(),
-                            merchant_id_text.clone(),
-                            kvRedis(),
-                        )
-                        .await;
-                    if volume_commitment_on {
-                        if let Some(vc_deps) = volume_commitment::deps() {
-                            if let Some(plan) = vc_deps.state.load_plan(&merchant_id_text).await {
-                                // Sampling, not counting: the forecast already decided each PSP's
-                                // share of the eligible flow, so this payment only has to roll.
-                                let mut roll = || rand::random::<f64>();
-                                let outcome = volume_commitment::nudge::choose(
-                                    &currentGatewayScoreMap,
-                                    &plan,
-                                    chrono::Utc::now(),
-                                    &mut roll,
-                                );
-                                // Only an actual diversion relabels the approach.
-                                if let Some(chosen) = outcome.chosen {
-                                    decidedGateway = Some(chosen);
-                                    cost_fallbacks_override = Some(outcome.fallbacks);
-                                    decider_flow.writer.gwDeciderApproach =
-                                        T::GatewayDeciderApproach::SrSelectionVolumeCommitment;
-                                }
-                                decider_flow.writer.volume_steer_info = Some(outcome.info);
-                            }
+                    // VC nudge runs last; loaded under hedging too so test-cycle traffic is logged.
+                    let vc_deps = volume_commitment::deps();
+                    let volume_commitment_plan = match vc_deps {
+                        Some(vc_deps)
+                            if is_feature_enabled(
+                                volume_commitment::FEATURE_FLAG.to_string(),
+                                merchant_id_text.clone(),
+                                kvRedis(),
+                            )
+                            .await =>
+                        {
+                            let plan = vc_deps.state.load_plan(&merchant_id_text).await;
+                            // With no plan in Redis the marker still identifies a test cycle.
+                            decider_flow.writer.volume_commitment_test_cycle = match &plan {
+                                Some(plan) => plan.is_test_cycle(),
+                                None => vc_deps.state.test_cycle_marked(&merchant_id_text).await,
+                            };
+                            plan
                         }
+                        _ => None,
+                    };
+                    let steerable = !hedging_on && functional_preferred_connector.is_none();
+                    if let Some(plan) = volume_commitment_plan.filter(|_| steerable) {
+                        // Sampling, not counting: the forecast already decided each PSP's
+                        // share of the eligible flow, so this payment only has to roll.
+                        let mut roll = || rand::random::<f64>();
+                        let outcome = volume_commitment::nudge::choose(
+                            &currentGatewayScoreMap,
+                            &plan,
+                            chrono::Utc::now(),
+                            &mut roll,
+                        );
+                        // Only an actual diversion relabels the approach.
+                        if let Some(chosen) = outcome.chosen {
+                            decidedGateway = Some(chosen);
+                            cost_fallbacks_override = Some(outcome.fallbacks);
+                            decider_flow.writer.gwDeciderApproach =
+                                T::GatewayDeciderApproach::SrSelectionVolumeCommitment;
+                        }
+                        decider_flow.writer.volume_steer_info = Some(outcome.info);
                     }
 
                     let stateBindings = (
@@ -961,6 +970,9 @@ pub async fn run_decider_flow(
                                     .multi_objective_info
                                     .clone(),
                                 volume_steer_info: decider_flow.writer.volume_steer_info.clone(),
+                                volume_commitment_test_cycle: decider_flow
+                                    .writer
+                                    .volume_commitment_test_cycle,
                             })
                         }
                         None => Err((
