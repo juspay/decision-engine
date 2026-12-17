@@ -798,14 +798,14 @@ pub async fn run_decider_flow(
                         )
                         .await;
                     if volume_commitment_on {
-                        if let Some(vc_deps) = volume_commitment::deps() {
+                        if let Some(vc_deps) = volume_commitment::Deps::get() {
                             if let Some(plan) = vc_deps.state.load_plan(&merchant_id_text).await {
                                 // Sampling, not counting: the forecast already decided each PSP's
                                 // share of the eligible flow, so this payment only has to roll.
                                 let mut roll = || rand::random::<f64>();
-                                let outcome = volume_commitment::nudge::choose(
+                                let outcome = plan.nudge(
                                     &currentGatewayScoreMap,
-                                    &plan,
+                                    decidedGateway.as_deref(),
                                     chrono::Utc::now(),
                                     &mut roll,
                                 );
