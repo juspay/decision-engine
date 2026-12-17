@@ -27,6 +27,32 @@ test.describe('BIN list conditions', () => {
     return euclid.ruleBlock(0).locator('[data-cy="cond-val"]').first()
   }
 
+  test('shows the key its own example values in the empty field', async () => {
+    const input = valueList().locator('input[aria-label="Add a value"]')
+
+    await expect(input).toHaveAttribute('placeholder', 'e.g. 424242, 525252')
+
+    // The example follows the key, so an 8-digit key never suggests a value it would reject.
+    await euclid.selectCondLhs(0, 'extended_card_bins')
+    await expect(input).toHaveAttribute('placeholder', 'e.g. 42424242, 52525252')
+  })
+
+  test('offers a sample CSV built from the key', async ({ sharedPage }) => {
+    const [download] = await Promise.all([
+      sharedPage.waitForEvent('download'),
+      valueList().locator('[data-cy="value-list-sample"]').click(),
+    ])
+
+    expect(download.suggestedFilename()).toBe('card_bins-sample.csv')
+
+    const stream = await download.createReadStream()
+    const chunks: Buffer[] = []
+    for await (const chunk of stream) chunks.push(chunk as Buffer)
+
+    // The header is the key itself, so an uploaded copy of this file parses as the list it names.
+    expect(Buffer.concat(chunks).toString()).toBe('card_bins\n424242\n525252\n626262\n')
+  })
+
   test('offers only membership operators for a list field', async () => {
     const operator = euclid.ruleBlock(0).locator('select.cond-select').first()
 
