@@ -29,15 +29,16 @@ import {
 
 /**
  * What a run has to be given to drive traffic at the contract: the PSPs the document names, so
- * every payment is one the commitments can compete for, and the TPS × ticket that delivers the
+ * every payment is one the commitments can compete for, and the rate × ticket that delivers the
  * declared daily volume (`contractRunPlan`).
  */
 export type ContractRunPreset = {
   gateways: string[]
   /** Major units per payment, or null when the contract declares no daily volume to derive it
-   *  from — the page then keeps whatever amount and TPS it was already set to. */
+   *  from — the page then keeps whatever amount and rate it was already set to. */
   ticket: number | null
-  tps: number | null
+  /** Payments per second the run is throttled to. */
+  rate: number | null
   /** Payments that fill a test cycle; null on a calendar cycle. */
   totalPayments: number | null
 }
@@ -537,7 +538,7 @@ export function VolumeCommitmentRunChart({
   // amount rewritten underneath it.
   //
   // `expectedDailyTraffic` is a rate — so much value per contract day — and it is the figure every
-  // goal on this card is sized against; TPS × ticket is set to deliver it.
+  // goal on this card is sized against; rate × ticket is set to deliver it.
   const contractDaySecs = view.pacing?.daySecs ?? SECS_PER_DAY
   const declaredDaily = view.pacing?.expectedDailyTraffic ?? 0
   // A test cycle is restarted for the run, so the run lasts the whole cycle.
@@ -548,13 +549,13 @@ export function VolumeCommitmentRunChart({
   const preset = useRef<ContractRunPreset>({
     gateways: [],
     ticket: null,
-    tps: null,
+    rate: null,
     totalPayments: null,
   })
   preset.current = {
     gateways: rows.map((r) => r.name),
     ticket: plan?.ticket ?? null,
-    tps: plan?.tps ?? null,
+    rate: plan?.rate ?? null,
     totalPayments: plan?.totalPayments ?? null,
   }
   const onLoadRef = useRef(onLoad)

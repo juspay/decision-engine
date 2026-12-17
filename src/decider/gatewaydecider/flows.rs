@@ -236,7 +236,6 @@ pub async fn run_decider_flow(
                     latency: None,
                     multi_objective_info: None,
                     volume_steer_info: None,
-                    volume_commitment_test_cycle: false,
                 })
             } else {
                 decider_flow
@@ -562,7 +561,6 @@ pub async fn run_decider_flow(
                                 latency: None,
                                 multi_objective_info: None,
                                 volume_steer_info: None,
-                                volume_commitment_test_cycle: false,
                             })
                         }
                         None => Err((

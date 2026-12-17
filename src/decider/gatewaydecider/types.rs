@@ -475,8 +475,6 @@ pub struct DeciderState {
     pub multi_objective_info: Option<super::multi_objective::MultiObjectiveInfo>,
     /// Why the volume-commitment nudge did or did not move this payment.
     pub volume_steer_info: Option<super::volume_commitment::VolumeSteerInfo>,
-    /// The merchant's volume-commitment plan is on a test cycle, hedged payment or not.
-    pub volume_commitment_test_cycle: bool,
 }
 
 pub fn initial_decider_state(date_created: String) -> DeciderState {
@@ -523,7 +521,6 @@ pub fn initial_decider_state(date_created: String) -> DeciderState {
         gateway_reference_id: None,
         multi_objective_info: None,
         volume_steer_info: None,
-        volume_commitment_test_cycle: false,
         gateway_scoring_data: GatewayScoringData {
             merchantId: String::new(),
             instrument: PaymentInstrument::default(),
@@ -1716,9 +1713,6 @@ pub struct DecidedGateway {
     pub latency: Option<u64>,
     pub multi_objective_info: Option<super::multi_objective::MultiObjectiveInfo>,
     pub volume_steer_info: Option<super::volume_commitment::VolumeSteerInfo>,
-    /// Tells the decide route to log this decision to the test-cycle Redis log.
-    #[serde(skip)]
-    pub volume_commitment_test_cycle: bool,
 }
 
 #[derive(Debug, Serialize, Clone, Deserialize)]

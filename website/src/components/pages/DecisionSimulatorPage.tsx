@@ -268,8 +268,13 @@ interface DebitRoutingFormState {
 
 interface SimulationConfig {
   totalPayments: string
-  // Payments started per second; the run is throttled to it.
+  // Number of transactions fired concurrently per batch. 1 = the original strictly
+  // sequential loop; higher values send more feedback per unit time so gateway scores
+  // move faster. Read once at run start (see `runSimulation`).
   tps: number
+  // Payments started per second, or null for as fast as the backend answers. A contract run
+  // sets it so TPS × ticket matches the declared daily volume.
+  rate: number | null
   // Inclusive amount range each multi-objective transaction's amount is drawn from
   // (uniform). Drives how much the fixed-fee term shows up in cost.
   minAmount: number
@@ -584,7 +589,9 @@ const SIMULATION_TOTAL_PAYMENTS = '5000'
  */
 const TX_TABLE_MAX_ROWS = 200
 
-// Default and ceiling for TPS (payments started per second).
+// Default / ceiling for the parallel-requests (TPS) lever. 1 preserves the original
+// sequential cadence; the ceiling caps how many decide+feedback round-trips we fan out
+// at once so a slider drag can't flood the backend.
 const DEFAULT_SIMULATION_TPS = 1
 const MAX_SIMULATION_TPS = 50
 
@@ -604,6 +611,7 @@ const SIM_RETRYABLE_FAILURE_SHARE = 0.5
 const DEFAULT_SIMULATION_CONFIG: SimulationConfig = {
   totalPayments: SIMULATION_TOTAL_PAYMENTS,
   tps: DEFAULT_SIMULATION_TPS,
+  rate: null,
   minAmount: DEFAULT_SIMULATION_MIN_AMOUNT,
   maxAmount: DEFAULT_SIMULATION_MAX_AMOUNT,
   endpoint: 'decide_gateway',
@@ -2484,17 +2492,20 @@ export function DecisionSimulatorPage() {
 
     const isMultiObjective = form.ranking_algorithm === 'SR_MULTI_OBJECTIVE'
 
-    // Read once so a mid-run change can't reshape an in-flight run.
-    const tps = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(preset?.tps ?? simulationConfig.tps) || 1))
-    // Two seconds of requests in flight: the rate holds while a request takes under 2s.
-    const concurrency = tps * 2
-    const slotMs = 1000 / tps
+    // Parallel-requests (TPS) lever: how many transactions we keep in flight at once (the worker
+    // pool size below). Read once here so a mid-run slider change can't reshape an in-flight run.
+    // 1 reproduces the original strictly-sequential loop.
+    const rate = preset?.rate ?? simulationConfig.rate ?? null
+    const tps = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(simulationConfig.tps) || 1))
+    // A rate needs ~2s of its payments in flight to hold while a request takes under 2s.
+    const concurrency = rate ? Math.min(MAX_SIMULATION_TPS, Math.max(tps, Math.ceil(rate * 2))) : tps
     let nextSlotAt = 0
     // Claim the next send slot, never earlier than now, so a pause isn't followed by a burst.
     const waitForSlot = async () => {
+      if (!rate) return
       const now = Date.now()
       const at = Math.max(nextSlotAt, now)
-      nextSlotAt = at + slotMs
+      nextSlotAt = at + 1000 / rate
       if (at > now) await new Promise(resolve => setTimeout(resolve, at - now))
     }
     const endpoint = simulationConfig.endpoint
@@ -3987,6 +3998,31 @@ export function DecisionSimulatorPage() {
               )
             })()}
 
+            {showMoreInputs && (
+              <div className="flex w-[62px] flex-col gap-1.5">
+                <SurfaceLabel>
+                  <span title={`Payments started per second (1–${MAX_SIMULATION_TPS}). Empty = as fast as the backend answers. A volume contract sets it to deliver its declared daily volume.`}>Rate</span>
+                </SurfaceLabel>
+                <input
+                  type="number"
+                  min={1}
+                  max={MAX_SIMULATION_TPS}
+                  step={1}
+                  placeholder="max"
+                  value={simulationConfig.rate ?? ''}
+                  disabled={isSimulating}
+                  onChange={e => {
+                    const n = Math.round(Number(e.target.value))
+                    const rate = e.target.value === '' || !Number.isFinite(n) || n < 1
+                      ? null
+                      : Math.min(MAX_SIMULATION_TPS, n)
+                    setSimulationConfig(c => ({ ...c, rate }))
+                  }}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-sm font-semibold text-slate-800 focus:outline-none focus:border-brand-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#222226] dark:bg-[#0d0d13] dark:text-slate-100"
+                />
+              </div>
+            )}
+
             {/* Retry is always shown (not behind "More"). The invisible spacer matches the
                 SurfaceLabel height so the checkbox row lines up with the input row of the other
                 controls. Editable mid-run (read via smartRetryEnabledRef). */}
@@ -4136,8 +4172,8 @@ export function DecisionSimulatorPage() {
               // just reset — stop rather than quietly mis-attribute it.
               simulationAbortRef.current = true
             }}
-            onLoad={({ gateways, ticket, tps, totalPayments }) => {
-              // The card sizes TPS × ticket to the declared daily volume.
+            onLoad={({ gateways, ticket, rate, totalPayments }) => {
+              // The card sizes rate × ticket to the declared daily volume.
               //
               // Both amount inputs are set, because which one a payment reads depends on the
               // ranking algorithm: SR routing sends `form.amount`, multi-objective draws from the
@@ -4157,7 +4193,7 @@ export function DecisionSimulatorPage() {
                 ...c,
                 minAmount: pinned,
                 maxAmount: pinned,
-                ...(tps == null ? {} : { tps }),
+                ...(rate == null ? {} : { rate }),
                 ...(totalPayments == null ? {} : { totalPayments: String(totalPayments) }),
               }))
             }}

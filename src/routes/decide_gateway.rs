@@ -184,10 +184,9 @@ fn record_test_cycle_decision(
     decided: &DecidedGateway,
     routing_approach: &str,
 ) {
-    use crate::decider::gatewaydecider::volume_commitment::{steered_approach, test_cycle_log};
-    if !decided.volume_commitment_test_cycle {
-        return;
-    }
+    use crate::decider::gatewaydecider::volume_commitment::{
+        self as vc, steered_approach, test_cycle_log,
+    };
     // Hedged and pinned payments carry no steer info: they still count, unsteered.
     let info = decided.volume_steer_info.as_ref();
     let merchant_id = payload.merchant_id.clone();
@@ -204,7 +203,21 @@ fn record_test_cycle_decision(
             .unwrap_or_default(),
         run_id: info.and_then(|i| i.run_id.clone()),
     };
-    tokio::spawn(async move { test_cycle_log::record_decision(&merchant_id, &decision).await });
+    // Off the response path; the marker read is cached per pod, so unmarked merchants stop there.
+    tokio::spawn(async move {
+        if let Some(deps) = vc::deps() {
+            if deps.state.test_cycle_marked(&merchant_id).await
+                && crate::redis::feature::is_feature_enabled(
+                    vc::FEATURE_FLAG.to_string(),
+                    merchant_id.clone(),
+                    crate::feedback::constants::kvRedis(),
+                )
+                .await
+            {
+                test_cycle_log::record_decision(&merchant_id, &decision).await;
+            }
+        }
+    });
 }
 
 #[axum::debug_handler]
