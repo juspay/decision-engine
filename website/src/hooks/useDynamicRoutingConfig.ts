@@ -42,10 +42,11 @@ export interface RoutingKeyConfig {
   type: RoutingKeyType
   values: string[]
   // Carried so a value entered against this key can be checked by the key's own rules.
-  min_length?: number
-  max_length?: number
-  exact_length?: number
-  regex?: string
+  // Null, not absent, is how the API spells an unset constraint.
+  min_length?: number | null
+  max_length?: number | null
+  exact_length?: number | null
+  regex?: string | null
 }
 
 function parseRoutingConfig(config: RoutingConfig | null): ParsedRoutingKey[] {
