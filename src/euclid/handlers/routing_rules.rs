@@ -1803,11 +1803,12 @@ async fn refresh_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) 
         return;
     };
     // Marked now, not by the spawned forecast, so payments made before it lands are logged too.
-    if deps
-        .inputs
-        .load_configured(merchant_id)
-        .await
-        .is_some_and(|inputs| inputs.is_test_cycle())
+    if deps.config.allow_test_cycles
+        && deps
+            .inputs
+            .load_configured(merchant_id)
+            .await
+            .is_some_and(|inputs| inputs.is_test_cycle())
     {
         deps.state.mark_test_cycle(merchant_id).await;
     }
