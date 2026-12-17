@@ -129,20 +129,32 @@ test.describe('BIN list conditions', () => {
     await expect(list.getByText('3 values', { exact: true })).toBeVisible()
   })
 
-  test('reviews a pasted list and discards it on cancel', async () => {
+  test('discards a reviewed list on cancel', async () => {
     const list = valueList()
-    await list.getByRole('button', { name: 'Paste list' }).click()
-    await list
-      .getByRole('textbox', { name: 'Paste a list of values' })
-      .fill('424242, 555555, 401288')
-    await list.getByRole('button', { name: 'Review' }).click()
+    const input = list.locator('input[aria-label="Add a value"]')
+
+    // A list is only held for review when some of it fails the key; a clean one is added outright.
+    await pasteInto(input, '424242, 555555, 4012')
 
     const confirmation = list.locator('[data-cy="value-list-confirm"]')
-    await expect(confirmation).toContainText('3 values to add')
+    await expect(confirmation).toContainText('2 values to add')
 
     await confirmation.getByRole('button', { name: 'Cancel' }).click()
     await expect(confirmation).toHaveCount(0)
-    await expect(list.getByText('values', { exact: false })).toHaveCount(0)
+    await expect(list.locator('button[aria-label^="Remove "]')).toHaveCount(0)
+  })
+
+  test('a typed value the key rejects is not added', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+
+    await input.fill('42424')
+    await input.press('Enter')
+
+    // It stays in the field with the reason rather than becoming a chip the API would refuse.
+    await expect(list.getByText('expected 6 characters, got 5')).toBeVisible()
+    await expect(list.locator('button[aria-label^="Remove "]')).toHaveCount(0)
+    await expect(input).toHaveValue('42424')
   })
 
   test('uploads a CSV, counting duplicates and rejections before adding', async () => {
