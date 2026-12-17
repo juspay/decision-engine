@@ -126,7 +126,7 @@ export function ValueListInput({
 
   return (
     <div data-cy={dataCy} className="flex w-full flex-col gap-1.5">
-      <div className="flex w-full flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-transparent px-2 py-1.5 dark:border-[#222226]">
+      <div className="flex min-h-[2.375rem] w-full flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-transparent px-3 py-1.5 dark:border-[#222226]">
         {shown.map((value) => (
           <span
             key={value}
