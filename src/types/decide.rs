@@ -366,7 +366,7 @@ mod tests {
     fn config() -> Result<TomlConfig, Box<dyn std::error::Error>> {
         let document: toml::Value = toml::from_str(include_str!("../../config/development.toml"))?;
         let mut config: TomlConfig = document["routing_config"].clone().try_into()?;
-        config.keys = config.keys.with_payment_method_keys();
+        config.keys = config.keys.with_payment_method_keys().with_bin_list_keys();
         Ok(config)
     }
 

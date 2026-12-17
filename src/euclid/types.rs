@@ -690,6 +690,28 @@ impl KeysConfig {
         }
         self
     }
+
+    /// Declares a list key beside each scalar BIN key, so a rule can match a payment's BIN against
+    /// a list of them. The environment TOMLs that sandbox and production mount are owned by infra,
+    /// so this is what makes the keys exist there; a declaration in the file is replaced.
+    ///
+    /// Constraints are taken from the scalar key, which is also the key whose value the list is
+    /// matched against ([`LIST_KEY_ALIASES`]), so the two cannot disagree about what a BIN is.
+    pub fn with_bin_list_keys(mut self) -> Self {
+        for (scalar, list) in LIST_KEY_ALIASES {
+            let Some(source) = self.keys.get(scalar) else {
+                continue;
+            };
+            self.keys.insert(
+                list.to_string(),
+                KeyConfig {
+                    data_type: KeyDataType::StrValueArray,
+                    ..source.clone()
+                },
+            );
+        }
+        self
+    }
 }
 
 /// The complete TOML configuration structure
