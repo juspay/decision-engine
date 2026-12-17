@@ -2411,11 +2411,15 @@ export function DecisionSimulatorPage() {
     // single payment goes out, and before `isSimulating` is set. Doing it once the run is under
     // way put payments into the cycle being replaced and read, for an instant, as the cycle
     // ending, which aborted the run through `onCycleEnded`.
-    if (!opts.resumeFrom && contractPrepareRef.current) {
-      await contractPrepareRef.current()
-    }
+    // The preset's setters only reach a later render, so this run reads the preset itself.
+    const preset = !opts.resumeFrom && contractPrepareRef.current
+      ? await contractPrepareRef.current()
+      : null
+    const presetTicket = preset?.ticket == null
+      ? null
+      : Math.min(SIMULATION_AMOUNT_BOUND_MAX, Math.max(SIMULATION_AMOUNT_BOUND_MIN, Math.round(preset.ticket)))
 
-    const total = parseInt(simulationConfig.totalPayments) || 0
+    const total = preset?.totalPayments ?? (parseInt(simulationConfig.totalPayments) || 0)
 
     if (total <= 0) return setError('Total Payments must be greater than 0')
 
@@ -2446,7 +2450,9 @@ export function DecisionSimulatorPage() {
     const runId = ++runGenerationRef.current
     const isCurrentRun = () => runGenerationRef.current === runId
 
-    const gateways = form.eligible_gateways.split(',').map(s => s.trim()).filter(Boolean)
+    const gateways = preset?.gateways.length
+      ? preset.gateways
+      : form.eligible_gateways.split(',').map(s => s.trim()).filter(Boolean)
     // Seed from the completed rows on resume so new transactions append rather than replace.
     const results: SimulationResult[] = isResume ? [...simulationResultsRef.current] : []
     const MAX_CONSECUTIVE_ERRORS = 3
@@ -2479,7 +2485,7 @@ export function DecisionSimulatorPage() {
     const isMultiObjective = form.ranking_algorithm === 'SR_MULTI_OBJECTIVE'
 
     // Read once so a mid-run change can't reshape an in-flight run.
-    const tps = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(simulationConfig.tps) || 1))
+    const tps = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(preset?.tps ?? simulationConfig.tps) || 1))
     // Two seconds of requests in flight: the rate holds while a request takes under 2s.
     const concurrency = tps * 2
     const slotMs = 1000 / tps
@@ -2523,9 +2529,9 @@ export function DecisionSimulatorPage() {
       // Each payment's amount is drawn from the (user-adjustable) amount-range slider. Selecting a
       // configured scenario seeds that range from its representative ticket (see the effect below),
       // so AED scenarios default to realistic amounts while the slider stays in control.
-      const amount = isMultiObjective
+      const amount = presetTicket ?? (isMultiObjective
         ? Math.floor(amtLo + Math.random() * (amtHi - amtLo + 1))
-        : (parseFloat(form.amount) || 1000)
+        : (parseFloat(form.amount) || 1000))
 
       const decideRequest = {
         merchantId: effectiveMerchantId,

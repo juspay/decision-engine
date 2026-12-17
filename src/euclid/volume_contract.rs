@@ -699,9 +699,10 @@ fn parse_decimal(s: &str) -> Result<(String, String), String> {
 /// Semantic write-time checks, run after [`canonicalize`] from `validate_routing_rule`. Parse-level
 /// rules (unknown enum values, archetype↔terms mismatch, reward mutual exclusion, unknown fields)
 /// are already guaranteed by the type definitions above.
+/// `test_day_secs` is the deployment's test contract day; `None` refuses `test_minutes` cycles.
 pub fn validate_volume_contract_config(
     config: &VolumeContractConfig,
-    allow_test_cycles: bool,
+    test_day_secs: Option<u64>,
 ) -> Vec<ValidationErrorDetails> {
     let mut errors = Vec::new();
 
@@ -813,7 +814,7 @@ pub fn validate_volume_contract_config(
         validate_billing_cycle(
             &contract.billing_cycle,
             &path("billing_cycle"),
-            allow_test_cycles,
+            test_day_secs,
             &mut errors,
         );
         validate_terms(&contract.terms, &path("terms"), &mut errors);
@@ -833,12 +834,12 @@ pub fn validate_volume_contract_config(
 fn validate_billing_cycle(
     cycle: &BillingCycle,
     path: &str,
-    allow_test_cycles: bool,
+    test_day_secs: Option<u64>,
     errors: &mut Vec<ValidationErrorDetails>,
 ) {
     // A `test_minutes` cycle exists to make a whole period play out while someone watches. Against
     // real billing it is meaningless, so only a deployment that says so may store one.
-    if cycle.cycle_type == BillingCycleType::TestMinutes && !allow_test_cycles {
+    if cycle.cycle_type == BillingCycleType::TestMinutes && test_day_secs.is_none() {
         errors.push(ValidationErrorDetails::new(
             format!("{path}.type"),
             "not_permitted",
@@ -867,6 +868,21 @@ fn validate_billing_cycle(
                 cycle.cycle_type
             ),
         ));
+    }
+    // The Redis test-cycle log expires after this much idle time, so a cycle must fit inside it.
+    let max_secs = crate::decider::gatewaydecider::volume_commitment::test_cycle_log::TTL_SECS;
+    if let (BillingCycleType::TestMinutes, Some(day_secs)) = (&cycle.cycle_type, test_day_secs) {
+        let cycle_secs = u64::from(cycle.anchor) * day_secs;
+        if cycle_secs > max_secs {
+            errors.push(ValidationErrorDetails::new(
+                format!("{path}.anchor"),
+                "out_of_range",
+                format!(
+                    "a test cycle of {} days of {day_secs}s lasts {cycle_secs}s; at most {max_secs}s is allowed",
+                    cycle.anchor
+                ),
+            ));
+        }
     }
     if cycle.timezone.parse::<chrono_tz::Tz>().is_err() {
         errors.push(ValidationErrorDetails::new(
@@ -1012,6 +1028,7 @@ fn is_valid_connector(connector: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decider::gatewaydecider::volume_commitment::math::DEFAULT_TEST_DAY_SECS;
 
     fn lumpsum_doc() -> serde_json::Value {
         serde_json::json!({
@@ -1129,7 +1146,7 @@ mod tests {
             "overage_rate_bps": 65
         });
         let config = parse_ok(doc);
-        let errors = validate_volume_contract_config(&config, true);
+        let errors = validate_volume_contract_config(&config, Some(DEFAULT_TEST_DAY_SECS));
         assert!(
             errors
                 .iter()
@@ -1148,10 +1165,10 @@ mod tests {
         let config = parse_ok(doc);
 
         assert!(
-            validate_volume_contract_config(&config, true).is_empty(),
+            validate_volume_contract_config(&config, Some(DEFAULT_TEST_DAY_SECS)).is_empty(),
             "a permitting environment should accept it"
         );
-        let errors = validate_volume_contract_config(&config, false);
+        let errors = validate_volume_contract_config(&config, None);
         assert!(
             errors
                 .iter()
@@ -1160,11 +1177,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_cycles_must_fit_the_redis_log_expiry() {
+        let mut doc = lumpsum_doc();
+        doc["volume_contracts"][0]["billing_cycle"] =
+            serde_json::json!({ "type": "test_minutes", "anchor": 3, "timezone": "UTC" });
+        let config = parse_ok(doc);
+        assert!(validate_volume_contract_config(&config, Some(2400)).is_empty());
+        let errors = validate_volume_contract_config(&config, Some(2401));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field.ends_with("billing_cycle.anchor")),
+            "errors were: {errors:?}"
+        );
+    }
+
     /// The gate is on the cycle type alone — a calendar contract is unaffected by it.
     #[test]
     fn calendar_cycles_are_unaffected_by_the_test_cycle_gate() {
         let config = parse_ok(lumpsum_doc());
-        assert!(validate_volume_contract_config(&config, false).is_empty());
+        assert!(validate_volume_contract_config(&config, None).is_empty());
     }
 
     #[test]
@@ -1266,7 +1299,7 @@ mod tests {
     }
 
     fn assert_single_error(config: &VolumeContractConfig, error_type: &str, field_part: &str) {
-        let errors = validate_volume_contract_config(config, true);
+        let errors = validate_volume_contract_config(config, Some(DEFAULT_TEST_DAY_SECS));
         assert!(
             errors
                 .iter()
@@ -1280,7 +1313,7 @@ mod tests {
         // A canonical, valid document passes.
         let mut config = parse_ok(lumpsum_doc());
         canonicalize(&mut config).unwrap();
-        assert!(validate_volume_contract_config(&config, true).is_empty());
+        assert!(validate_volume_contract_config(&config, Some(DEFAULT_TEST_DAY_SECS)).is_empty());
 
         // Unsupported schema version.
         let mut config = parse_ok(lumpsum_doc());
@@ -1410,9 +1443,9 @@ mod tests {
             { "kind": "marginal", "rate": { "rate_bps": 60 }, "threshold": 2000u64 }
         ]));
         assert!(
-            validate_volume_contract_config(&config, true).is_empty(),
+            validate_volume_contract_config(&config, Some(DEFAULT_TEST_DAY_SECS)).is_empty(),
             "errors: {:?}",
-            validate_volume_contract_config(&config, true)
+            validate_volume_contract_config(&config, Some(DEFAULT_TEST_DAY_SECS))
         );
     }
 
@@ -1430,6 +1463,7 @@ mod tests {
 mod shipped_samples {
     use super::validate_volume_contract_config;
     use crate::config::SampleScenario;
+    use crate::decider::gatewaydecider::volume_commitment::math::DEFAULT_TEST_DAY_SECS;
 
     /// The demo templates this deployment ships. They are config now, so the config is the thing
     /// that has to be tested: a sample the write path would reject reads to a merchant as an offer
@@ -1462,7 +1496,8 @@ mod shipped_samples {
         );
         for sample in &samples {
             // Development permits test cycles, which is what these templates declare.
-            let errors = validate_volume_contract_config(&sample.contract, true);
+            let errors =
+                validate_volume_contract_config(&sample.contract, Some(DEFAULT_TEST_DAY_SECS));
             assert!(
                 errors.is_empty(),
                 "sample {} failed validation: {errors:?}",

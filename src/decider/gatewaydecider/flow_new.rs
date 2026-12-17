@@ -514,6 +514,22 @@ pub async fn run_decider_flow(
                 None,
             )
             .await;
+            // Pinned payments still count towards a test cycle's delivered volume.
+            let merchant_id_text =
+                merchant_id_to_text(deciderParams.dpMerchantAccount.merchantId.clone());
+            let volume_commitment_test_cycle = match volume_commitment::deps() {
+                Some(vc_deps)
+                    if is_feature_enabled(
+                        volume_commitment::FEATURE_FLAG.to_string(),
+                        merchant_id_text.clone(),
+                        kvRedis(),
+                    )
+                    .await =>
+                {
+                    vc_deps.state.test_cycle_marked(&merchant_id_text).await
+                }
+                _ => false,
+            };
             let cpu_time = cpu_start.elapsed().as_millis() as u64;
             Ok(T::DecidedGateway {
                 decided_gateway: pgw.clone(),
@@ -535,7 +551,7 @@ pub async fn run_decider_flow(
                 latency: Some(cpu_time),
                 multi_objective_info: None,
                 volume_steer_info: None,
-                volume_commitment_test_cycle: false,
+                volume_commitment_test_cycle,
             })
         }
         _ => {

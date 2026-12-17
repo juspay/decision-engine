@@ -1795,15 +1795,24 @@ async fn clear_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) {
 
 /// Rebuild the plan now (spawned, so activation does not wait on ClickHouse) so a newly activated
 /// contract does not inherit the previous plan's verdicts until the next scheduler tick.
-fn refresh_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) {
+async fn refresh_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) {
     if algorithm_for != AlgorithmType::VolumeCommitment.to_string() {
         return;
     }
+    let Some(deps) = crate::decider::gatewaydecider::volume_commitment::deps() else {
+        return;
+    };
+    // Marked now, not by the spawned forecast, so payments made before it lands are logged too.
+    if deps
+        .inputs
+        .load_configured(merchant_id)
+        .await
+        .is_some_and(|inputs| inputs.is_test_cycle())
+    {
+        deps.state.mark_test_cycle(merchant_id).await;
+    }
     let merchant_id = merchant_id.to_string();
     tokio::spawn(async move {
-        let Some(deps) = crate::decider::gatewaydecider::volume_commitment::deps() else {
-            return;
-        };
         // A failure is logged where it happens; the merchant simply has no plan until the
         // scheduler's next successful run.
         let _ = crate::decider::gatewaydecider::volume_commitment::controller::run_for_merchant(
@@ -1875,7 +1884,7 @@ pub async fn activate_routing_rule(
             // The old document's plan must not steer for the new one.
             clear_volume_commitment_plan(&algorithm.algorithm_for, merchant.as_str()).await;
         }
-        refresh_volume_commitment_plan(&algorithm.algorithm_for, merchant.as_str());
+        refresh_volume_commitment_plan(&algorithm.algorithm_for, merchant.as_str()).await;
         Ok::<_, ContainerError<EuclidErrors>>(())
     };
 

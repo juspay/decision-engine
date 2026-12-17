@@ -1110,7 +1110,9 @@ pub async fn get_samples(
         .filter(|sample| {
             crate::euclid::volume_contract::validate_volume_contract_config(
                 &sample.contract,
-                deps.config.allow_test_cycles,
+                deps.config
+                    .allow_test_cycles
+                    .then(|| deps.config.test_day_secs()),
             )
             .is_empty()
         })

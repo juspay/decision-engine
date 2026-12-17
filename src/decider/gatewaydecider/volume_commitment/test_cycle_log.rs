@@ -12,7 +12,7 @@ use crate::analytics::models::{
 use crate::logger;
 
 /// Reset on every write, so only an idle log expires.
-const TTL_SECS: i64 = 2 * 3600;
+pub const TTL_SECS: u64 = 2 * 3600;
 
 /// One decide-gateway decision, with the fields the commitment queries read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,7 +53,7 @@ async fn push(key: String, at_ms: i64, value: &impl Serialize) {
     let state = crate::app::get_tenant_app_state().await;
     if let Err(error) = state
         .redis_conn
-        .zadd_with_ttl(&key, at_ms, entry.to_string(), TTL_SECS)
+        .zadd_with_ttl(&key, at_ms, entry.to_string(), TTL_SECS as i64)
         .await
     {
         logger::error!(

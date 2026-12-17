@@ -31,6 +31,9 @@ pub trait StateStore: Send + Sync {
     async fn test_cycle_marked(&self, _merchant_id: &str) -> bool {
         false
     }
+
+    /// Mark the merchant as on a test cycle, so its payments are logged before any plan exists.
+    async fn mark_test_cycle(&self, _merchant_id: &str) {}
 }
 
 /// Local cache TTL; short so pods notice a new forecast quickly — freshness itself is enforced by
@@ -148,20 +151,7 @@ impl StateStore for RedisStateStore {
         PLAN_CACHE.put(key, Some(plan.clone()));
 
         if plan.is_test_cycle() {
-            let key = test_cycle_key(merchant_id);
-            if let Err(error) = state
-                .redis_conn
-                .set_key_with_ttl(&key, "1".to_string(), TEST_CYCLE_MARK_TTL_SECS)
-                .await
-            {
-                crate::logger::error!(
-                    tag = "volume_commitment",
-                    merchant_id = merchant_id,
-                    "could not mark the test cycle in redis: {error:?}"
-                );
-            } else {
-                TEST_CYCLE_CACHE.put(key, true);
-            }
+            self.mark_test_cycle(merchant_id).await;
         }
     }
 
@@ -182,6 +172,24 @@ impl StateStore for RedisStateStore {
                 merchant_id = merchant_id,
                 "could not delete the stored plan from redis: {error:?}"
             );
+        }
+    }
+
+    async fn mark_test_cycle(&self, merchant_id: &str) {
+        let key = test_cycle_key(merchant_id);
+        let state = crate::app::get_tenant_app_state().await;
+        if let Err(error) = state
+            .redis_conn
+            .set_key_with_ttl(&key, "1".to_string(), TEST_CYCLE_MARK_TTL_SECS)
+            .await
+        {
+            crate::logger::error!(
+                tag = "volume_commitment",
+                merchant_id = merchant_id,
+                "could not mark the test cycle in redis: {error:?}"
+            );
+        } else {
+            TEST_CYCLE_CACHE.put(key, true);
         }
     }
 
