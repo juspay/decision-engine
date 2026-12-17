@@ -144,6 +144,44 @@ test.describe('BIN list conditions', () => {
     await expect(list.locator('button[aria-label^="Remove "]')).toHaveCount(0)
   })
 
+  test('a value typed to the key width is taken without confirming it', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+
+    await input.pressSequentially('424242')
+
+    // Six digits is a whole BIN, so there is nothing left to confirm with Enter.
+    await expect(list.locator('button[aria-label="Remove 424242"]')).toHaveCount(1)
+    await expect(input).toHaveValue('')
+  })
+
+  test('backspace opens the last value rather than discarding it', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+    await input.pressSequentially('424242')
+    await input.pressSequentially('525252')
+
+    await input.press('Backspace')
+
+    // The value it reached comes back to be edited, one character shorter.
+    await expect(input).toHaveValue('52525')
+    await expect(list.locator('button[aria-label^="Remove "]')).toHaveCount(1)
+  })
+
+  test('a value already added can be clicked to correct it', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+    await input.pressSequentially('424242')
+    await input.pressSequentially('525252')
+
+    await list.getByRole('button', { name: 'Edit 424242' }).click()
+
+    // It moves into the field to be edited, and does not re-add itself on the way.
+    await expect(input).toHaveValue('424242')
+    await expect(list.locator('button[aria-label="Remove 424242"]')).toHaveCount(0)
+    await expect(list.locator('button[aria-label="Remove 525252"]')).toHaveCount(1)
+  })
+
   test('a typed value the key rejects is not added', async () => {
     const list = valueList()
     const input = list.locator('input[aria-label="Add a value"]')
