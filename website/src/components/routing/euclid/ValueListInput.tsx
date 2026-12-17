@@ -1,5 +1,5 @@
 import { useRef, useState, type ClipboardEvent } from 'react'
-import { X, Upload, ClipboardPaste, FileDown } from 'lucide-react'
+import { X, Upload, FileDown } from 'lucide-react'
 import {
   parseValueList,
   summarizeValueList,
@@ -54,8 +54,6 @@ export function ValueListInput({
   const [draft, setDraft] = useState('')
   const [expanded, setExpanded] = useState(false)
   const [pending, setPending] = useState<ParsedValueList | null>(null)
-  const [pasteOpen, setPasteOpen] = useState(false)
-  const [pasteText, setPasteText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const examples = exampleValues(rules)
@@ -75,15 +73,30 @@ export function ValueListInput({
     URL.revokeObjectURL(url)
   }
 
+  /**
+   * Typing is the last way a value can arrive, so it is checked like the others: the API rejects a
+   * list the key would not accept, and a chip that looks accepted until the rule is saved is worse
+   * than being told here.
+   */
   function commit(raw: string) {
-    // Typing or pasting a comma-separated run adds each value, which is how most lists arrive.
-    const added = raw
-      .split(',')
-      .map((value) => value.trim())
-      .filter(Boolean)
-      .filter((value) => !values.includes(value))
-    if (added.length > 0) onChange([...values, ...added])
-    setDraft('')
+    if (!raw.trim()) {
+      setDraft('')
+      return
+    }
+
+    const parsed = parseValueList(raw, rules, values)
+    if (parsed.valid.length > 0) onChange([...values, ...parsed.valid])
+
+    // What the key rejects stays in the field with its reason, to be corrected rather than retyped.
+    const rejected = parsed.rejected
+    setDraft(rejected.map((item) => item.value).join(','))
+    if (rejected.length > 0) {
+      setError(`${rejected[0].value || '(empty)'} — ${rejected[0].reason}`)
+    } else if (parsed.valid.length === 0 && parsed.duplicates > 0) {
+      setError('Already in the list.')
+    } else {
+      setError(null)
+    }
   }
 
   /**
@@ -140,8 +153,6 @@ export function ValueListInput({
 
   function dismissPending() {
     setPending(null)
-    setPasteOpen(false)
-    setPasteText('')
   }
 
   const shown = expanded ? values : values.slice(0, COLLAPSED_LIMIT)
@@ -189,7 +200,10 @@ export function ValueListInput({
         <input
           type="text"
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value)
+            setError(null)
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ',') {
               e.preventDefault()
@@ -225,16 +239,6 @@ export function ValueListInput({
         >
           <Upload size={12} /> Upload CSV
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            setPasteOpen((open) => !open)
-            setError(null)
-          }}
-          className="inline-flex items-center gap-1 text-slate-500 transition-colors hover:text-brand-500 dark:text-slate-400"
-        >
-          <ClipboardPaste size={12} /> Paste list
-        </button>
         {examples.length > 0 && (
           <button
             type="button"
@@ -258,35 +262,6 @@ export function ValueListInput({
           className="hidden"
         />
       </div>
-
-      {pasteOpen && !pending && (
-        <div className="flex flex-col gap-1.5">
-          <textarea
-            value={pasteText}
-            onChange={(e) => setPasteText(e.target.value)}
-            rows={4}
-            placeholder="One value per line, or comma separated"
-            aria-label="Paste a list of values"
-            className="w-full rounded-lg border border-slate-200 bg-transparent px-2 py-1.5 font-mono text-xs focus:outline-none dark:border-[#222226]"
-          />
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => review(pasteText)}
-              className="rounded-lg border border-slate-200 px-2 py-1 text-xs transition-colors hover:border-brand-500 dark:border-[#222226]"
-            >
-              Review
-            </button>
-            <button
-              type="button"
-              onClick={dismissPending}
-              className="px-1 text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400"
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
 
       {error && <p className="text-xs text-red-600">{error}</p>}
 
