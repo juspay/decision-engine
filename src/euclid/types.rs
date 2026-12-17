@@ -754,6 +754,79 @@ mod list_key_tests {
         Some(ValueType::StrValue(value.to_string()))
     }
 
+    /// A scalar BIN key as the environment TOMLs declare it.
+    fn scalar_key(exact_length: u8) -> KeyConfig {
+        KeyConfig {
+            data_type: KeyDataType::StrValue,
+            values: None,
+            min_value: None,
+            max_value: None,
+            min_length: None,
+            max_length: None,
+            exact_length: Some(exact_length.into()),
+            regex: Some(format!("^[0-9]{{{exact_length}}}$")),
+        }
+    }
+
+    fn keys_of(pairs: Vec<(&str, KeyConfig)>) -> KeysConfig {
+        KeysConfig {
+            keys: pairs
+                .into_iter()
+                .map(|(key, config)| (key.to_string(), config))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_list_key_is_declared_beside_each_scalar() {
+        let injected = keys_of(vec![
+            ("card_bin", scalar_key(6)),
+            ("extended_card_bin", scalar_key(8)),
+        ])
+        .with_bin_list_keys();
+
+        for key in ["card_bins", "extended_card_bins"] {
+            assert_eq!(
+                injected.keys.get(key).map(|config| &config.data_type),
+                Some(&KeyDataType::StrValueArray),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_key_inherits_what_a_bin_is_from_its_scalar() {
+        // Taken from the scalar rather than written out again, so the two cannot disagree.
+        let injected = keys_of(vec![("card_bin", scalar_key(6))]).with_bin_list_keys();
+
+        let listed = injected.keys.get("card_bins").expect("card_bins declared");
+        assert_eq!(listed.exact_length, Some(6));
+        assert_eq!(listed.regex.as_deref(), Some("^[0-9]{6}$"));
+    }
+
+    #[test]
+    fn no_list_key_is_declared_without_its_scalar() {
+        // An environment without extended_card_bin gets no list key matched against nothing.
+        let injected = keys_of(vec![("card_bin", scalar_key(6))]).with_bin_list_keys();
+
+        assert!(injected.keys.contains_key("card_bins"));
+        assert!(!injected.keys.contains_key("extended_card_bins"));
+    }
+
+    #[test]
+    fn a_declaration_in_the_file_is_replaced() {
+        // The infra-owned TOMLs are not authoritative for these keys; the code is.
+        let injected = keys_of(vec![
+            ("card_bin", scalar_key(6)),
+            ("card_bins", scalar_key(4)),
+        ])
+        .with_bin_list_keys();
+
+        let listed = injected.keys.get("card_bins").expect("card_bins declared");
+        assert_eq!(listed.data_type, KeyDataType::StrValueArray);
+        assert_eq!(listed.exact_length, Some(6));
+    }
+
     #[test]
     fn the_list_key_type_round_trips_through_serde() {
         let parsed: KeyDataType =
