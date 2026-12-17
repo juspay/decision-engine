@@ -56,6 +56,7 @@ export function ValueListInput({
   const [pending, setPending] = useState<ParsedValueList | null>(null)
   const [error, setError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
   const examples = exampleValues(rules)
   const header = keyName || 'values'
   // An empty field says nothing about the shape wanted, so show the key's own examples.
@@ -119,6 +120,18 @@ export function ValueListInput({
     onChange([...values, ...parsed.valid])
   }
 
+  /**
+   * Takes a value back into the field to be corrected in place. Whatever was half-typed is
+   * committed in the same update, so clicking a value never quietly discards it.
+   */
+  function editValue(value: string) {
+    const typed = draft.trim() ? parseValueList(draft, rules, values).valid : []
+    onChange([...values.filter((v) => v !== value), ...typed])
+    setDraft(value)
+    setError(null)
+    inputRef.current?.focus()
+  }
+
   /** Nothing is added until the counts have been shown and confirmed. */
   function review(text: string) {
     setError(null)
@@ -166,7 +179,14 @@ export function ValueListInput({
             key={value}
             className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs dark:bg-[#1c1c24]"
           >
-            {value}
+            <button
+              type="button"
+              onClick={() => editValue(value)}
+              aria-label={`Edit ${value}`}
+              className="cursor-text transition-colors hover:text-brand-500"
+            >
+              {value}
+            </button>
             <button
               type="button"
               onClick={() => onChange(values.filter((v) => v !== value))}
@@ -200,16 +220,25 @@ export function ValueListInput({
         <input
           type="text"
           value={draft}
+          ref={inputRef}
           onChange={(e) => {
-            setDraft(e.target.value)
+            const next = e.target.value
+            setDraft(next)
             setError(null)
+            // Typed to the exact width the key wants, the value is complete as it stands.
+            if (rules.exact_length != null && next.length === rules.exact_length && !SEPARATOR.test(next)) {
+              commit(next)
+            }
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ',') {
               e.preventDefault()
               commit(draft)
             } else if (e.key === 'Backspace' && !draft && values.length > 0) {
+              e.preventDefault()
+              const last = values[values.length - 1]
               onChange(values.slice(0, -1))
+              setDraft(last.slice(0, -1))
             }
           }}
           onPaste={handlePaste}
