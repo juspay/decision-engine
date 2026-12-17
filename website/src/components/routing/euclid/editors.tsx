@@ -612,6 +612,7 @@ export function ConditionRowEditor({
               values={selectedValues}
               onChange={(vals) => onChange({ ...row, value: vals })}
               rules={keyInfo}
+              keyName={row.lhs}
             />
           </div>
         ) : isEnum && isMulti ? (

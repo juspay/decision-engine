@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { X, Upload, ClipboardPaste } from 'lucide-react'
+import { X, Upload, ClipboardPaste, FileDown } from 'lucide-react'
 import {
   parseValueList,
   summarizeValueList,
@@ -16,6 +16,16 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024
 /** Invalid values named individually in the confirmation before the rest are counted. */
 const MAX_SHOWN_REJECTIONS = 5
 
+/** Digits the examples are cut from, long enough for any width a key asks for. */
+const EXAMPLE_SEEDS = ['424242424242', '525252525252', '626262626262']
+
+/** Examples of the width the key accepts, so the hint and the sample never show a value it rejects. */
+function exampleValues(rules: ValueListRules): string[] {
+  const width = rules.exact_length ?? rules.min_length ?? rules.max_length
+  if (width == null) return []
+  return EXAMPLE_SEEDS.map((seed) => seed.slice(0, width))
+}
+
 /**
  * Free-text list of values for a list-type routing key, where the choices are the merchant's own
  * data rather than a fixed vocabulary, so `SearchableSelect` has nothing to offer.
@@ -27,13 +37,15 @@ export function ValueListInput({
   values,
   onChange,
   rules = {},
-  placeholder = 'Add values…',
+  placeholder,
+  keyName,
   dataCy,
 }: {
   values: string[]
   onChange: (values: string[]) => void
   rules?: ValueListRules
   placeholder?: string
+  keyName?: string
   dataCy?: string
 }) {
   const [draft, setDraft] = useState('')
@@ -43,6 +55,22 @@ export function ValueListInput({
   const [pasteText, setPasteText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const examples = exampleValues(rules)
+  const header = keyName || 'values'
+  // An empty field says nothing about the shape wanted, so show the key's own examples.
+  const hint = placeholder ?? (examples.length > 0 ? `e.g. ${examples.slice(0, 2).join(', ')}` : 'Add values…')
+
+  /** Built here rather than shipped as a file, so a sample always matches the key's constraints. */
+  function downloadSample() {
+    const url = URL.createObjectURL(
+      new Blob([[header, ...examples].join('\n') + '\n'], { type: 'text/csv' })
+    )
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${header}-sample.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
 
   function commit(raw: string) {
     // Typing or pasting a comma-separated run adds each value, which is how most lists arrive.
@@ -148,7 +176,7 @@ export function ValueListInput({
             }
           }}
           onBlur={() => commit(draft)}
-          placeholder={values.length > 0 ? '' : placeholder}
+          placeholder={values.length > 0 ? '' : hint}
           aria-label="Add a value"
           className="min-w-[6rem] flex-1 bg-transparent px-1 py-0.5 text-sm focus:outline-none"
         />
@@ -183,6 +211,16 @@ export function ValueListInput({
         >
           <ClipboardPaste size={12} /> Paste list
         </button>
+        {examples.length > 0 && (
+          <button
+            type="button"
+            onClick={downloadSample}
+            data-cy="value-list-sample"
+            className="inline-flex items-center gap-1 text-slate-500 transition-colors hover:text-brand-500 dark:text-slate-400"
+          >
+            <FileDown size={12} /> Sample CSV
+          </button>
+        )}
         {values.length > 0 && (
           <span className="ml-auto text-slate-400">
             {values.length} value{values.length === 1 ? '' : 's'}
