@@ -121,8 +121,8 @@ export function ValueListInput({
   }
 
   /**
-   * Takes a value back into the field to be corrected in place. Whatever was half-typed is
-   * committed in the same update, so clicking a value never quietly discards it.
+   * Takes a value back into the field to be corrected in place. A complete value already typed is
+   * committed in the same update rather than lost; an unfinished one gives way to the click.
    */
   function editValue(value: string) {
     const typed = draft.trim() ? parseValueList(draft, rules, values).valid : []
