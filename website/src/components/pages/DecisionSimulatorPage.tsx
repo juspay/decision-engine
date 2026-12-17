@@ -272,6 +272,9 @@ interface SimulationConfig {
   // sequential loop; higher values send more feedback per unit time so gateway scores
   // move faster. Read once at run start (see `runSimulation`).
   tps: number
+  // Payments started per second, or null for as fast as the backend answers. A contract run
+  // sets it so TPS × ticket matches the declared daily volume.
+  rate: number | null
   // Inclusive amount range each multi-objective transaction's amount is drawn from
   // (uniform). Drives how much the fixed-fee term shows up in cost.
   minAmount: number
@@ -608,6 +611,7 @@ const SIM_RETRYABLE_FAILURE_SHARE = 0.5
 const DEFAULT_SIMULATION_CONFIG: SimulationConfig = {
   totalPayments: SIMULATION_TOTAL_PAYMENTS,
   tps: DEFAULT_SIMULATION_TPS,
+  rate: null,
   minAmount: DEFAULT_SIMULATION_MIN_AMOUNT,
   maxAmount: DEFAULT_SIMULATION_MAX_AMOUNT,
   endpoint: 'decide_gateway',
@@ -2415,11 +2419,15 @@ export function DecisionSimulatorPage() {
     // single payment goes out, and before `isSimulating` is set. Doing it once the run is under
     // way put payments into the cycle being replaced and read, for an instant, as the cycle
     // ending, which aborted the run through `onCycleEnded`.
-    if (!opts.resumeFrom && contractPrepareRef.current) {
-      await contractPrepareRef.current()
-    }
+    // The preset's setters only reach a later render, so this run reads the preset itself.
+    const preset = !opts.resumeFrom && contractPrepareRef.current
+      ? await contractPrepareRef.current()
+      : null
+    const presetTicket = preset?.ticket == null
+      ? null
+      : Math.min(SIMULATION_AMOUNT_BOUND_MAX, Math.max(SIMULATION_AMOUNT_BOUND_MIN, Math.round(preset.ticket)))
 
-    const total = parseInt(simulationConfig.totalPayments) || 0
+    const total = preset?.totalPayments ?? (parseInt(simulationConfig.totalPayments) || 0)
 
     if (total <= 0) return setError('Total Payments must be greater than 0')
 
@@ -2450,7 +2458,9 @@ export function DecisionSimulatorPage() {
     const runId = ++runGenerationRef.current
     const isCurrentRun = () => runGenerationRef.current === runId
 
-    const gateways = form.eligible_gateways.split(',').map(s => s.trim()).filter(Boolean)
+    const gateways = preset?.gateways.length
+      ? preset.gateways
+      : form.eligible_gateways.split(',').map(s => s.trim()).filter(Boolean)
     // Seed from the completed rows on resume so new transactions append rather than replace.
     const results: SimulationResult[] = isResume ? [...simulationResultsRef.current] : []
     const MAX_CONSECUTIVE_ERRORS = 3
@@ -2485,7 +2495,19 @@ export function DecisionSimulatorPage() {
     // Parallel-requests (TPS) lever: how many transactions we keep in flight at once (the worker
     // pool size below). Read once here so a mid-run slider change can't reshape an in-flight run.
     // 1 reproduces the original strictly-sequential loop.
-    const concurrency = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(simulationConfig.tps) || 1))
+    const rate = preset?.rate ?? simulationConfig.rate ?? null
+    const tps = Math.max(1, Math.min(MAX_SIMULATION_TPS, Math.round(simulationConfig.tps) || 1))
+    // A rate needs ~2s of its payments in flight to hold while a request takes under 2s.
+    const concurrency = rate ? Math.min(MAX_SIMULATION_TPS, Math.max(tps, Math.ceil(rate * 2))) : tps
+    let nextSlotAt = 0
+    // Claim the next send slot, never earlier than now, so a pause isn't followed by a burst.
+    const waitForSlot = async () => {
+      if (!rate) return
+      const now = Date.now()
+      const at = Math.max(nextSlotAt, now)
+      nextSlotAt = at + 1000 / rate
+      if (at > now) await new Promise(resolve => setTimeout(resolve, at - now))
+    }
     const endpoint = simulationConfig.endpoint
 
     // One full transaction (decide → score → optional smart retry). Returns the row to
@@ -2518,9 +2540,9 @@ export function DecisionSimulatorPage() {
       // Each payment's amount is drawn from the (user-adjustable) amount-range slider. Selecting a
       // configured scenario seeds that range from its representative ticket (see the effect below),
       // so AED scenarios default to realistic amounts while the slider stays in control.
-      const amount = isMultiObjective
+      const amount = presetTicket ?? (isMultiObjective
         ? Math.floor(amtLo + Math.random() * (amtHi - amtLo + 1))
-        : (parseFloat(form.amount) || 1000)
+        : (parseFloat(form.amount) || 1000))
 
       const decideRequest = {
         merchantId: effectiveMerchantId,
@@ -2692,6 +2714,10 @@ export function DecisionSimulatorPage() {
             continue
           }
 
+          if (dispatched >= total) return
+          await waitForSlot()
+          // Re-checked after the wait: the run may have been stopped, paused or finished meanwhile.
+          if (simulationAbortRef.current || !isCurrentRun() || simulationPausedRef.current) continue
           const i = dispatched
           if (i >= total) return
           dispatched++
@@ -3972,6 +3998,31 @@ export function DecisionSimulatorPage() {
               )
             })()}
 
+            {showMoreInputs && (
+              <div className="flex w-[62px] flex-col gap-1.5">
+                <SurfaceLabel>
+                  <span title={`Payments started per second (1–${MAX_SIMULATION_TPS}). Empty = as fast as the backend answers. A volume contract sets it to deliver its declared daily volume.`}>Rate</span>
+                </SurfaceLabel>
+                <input
+                  type="number"
+                  min={1}
+                  max={MAX_SIMULATION_TPS}
+                  step={1}
+                  placeholder="max"
+                  value={simulationConfig.rate ?? ''}
+                  disabled={isSimulating}
+                  onChange={e => {
+                    const n = Math.round(Number(e.target.value))
+                    const rate = e.target.value === '' || !Number.isFinite(n) || n < 1
+                      ? null
+                      : Math.min(MAX_SIMULATION_TPS, n)
+                    setSimulationConfig(c => ({ ...c, rate }))
+                  }}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-sm font-semibold text-slate-800 focus:outline-none focus:border-brand-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#222226] dark:bg-[#0d0d13] dark:text-slate-100"
+                />
+              </div>
+            )}
+
             {/* Retry is always shown (not behind "More"). The invisible spacer matches the
                 SurfaceLabel height so the checkbox row lines up with the input row of the other
                 controls. Editable mid-run (read via smartRetryEnabledRef). */}
@@ -4121,11 +4172,8 @@ export function DecisionSimulatorPage() {
               // just reset — stop rather than quietly mis-attribute it.
               simulationAbortRef.current = true
             }}
-            onLoad={({ gateways, ticket }) => {
-              // Who the payments may go to, and what each one is worth. The rate stays this page's
-              // own — a contract run goes as fast as any other — but the ticket is a contract term:
-              // every goal on the card is denominated in it, and the card derives it from the
-              // volume the document declares per contract day.
+            onLoad={({ gateways, ticket, rate, totalPayments }) => {
+              // The card sizes rate × ticket to the declared daily volume.
               //
               // Both amount inputs are set, because which one a payment reads depends on the
               // ranking algorithm: SR routing sends `form.amount`, multi-objective draws from the
@@ -4141,11 +4189,13 @@ export function DecisionSimulatorPage() {
                 SIMULATION_AMOUNT_BOUND_MAX,
                 Math.max(SIMULATION_AMOUNT_BOUND_MIN, Math.round(ticket)),
               )
-              setSimulationConfig(c =>
-                c.minAmount === pinned && c.maxAmount === pinned
-                  ? c
-                  : { ...c, minAmount: pinned, maxAmount: pinned },
-              )
+              setSimulationConfig(c => ({
+                ...c,
+                minAmount: pinned,
+                maxAmount: pinned,
+                ...(rate == null ? {} : { rate }),
+                ...(totalPayments == null ? {} : { totalPayments: String(totalPayments) }),
+              }))
             }}
           />
         )}

@@ -74,6 +74,9 @@ pub struct SteeringPlan {
     /// next forecast checks a recovery against.
     #[serde(default)]
     pub flagged_reachable: Vec<String>,
+    /// Contract-day length; under a calendar day means a test cycle (0 on older plans).
+    #[serde(default)]
+    pub day_secs: u64,
 }
 
 impl SteeringPlan {
@@ -85,6 +88,10 @@ impl SteeringPlan {
     /// True once the plan has outlived its forecast cadence and must stop steering.
     pub fn is_stale(&self, now_epoch_secs: i64) -> bool {
         now_epoch_secs > self.stale_after_epoch_secs
+    }
+
+    pub fn is_test_cycle(&self) -> bool {
+        (1..math::SECS_PER_DAY).contains(&self.day_secs)
     }
 }
 

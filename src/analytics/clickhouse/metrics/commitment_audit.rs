@@ -51,7 +51,7 @@ pub async fn load(
     match fetch_all::<ForecastEventRow>(builder.build(client)).await {
         Ok(rows) => {
             for row in rows {
-                events.extend(forecast_row_to_events(&row));
+                events.extend(forecast_events(row.created_at_ms, row.details.as_deref()));
             }
         }
         Err(error) => logger::error!(
@@ -124,10 +124,8 @@ fn cycle_span_filters(builder: &mut BoundQueryBuilder, query: &CommitmentAnalyti
     }
 }
 
-fn forecast_row_to_events(row: &ForecastEventRow) -> Vec<CommitmentAuditEvent> {
-    let details: serde_json::Value = row
-        .details
-        .as_deref()
+pub fn forecast_events(created_at_ms: i64, details: Option<&str>) -> Vec<CommitmentAuditEvent> {
+    let details: serde_json::Value = details
         .and_then(|d| serde_json::from_str(d).ok())
         .unwrap_or_default();
     let tracked = details["tracked"].as_u64().unwrap_or(0);
@@ -139,7 +137,7 @@ fn forecast_row_to_events(row: &ForecastEventRow) -> Vec<CommitmentAuditEvent> {
     let run_id = details["runId"].as_str().map(str::to_string);
 
     let mut events = vec![CommitmentAuditEvent {
-        at_epoch_ms: row.created_at_ms,
+        at_epoch_ms: created_at_ms,
         kind: CommitmentAuditKind::Forecast,
         run_id: run_id.clone(),
         connector: None,
@@ -158,7 +156,7 @@ fn forecast_row_to_events(row: &ForecastEventRow) -> Vec<CommitmentAuditEvent> {
     for dropped in details["dropped"].as_array().into_iter().flatten() {
         let connector = dropped["connector"].as_str().unwrap_or("?");
         events.push(CommitmentAuditEvent {
-            at_epoch_ms: row.created_at_ms,
+            at_epoch_ms: created_at_ms,
             kind: CommitmentAuditKind::Eliminated,
             run_id: run_id.clone(),
             connector: Some(connector.to_string()),

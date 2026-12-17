@@ -8,7 +8,7 @@ use fred::{
     clients::Transaction,
     interfaces::{
         HashesInterface, HyperloglogInterface, KeysInterface, ListInterface, SetsInterface,
-        TransactionInterface,
+        SortedSetsInterface, TransactionInterface,
     },
     types::{Expiration, FromRedis},
 };
@@ -669,6 +669,56 @@ impl RedisConnectionWrapper {
             .all()
             .await
             .change_context(errors::RedisError::SetFailed)?;
+        Ok(())
+    }
+
+    /// `ZADD` and `EXPIRE` in one pipelined round trip.
+    pub async fn zadd_with_ttl(
+        &self,
+        key: &str,
+        score: i64,
+        member: String,
+        ttl: i64,
+    ) -> Result<(), errors::RedisError> {
+        let pipeline = self.conn.pool.next().pipeline();
+        let _: () = pipeline
+            .zadd(key, None, None, false, false, (score as f64, member))
+            .await
+            .change_context(errors::RedisError::SetFailed)?;
+        let _: () = pipeline
+            .expire(key, ttl)
+            .await
+            .change_context(errors::RedisError::SetFailed)?;
+        let _: Vec<fred::types::RedisValue> = pipeline
+            .all()
+            .await
+            .change_context(errors::RedisError::SetFailed)?;
+        Ok(())
+    }
+
+    /// Members of the sorted set at `key` scored `min` or more, lowest score first.
+    pub async fn zrange_from_score(
+        &self,
+        key: &str,
+        min: i64,
+    ) -> Result<Vec<String>, errors::RedisError> {
+        self.conn
+            .pool
+            // A float: fred sends integers as index bounds, which BYSCORE rejects.
+            .zrangebyscore(key, min as f64, "+inf", false, None)
+            .await
+            .change_context(errors::RedisError::GetFailed)
+    }
+
+    /// Remove every member of the sorted set at `key` scored below `min`.
+    pub async fn zrem_below_score(&self, key: &str, min: i64) -> Result<(), errors::RedisError> {
+        let _: i64 = self
+            .conn
+            .pool
+            // fred sends "(n" as a lex bound and integers as indexes, so use an inclusive float.
+            .zremrangebyscore(key, "-inf", min.saturating_sub(1) as f64)
+            .await
+            .change_context(errors::RedisError::DeleteFailed)?;
         Ok(())
     }
 

@@ -167,13 +167,39 @@ pub async fn build_plan(
         .collect();
     log_plan(&plan, &measured, &newly_dropped);
     deps.state.store_plan(&inputs.merchant_id, &plan).await;
+    if inputs.is_test_cycle() {
+        let cycle_ms = inputs
+            .commitments
+            .iter()
+            .map(|c| c.period_end_ms - c.period_start_ms)
+            .max()
+            .unwrap_or(0);
+        super::test_cycle_log::trim(
+            &inputs.merchant_id,
+            cycle_ms,
+            math::day_ms(inputs.day_secs()),
+            Utc::now().timestamp_millis(),
+        )
+        .await;
+    }
     // The audit trail records what the plan decided, so a forecast that decided the same as the
     // stored plan adds nothing to it.
     if previous
         .as_ref()
         .is_none_or(|prev| AuditedDecision::of(prev) != AuditedDecision::of(&plan))
     {
-        audit_plan(&plan);
+        let details = audit_details(&plan);
+        if inputs.is_test_cycle() {
+            super::test_cycle_log::record_forecast(
+                &inputs.merchant_id,
+                &super::test_cycle_log::Forecast {
+                    at_ms: Utc::now().timestamp_millis(),
+                    details: details.clone(),
+                },
+            )
+            .await;
+        }
+        audit_plan(&plan, details);
     }
     Ok(plan)
 }
@@ -395,6 +421,7 @@ pub async fn compute_plan(
         dropped,
         flagged_unreachable,
         flagged_reachable,
+        day_secs: inputs.day_secs(),
     };
 
     Ok((plan, measured))
@@ -402,7 +429,24 @@ pub async fn compute_plan(
 
 /// Record the plan's decisions as a domain analytics event so the audit trail survives this
 /// process. Called when they differ from the stored plan's.
-fn audit_plan(plan: &SteeringPlan) {
+fn audit_plan(plan: &SteeringPlan, details: String) {
+    crate::analytics::DomainAnalyticsEvent {
+        merchant_id: Some(plan.merchant_id.clone()),
+        status: Some("success".to_string()),
+        details: Some(details),
+        ..crate::analytics::DomainAnalyticsEvent::new(
+            crate::analytics::AnalyticsFlowContext::new(
+                crate::analytics::ApiFlow::DynamicRouting,
+                crate::analytics::FlowType::VolumeCommitmentForecast,
+            ), // Reusing an existing route, as the SR auto-calibrator does for its retune events.
+            crate::analytics::AnalyticsRoute::UpdateGatewayScore,
+        )
+    }
+    .emit();
+}
+
+/// What a forecast records on the audit trail; ClickHouse and the test-cycle log store the same.
+fn audit_details(plan: &SteeringPlan) -> String {
     let steering: Vec<&str> = plan
         .needing_steering()
         .map(|p| p.connector.as_str())
@@ -418,20 +462,7 @@ fn audit_plan(plan: &SteeringPlan) {
             "reward": d.reward,
         })).collect::<Vec<_>>(),
     });
-
-    crate::analytics::DomainAnalyticsEvent {
-        merchant_id: Some(plan.merchant_id.clone()),
-        status: Some("success".to_string()),
-        details: Some(details.to_string()),
-        ..crate::analytics::DomainAnalyticsEvent::new(
-            crate::analytics::AnalyticsFlowContext::new(
-                crate::analytics::ApiFlow::DynamicRouting,
-                crate::analytics::FlowType::VolumeCommitmentForecast,
-            ), // Reusing an existing route, as the SR auto-calibrator does for its retune events.
-            crate::analytics::AnalyticsRoute::UpdateGatewayScore,
-        )
-    }
-    .emit();
+    details.to_string()
 }
 
 /// One commitment's position: what is owed, what each remaining day must bring, and what routing
