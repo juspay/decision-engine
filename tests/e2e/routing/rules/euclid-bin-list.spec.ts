@@ -22,10 +22,55 @@ test.describe('BIN list conditions', () => {
     await euclid.selectCondLhs(0, 'card_bins')
   })
 
+  /** Raises the paste event itself, which is what commits a list; typing does not. */
+  async function pasteInto(input: ReturnType<typeof valueList>, text: string) {
+    await input.evaluate((el, value) => {
+      const data = new DataTransfer()
+      data.setData('text', value)
+      el.dispatchEvent(
+        new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
+      )
+    }, text)
+  }
+
   /** The value list for the first condition of the first rule block. */
   function valueList() {
     return euclid.ruleBlock(0).locator('[data-cy="cond-val"]').first()
   }
+
+  test('a pasted list takes effect without leaving the field', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+    await input.focus()
+
+    await pasteInto(input, '424242,525252,626262')
+
+    // The values land on the paste itself, with no click elsewhere to commit them.
+    await expect(list.locator('button[aria-label^="Remove "]')).toHaveCount(3)
+    await expect(input).toBeFocused()
+  })
+
+  test('a pasted spreadsheet column is split into its values', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+
+    await pasteInto(input, 'card_bins\n424242\n525252\n626262\n')
+
+    // Newlines separate values and the header is not one, so this is three BINs and not one blob.
+    await expect(list.locator('button[aria-label^="Remove 424242"]')).toHaveCount(1)
+    await expect(list.locator('button[aria-label^="Remove "]')).toHaveCount(3)
+  })
+
+  test('a pasted value the key rejects is confirmed before it lands', async () => {
+    const list = valueList()
+    const input = list.locator('input[aria-label="Add a value"]')
+
+    await pasteInto(input, '424242,4242,525252')
+
+    await expect(list.locator('text=expected 6 characters, got 4')).toBeVisible()
+    // Nothing is added while the confirmation is open.
+    await expect(list.locator('button[aria-label^="Remove "]')).toHaveCount(0)
+  })
 
   test('shows the key its own example values in the empty field', async () => {
     const input = valueList().locator('input[aria-label="Add a value"]')
