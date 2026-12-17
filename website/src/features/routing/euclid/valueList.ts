@@ -10,12 +10,16 @@
  * range, so no element is expanded here.
  */
 
-/** The selected key's own constraints, as `RoutingKeyConfig` carries them. */
+/**
+ * The selected key's own constraints, as `RoutingKeyConfig` carries them. An unset constraint
+ * arrives from the API as `null` rather than absent, so every check below treats both as no
+ * constraint — a `null` read as a number would reject every value.
+ */
 export interface ValueListRules {
-  min_length?: number
-  max_length?: number
-  exact_length?: number
-  regex?: string
+  min_length?: number | null
+  max_length?: number | null
+  exact_length?: number | null
+  regex?: string | null
 }
 
 export interface RejectedValue {
@@ -54,13 +58,13 @@ function tokenize(text: string): string[] {
 function rejectionReason(value: string, rules: ValueListRules): string | null {
   const { exact_length: exact, min_length: min, max_length: max, regex } = rules
 
-  if (exact !== undefined && value.length !== exact) {
+  if (exact != null && value.length !== exact) {
     return `expected ${exact} characters, got ${value.length}`
   }
-  if (min !== undefined && value.length < min) {
+  if (min != null && value.length < min) {
     return `expected at least ${min} characters, got ${value.length}`
   }
-  if (max !== undefined && value.length > max) {
+  if (max != null && value.length > max) {
     return `expected at most ${max} characters, got ${value.length}`
   }
   if (regex) {
