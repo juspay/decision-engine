@@ -273,6 +273,7 @@ so `dashboard.basePath` describes where the assets expect to be served rather th
 | `postgresql.enabled`              | Deploy the Bitnami PostgreSQL sub-chart                    | `true`          |
 | `postgresql.hostname`             | Existing PostgreSQL host, used when the sub-chart is disabled | `""`         |
 | `postgresql.port`                 | PostgreSQL port                                            | `5432`          |
+| `postgresql.schema`               | Schema for the tables, created by the migration Job. Empty uses `public` | `""` |
 | `postgresql.image.repository`     | Bitnami's free images now live under `bitnamilegacy`       | `bitnamilegacy/postgresql` |
 | `postgresql.image.tag`            | PostgreSQL image tag                                       | `16.1.0-debian-11-r18` |
 | `postgresql.auth.username`        | PostgreSQL username                                        | `"db_user"`     |
