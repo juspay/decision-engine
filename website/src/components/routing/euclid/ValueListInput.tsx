@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type ClipboardEvent } from 'react'
 import { X, Upload, ClipboardPaste, FileDown } from 'lucide-react'
 import {
   parseValueList,
@@ -15,6 +15,9 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024
 
 /** Invalid values named individually in the confirmation before the rest are counted. */
 const MAX_SHOWN_REJECTIONS = 5
+
+/** What separates values in pasted text, matching the parser's own cells. */
+const SEPARATOR = /[\r\n,;\t]/
 
 /** Digits the examples are cut from, long enough for any width a key asks for. */
 const EXAMPLE_SEEDS = ['424242424242', '525252525252', '626262626262']
@@ -81,6 +84,26 @@ export function ValueListInput({
       .filter((value) => !values.includes(value))
     if (added.length > 0) onChange([...values, ...added])
     setDraft('')
+  }
+
+  /**
+   * A pasted list is already complete, so it takes effect where it lands rather than waiting for
+   * the field to lose focus. Anything the key would reject still goes through the confirmation an
+   * upload gets, so a bad value is never added quietly.
+   */
+  function handlePaste(event: ClipboardEvent<HTMLInputElement>) {
+    const text = event.clipboardData.getData('text')
+    if (!SEPARATOR.test(text)) return
+
+    event.preventDefault()
+    const parsed = parseValueList(draft ? `${draft},${text}` : text, rules, values)
+    setDraft('')
+
+    if (parsed.rejected.length > 0 || parsed.truncated || parsed.valid.length === 0) {
+      setPending(parsed)
+      return
+    }
+    onChange([...values, ...parsed.valid])
   }
 
   /** Nothing is added until the counts have been shown and confirmed. */
@@ -175,6 +198,7 @@ export function ValueListInput({
               onChange(values.slice(0, -1))
             }
           }}
+          onPaste={handlePaste}
           onBlur={() => commit(draft)}
           placeholder={values.length > 0 ? '' : hint}
           aria-label="Add a value"
