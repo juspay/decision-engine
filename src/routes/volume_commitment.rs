@@ -733,11 +733,11 @@ async fn dashboard_parts(
         .map(|plan| plan.dropped.iter().map(|d| d.connector.clone()).collect())
         .unwrap_or_default();
     let commitments = commitments_for_run(&inputs.commitments, run_id);
+    let query = analytics_query(&inputs, &commitments, per_day);
+    // A test cycle's traffic lives in Redis: ClickHouse lags it by more than a contract day.
     let analytics = match read_store() {
-        Some(store) => store
-            .volume_commitment(&analytics_query(&inputs, &commitments, per_day))
-            .await
-            .unwrap_or_default(),
+        _ if inputs.is_test_cycle() => volume_commitment::test_cycle_log::analytics(&query).await,
+        Some(store) => store.volume_commitment(&query).await.unwrap_or_default(),
         None => CommitmentAnalytics::default(),
     };
     Some((inputs, commitments, eliminated, analytics))
@@ -942,9 +942,11 @@ pub async fn get_impact(
 
     // Four reads — totals and day-by-day for both halves — issued together by the analytics layer,
     // which steps each commitment back by its own cycle length to find that PSP's baseline.
+    let query = analytics_query(&inputs, &commitments, 1);
     let impact = match read_store() {
+        _ if inputs.is_test_cycle() => volume_commitment::test_cycle_log::impact(&query).await,
         Some(store) => store
-            .volume_commitment_impact(&analytics_query(&inputs, &commitments, 1))
+            .volume_commitment_impact(&query)
             .await
             .unwrap_or_default(),
         None => crate::analytics::models::CommitmentImpactData::default(),
@@ -1108,7 +1110,9 @@ pub async fn get_samples(
         .filter(|sample| {
             crate::euclid::volume_contract::validate_volume_contract_config(
                 &sample.contract,
-                deps.config.allow_test_cycles,
+                deps.config
+                    .allow_test_cycles
+                    .then(|| deps.config.test_day_secs()),
             )
             .is_empty()
         })

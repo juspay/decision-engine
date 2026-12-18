@@ -10,6 +10,7 @@ pub mod plan;
 pub mod scheduler;
 pub mod server;
 pub mod state;
+pub mod test_cycle_log;
 pub mod volume;
 
 use std::collections::HashMap;
