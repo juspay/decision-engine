@@ -7,8 +7,10 @@ use super::inputs::{Commitment, MeasuredVolume, TrafficRates};
 use crate::logger;
 use crate::types::currency::Currency;
 
+// Aim to finish by 90% of the cycle so a slow last few days do not miss the goal.
 const PACE_WITHIN_CYCLE: f64 = 0.9;
 
+// A dropped PSP comes back only with 25% traffic to spare, so it does not flap in and out.
 const REENTRY_HEADROOM: f64 = 1.25;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +198,7 @@ impl PspPlan {
         let mut total_remaining: f64 = kept.iter().map(|p| p.remaining).sum();
         let mut total_daily: f64 = kept.iter().map(|p| p.needed_daily).sum();
 
+        // Drop the lowest reward first until what is left fits the traffic.
         let mut budget_dropped = Vec::new();
         while let Some(psp) = (total_remaining > traffic_left || total_daily > daily_traffic)
             .then(|| kept.pop())
@@ -238,6 +241,7 @@ impl PspPlan {
     pub fn steer_rate_for(&self, now_ms: i64, already_today: f64, divertible_daily: f64) -> f64 {
         let day_ms = self.cycle.day().ms() as f64;
         let elapsed_in_day = ((now_ms - self.cycle.start_ms).max(0) as f64) % day_ms;
+        // Only the rest of today can still be steered, so spread the shortfall over that part.
         let day_remaining = ((day_ms - elapsed_in_day) / day_ms).clamp(0.0, 1.0);
         let shortfall = (self.steering_shortfall_daily(now_ms) - already_today).max(0.0);
         let divertible = divertible_daily * day_remaining;
@@ -248,12 +252,14 @@ impl PspPlan {
         }
     }
 
+    // Most approval we give up for one payment: what it earns of the reward, weighed against the score.
     pub fn approval_budget(&self, score: f64, payment: Option<(f64, &Currency)>) -> f64 {
         match self
             .payment_value
             .as_ref()
             .map_or(Some(1.0), |value| value.of(payment))
         {
+            // Can't price a payment in another currency, so only the tolerance applies.
             None => f64::INFINITY,
             Some(_) if self.remaining <= 0.0 => 0.0,
             Some(value) => score * self.reward / (self.remaining * value),
@@ -294,10 +300,72 @@ impl PspPlan {
     }
 
     fn is_behind(&self, now_ms: i64) -> bool {
+        // Before a full day there is no rate yet, so compare against a straight-line target.
         if self.rate_is_measurable(now_ms) {
             self.steering_shortfall_daily(now_ms) > 0.0
         } else {
             self.achieved < self.promised_by(now_ms)
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    pub(in super::super) fn psp(connector: &str, reward: f64, remaining: f64) -> PspPlan {
+        PspPlan {
+            connector: connector.to_string(),
+            reward,
+            goal: remaining,
+            achieved: 0.0,
+            remaining,
+            needed_daily: remaining / 10.0,
+            routing_gives_daily: 0.0,
+            needs_steering: true,
+            steer_rate: 1.0,
+            cycle: Cycle {
+                start_ms: 0,
+                end_ms: i64::MAX,
+                day_secs: SECS_PER_DAY,
+            },
+            payment_value: None,
+        }
+    }
+
+    #[test]
+    fn flat_reward_on_a_count_contract_is_priced_per_payment() {
+        let mut stripe = psp("stripe", 1000.0, 1000.0);
+        stripe.payment_value = Some(PaymentValue {
+            currency: Currency::USD,
+            minor_scale: 100.0,
+        });
+
+        let budget = stripe.approval_budget(0.9, Some((100.0, &Currency::USD)));
+        assert!((budget - 0.9 * 1000.0 / (1000.0 * 10_000.0)).abs() < 1e-12);
+        assert!(stripe
+            .approval_budget(0.9, Some((100.0, &Currency::EUR)))
+            .is_infinite());
+        assert!(stripe.approval_budget(0.9, None).is_infinite());
+    }
+
+    #[test]
+    fn keep_affordable_drops_the_lowest_reward_first() {
+        let psps = vec![
+            psp("low", 100.0, 400.0),
+            psp("high", 300.0, 400.0),
+            psp("mid", 200.0, 400.0),
+        ];
+        let traffic = TrafficRates {
+            typical_daily: 100.0,
+            forward_daily: 100.0,
+        };
+
+        let (kept, dropped) = PspPlan::keep_affordable(psps, traffic, 10.0);
+
+        let kept: Vec<&str> = kept.iter().map(|p| p.connector.as_str()).collect();
+        let dropped: Vec<&str> = dropped.iter().map(|d| d.connector.as_str()).collect();
+        assert_eq!(kept, ["high", "mid"]);
+        assert_eq!(dropped, ["low"]);
     }
 }

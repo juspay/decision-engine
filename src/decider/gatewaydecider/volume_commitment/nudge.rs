@@ -71,7 +71,7 @@ enum SteerReason<'a> {
     },
     Steered {
         psp: &'a str,
-        sr_head: &'a str,
+        top_psp: &'a str,
         approval_given_up: f64,
     },
     AllOnTrack,
@@ -88,11 +88,11 @@ impl SteerReason<'_> {
             }
             Self::Steered {
                 psp,
-                sr_head,
+                top_psp,
                 approval_given_up,
             } => format!(
                 "Steered to {psp} to meet its commitment; {approval_given_up:.4} lower approval \
-                 than {sr_head}."
+                 than {top_psp}."
             ),
             Self::AllOnTrack => "All commitments on track; normal routing used.".to_string(),
             Self::NoneQualified => "No behind PSP qualified; normal routing used.".to_string(),
@@ -128,15 +128,11 @@ impl NudgeOutcome {
 struct Scores<'a>(&'a HashMap<String, f64>);
 
 impl Scores<'_> {
-    fn routing_choice(&self, picked: Option<&str>) -> Option<(String, f64)> {
+    fn routing_choice(&self, picked: Option<&str>) -> Option<String> {
         picked
-            .and_then(|psp| {
-                self.0
-                    .get(psp)
-                    .filter(|score| score.is_finite())
-                    .map(|score| (psp.to_string(), *score))
-            })
-            .or_else(|| self.highest())
+            .filter(|psp| self.0.get(*psp).is_some_and(|score| score.is_finite()))
+            .map(str::to_string)
+            .or_else(|| self.highest().map(|(psp, _)| psp))
     }
 
     fn highest(&self) -> Option<(String, f64)> {
@@ -154,6 +150,7 @@ impl Scores<'_> {
         rest.into_iter().map(|(psp, _)| psp.clone()).collect()
     }
 
+    // Tie-break on the name so equal scores pick the same PSP on every pod.
     fn by_score_desc(a: &(&String, &f64), b: &(&String, &f64)) -> std::cmp::Ordering {
         b.1.partial_cmp(a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -179,7 +176,7 @@ impl SteeringPlan {
         let scores = Scores(scores);
         let steering_count = self.needing_steering().count();
 
-        match scores.routing_choice(routing_picked) {
+        match scores.routing_choice(routing_picked).zip(scores.highest()) {
             None => NudgeOutcome::keep_routing_choice(
                 None,
                 SteerReason::NoPsps,
@@ -194,15 +191,9 @@ impl SteeringPlan {
                     Vec::new(),
                 )
             }
-            Some((best_psp, best_score)) => self.steer(
-                &scores,
-                best_psp,
-                best_score,
-                payment,
-                now,
-                roll,
-                steering_count,
-            ),
+            Some((best_psp, top)) => {
+                self.steer(&scores, best_psp, top, payment, now, roll, steering_count)
+            }
         }
     }
 
@@ -210,7 +201,7 @@ impl SteeringPlan {
         &self,
         scores: &Scores<'_>,
         best_psp: String,
-        best_score: f64,
+        top: (String, f64),
         payment: Option<(f64, &Currency)>,
         now: DateTime<Utc>,
         roll: &mut impl FnMut() -> f64,
@@ -222,7 +213,7 @@ impl SteeringPlan {
                 psp,
                 scores,
                 &best_psp,
-                best_score,
+                top.1,
                 payment,
                 now.timestamp_millis(),
                 roll,
@@ -250,7 +241,7 @@ impl SteeringPlan {
                     outcome: VolumeSteerOutcome::Steered,
                     reason: SteerReason::Steered {
                         psp: &psp.connector,
-                        sr_head: &best_psp,
+                        top_psp: &top.0,
                         approval_given_up,
                     }
                     .message(),
@@ -291,7 +282,7 @@ impl SteeringPlan {
         psp: &PspPlan,
         scores: &Scores<'_>,
         best_psp: &str,
-        best_score: f64,
+        top_score: f64,
         payment: Option<(f64, &Currency)>,
         now_ms: i64,
         roll: &mut impl FnMut() -> f64,
@@ -301,7 +292,8 @@ impl SteeringPlan {
             Some(_) if psp.cycle.is_closed(now_ms) => PspCheck::Blocked(SteerBlock::CycleClosed),
             Some(_) if psp.connector == best_psp => PspCheck::KeepChosen,
             Some(&score) => {
-                let approval_given_up = (best_score - score).max(0.0);
+                // Gap from the highest score, not routing's pick: a cost pick has already given up some approval.
+                let approval_given_up = (top_score - score).max(0.0);
                 let budget = self.tolerance.min(psp.approval_budget(score, payment));
                 if approval_given_up > budget {
                     PspCheck::Blocked(SteerBlock::OutsideTolerance)
@@ -312,5 +304,57 @@ impl SteeringPlan {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decider::gatewaydecider::volume_commitment::plan::tests::psp;
+
+    fn plan_behind_on(connector: &str) -> SteeringPlan {
+        SteeringPlan {
+            merchant_id: "m".to_string(),
+            run_id: "vcr_0".to_string(),
+            contract_anchor_ms: 0,
+            computed_at_epoch_secs: 0,
+            stale_after_epoch_secs: i64::MAX,
+            tolerance: 0.05,
+            psps: vec![psp(connector, 1_000_000.0, 15_000.0)],
+            dropped: Vec::new(),
+            flagged_unreachable: Vec::new(),
+            flagged_reachable: Vec::new(),
+            day_secs: 86_400,
+        }
+    }
+
+    fn nudge(scores: &[(&str, f64)], picked: &str) -> NudgeOutcome {
+        let scores = scores.iter().map(|(p, s)| (p.to_string(), *s)).collect();
+        plan_behind_on("stripe").nudge(&scores, Some(picked), None, Utc::now(), &mut || 0.0)
+    }
+
+    #[test]
+    fn gap_is_measured_from_the_highest_score_not_the_cost_pick() {
+        let out = nudge(
+            &[("adyen", 0.96), ("checkout", 0.914), ("stripe", 0.885)],
+            "checkout",
+        );
+
+        assert_eq!(out.chosen, None);
+        assert_eq!(
+            out.info.blocked,
+            [BlockedCommitment::new(
+                "stripe",
+                SteerBlock::OutsideTolerance
+            )]
+        );
+    }
+
+    #[test]
+    fn steers_when_the_gap_is_inside_tolerance() {
+        let out = nudge(&[("adyen", 0.92), ("stripe", 0.885)], "adyen");
+
+        assert_eq!(out.chosen.as_deref(), Some("stripe"));
+        assert_eq!(out.fallbacks, ["adyen"]);
     }
 }

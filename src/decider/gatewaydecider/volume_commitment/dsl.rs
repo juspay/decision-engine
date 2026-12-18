@@ -128,6 +128,7 @@ impl DslInputSource {
         } else {
             let expected_daily_traffic = Self::canonical(&config.expected_daily_traffic)?;
             let minor_scale = 10f64.powi(minor_unit_exponent(&config.currency.denomination) as i32);
+            // A flat reward on a count contract is priced per payment, so it needs the payment's value.
             let count_value =
                 matches!(config.metric, CommitmentMetric::Volume).then(|| PaymentValue {
                     currency: config.currency.denomination.clone(),
@@ -338,6 +339,7 @@ impl DslInputSource {
         })
     }
 
+    // Anchor 31 in a 30-day month falls on the 30th.
     fn clamped(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
         let first = NaiveDate::from_ymd_opt(year, month, 1)?;
         let last_day = first.checked_add_months(Months::new(1))?.pred_opt()?.day();
@@ -352,5 +354,32 @@ impl DslInputSource {
         let year = i32::try_from(index.div_euclid(12)).ok()?;
         let month = u32::try_from(index.rem_euclid(12)).ok()? + 1;
         NaiveDate::from_ymd_opt(year, month, 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn month_anchor_past_the_month_end_falls_on_its_last_day() {
+        let cycle = BillingCycle {
+            cycle_type: BillingCycleType::CalendarMonth,
+            anchor: 31,
+            timezone: "UTC".to_string(),
+            proration: Default::default(),
+        };
+        let mid_february = Utc.with_ymd_and_hms(2026, 2, 15, 0, 0, 0).single();
+
+        assert_eq!(
+            mid_february.and_then(|now| DslInputSource::calendar_cycle(&cycle, now)),
+            Some(Cycle {
+                start_ms: 1_769_817_600_000,
+                end_ms: 1_772_236_800_000,
+                day_secs: SECS_PER_DAY,
+            })
+        );
     }
 }

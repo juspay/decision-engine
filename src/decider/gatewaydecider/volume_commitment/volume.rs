@@ -84,6 +84,7 @@ impl VolumeReader {
             .min(windows.traffic_start_ms)
             .min(windows.recent_start_ms);
 
+        // ClickHouse lags too much for test days that last seconds, so those read the Redis log.
         let fetched = if cycle.day_secs < SECS_PER_DAY {
             TestCycleLog::new(merchant_id)
                 .decisions(from_ms)
@@ -166,6 +167,7 @@ impl VolumeReader {
 
         let traffic_measured_ms = now_ms.saturating_sub(traffic_from_ms);
         let recent_measured_ms = now_ms.saturating_sub(recent_from_ms);
+        // Each group sees all the merchant's traffic, so keep the largest instead of adding them up.
         if group_daily > 0.0 && traffic_measured_ms >= day_ms {
             into.total_daily = Some(match into.total_daily {
                 Some(existing) => existing.max(group_daily),
@@ -393,6 +395,7 @@ impl Windows {
         )
     }
 
+    // A merchant newer than the window has fewer days of data; divide by those, not the full window.
     fn covered_from(window_start_ms: i64, first_seen_ms: Option<i64>) -> i64 {
         match first_seen_ms {
             Some(first) if first > window_start_ms => first,

@@ -69,6 +69,7 @@ struct Verdicts {
 }
 
 impl Verdicts {
+    // A PSP is dropped only after two runs in a row find it unreachable, and back only after two find it reachable.
     fn confirm(
         mut kept: Vec<PspPlan>,
         new_drops: Vec<DroppedPsp>,
@@ -159,6 +160,7 @@ impl<'a> Forecaster<'a> {
         };
 
         for merchant_id in self.deps.inputs.list_active().await {
+            // One merchant's panic must not stop the run for the rest.
             match std::panic::AssertUnwindSafe(self.run_for_merchant(&merchant_id))
                 .catch_unwind()
                 .await
@@ -306,6 +308,7 @@ impl<'a> Forecaster<'a> {
         });
 
         let all_psps = psps.clone();
+        // Day one has no traffic rate yet, so nothing is dropped.
         let (kept, new_drops) = if first_day {
             (psps, Vec::new())
         } else {
@@ -342,6 +345,7 @@ impl<'a> Forecaster<'a> {
             computed_at_epoch_secs: computed_at,
             stale_after_epoch_secs: computed_at
                 .saturating_add(i64::try_from(fresh_for).unwrap_or(i64::MAX))
+                // A plan never outlives the cycle it was built for.
                 .min(inputs.soonest_cycle_end_secs()),
             tolerance: inputs.tolerance,
             psps: kept,

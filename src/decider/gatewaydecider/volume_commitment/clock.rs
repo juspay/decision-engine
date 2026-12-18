@@ -8,6 +8,7 @@ pub const DEFAULT_TEST_DAY_SECS: u64 = 30;
 
 pub const MIN_TEST_CYCLE_DAYS: u32 = 2;
 
+// One second, so per-day maths never divides by zero at the end of a cycle.
 pub const MIN_DAYS_LEFT: f64 = 1.0 / SECS_PER_DAY as f64;
 
 const FORECASTS_PER_CONTRACT_DAY: u64 = 24;

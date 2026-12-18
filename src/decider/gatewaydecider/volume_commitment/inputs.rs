@@ -4,6 +4,7 @@ use super::clock::{ContractDay, Cycle, SECS_PER_DAY};
 use super::plan::PaymentValue;
 use crate::config::VolumeCommitmentConfig;
 
+// A forgotten test contract stops steering on its own after a day.
 const TEST_CYCLE_LIFETIME_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone)]
@@ -128,6 +129,7 @@ impl TrafficRates {
     pub fn read(measured: &MeasuredVolume, declared_daily: f64) -> Self {
         Self {
             typical_daily: measured.total_daily.unwrap_or(declared_daily),
+            // Recent traffic first: it notices a drop sooner than the 7-day average.
             forward_daily: measured
                 .recent_daily
                 .or(measured.total_daily)
