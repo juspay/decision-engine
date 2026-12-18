@@ -327,6 +327,7 @@ mod tests {
             dropped: Vec::new(),
             flagged_unreachable: Vec::new(),
             flagged_reachable: Vec::new(),
+            day_secs: math::SECS_PER_DAY,
         }
     }
 

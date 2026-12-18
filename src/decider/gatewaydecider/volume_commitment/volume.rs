@@ -51,7 +51,7 @@ fn base_filters(builder: &mut BoundQueryBuilder, merchant_id: &str, flow: FlowTy
 pub enum VolumeError {
     #[error("no volume source is configured (clickhouse analytics is disabled)")]
     Unavailable,
-    #[error("could not read routed volume from clickhouse: {0}")]
+    #[error("could not read routed volume: {0}")]
     Read(String),
 }
 
@@ -157,11 +157,31 @@ impl ClickHouseVolumeSource {
         // merchant routed to, not just the ones under contract.
         builder.extend_group_bys(["gateway"]);
 
-        let rows = match fetch_all_with_upstream_retry::<VolumeRow>(
-            builder.build(&guard::bounded(&self.client)),
-        )
-        .await
-        {
+        // A test cycle's day is shorter than the Kafka → ClickHouse lag, so it reads the Redis log.
+        let fetched = if day_secs < math::SECS_PER_DAY {
+            super::test_cycle_log::decisions(merchant_id, from_ms)
+                .await
+                .map(|log| {
+                    rows_from_log(
+                        &log,
+                        from_ms,
+                        cycle_start_ms,
+                        Windows {
+                            today_start_ms,
+                            traffic_start_ms,
+                            recent_start_ms,
+                            pace_start_ms,
+                        },
+                        amount_scale,
+                    )
+                })
+                .map_err(|error| format!("redis: {error}"))
+        } else {
+            fetch_all_with_upstream_retry::<VolumeRow>(builder.build(&guard::bounded(&self.client)))
+                .await
+                .map_err(|error| format!("clickhouse: {error:?}"))
+        };
+        let rows = match fetched {
             Ok(rows) => rows,
             Err(error) => {
                 // Zeroes read as "behind", but nudges stay within tolerance, so the cost is
@@ -169,10 +189,10 @@ impl ClickHouseVolumeSource {
                 logger::error!(
                     tag = "volume_commitment",
                     merchant_id = merchant_id,
-                    "could not read routed volume from clickhouse: {error:?}"
+                    "could not read routed volume from {error}"
                 );
                 into.measurement_failed = true;
-                return Err(VolumeError::Read(format!("{error:?}")));
+                return Err(VolumeError::Read(error));
             }
         };
 
@@ -286,6 +306,59 @@ impl VolumeSource for ClickHouseVolumeSource {
         }
         Ok(measured)
     }
+}
+
+/// The `VolumeRow`s the ClickHouse query would return, folded from the test-cycle Redis log.
+fn rows_from_log(
+    log: &[super::test_cycle_log::Decision],
+    from_ms: i64,
+    cycle_start_ms: i64,
+    w: Windows,
+    amount_scale: f64,
+) -> Vec<VolumeRow> {
+    let mut rows: HashMap<&str, VolumeRow> = HashMap::new();
+    for d in log.iter().filter(|d| d.at_ms >= from_ms) {
+        let amount = d.amount * amount_scale;
+        let row = rows.entry(d.gateway.as_str()).or_insert_with(|| VolumeRow {
+            gateway: Some(d.gateway.clone()),
+            achieved: 0.0,
+            pace_total: 0.0,
+            unaided_total: 0.0,
+            steered_today: 0.0,
+            traffic_total: 0.0,
+            recent_total: 0.0,
+            traffic_first_ms: 0,
+            recent_first_ms: 0,
+        });
+        let first = |seen: i64| {
+            if seen == 0 {
+                d.at_ms
+            } else {
+                seen.min(d.at_ms)
+            }
+        };
+        if d.at_ms >= cycle_start_ms {
+            row.achieved += amount;
+        }
+        if d.at_ms >= w.pace_start_ms {
+            row.pace_total += amount;
+            if !d.steered {
+                row.unaided_total += amount;
+            }
+        }
+        if d.at_ms >= w.today_start_ms && d.steered {
+            row.steered_today += amount;
+        }
+        if d.at_ms >= w.traffic_start_ms {
+            row.traffic_total += amount;
+            row.traffic_first_ms = first(row.traffic_first_ms);
+        }
+        if d.at_ms >= w.recent_start_ms {
+            row.recent_total += amount;
+            row.recent_first_ms = first(row.recent_first_ms);
+        }
+    }
+    rows.into_values().collect()
 }
 
 /// Float aggregates are non-nullable and can come back NaN/inf; every consumer wants zero.
@@ -622,5 +695,53 @@ mod tests {
             source.measure("m2", &[], 7, 1.0).await,
             Err(VolumeError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn the_test_cycle_log_folds_into_the_clickhouse_columns() {
+        use super::super::test_cycle_log::Decision;
+        let at = |at_ms: i64, gateway: &str, steered: bool| Decision {
+            at_ms,
+            gateway: gateway.into(),
+            amount: 1.0,
+            steered,
+            sr_head: None,
+            reason: String::new(),
+            run_id: None,
+        };
+        let log = [
+            at(40, "adyen", false),  // before the query opens
+            at(60, "adyen", false),  // traffic window only
+            at(120, "adyen", true),  // cycle and pace, steered
+            at(160, "adyen", false), // cycle, pace and recent, unaided
+            at(210, "adyen", true),  // today, steered
+            at(70, "stripe", false), // another PSP: traffic only
+        ];
+        let windows = Windows {
+            today_start_ms: 200,
+            traffic_start_ms: 50,
+            recent_start_ms: 150,
+            pace_start_ms: 100,
+        };
+        let rows = rows_from_log(&log, 50, 100, windows, 100.0);
+        let row = |gateway: &str| {
+            rows.iter()
+                .find(|r| r.gateway.as_deref() == Some(gateway))
+                .expect("a row per gateway")
+        };
+
+        let adyen = row("adyen");
+        assert_eq!(
+            (adyen.achieved, adyen.pace_total, adyen.unaided_total),
+            (300.0, 300.0, 100.0)
+        );
+        assert_eq!(adyen.steered_today, 100.0);
+        assert_eq!((adyen.traffic_total, adyen.recent_total), (400.0, 200.0));
+        assert_eq!((adyen.traffic_first_ms, adyen.recent_first_ms), (60, 160));
+
+        let stripe = row("stripe");
+        assert_eq!((stripe.achieved, stripe.traffic_total), (0.0, 100.0));
+        assert_eq!((stripe.traffic_first_ms, stripe.recent_first_ms), (70, 0));
+        assert_eq!(rows.len(), 2);
     }
 }
