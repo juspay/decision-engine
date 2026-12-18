@@ -52,6 +52,12 @@ impl ValidationResult {
     }
 }
 
+/// Most values one list-key condition may carry.
+pub const MAX_LIST_VALUES: usize = 10_000;
+
+/// Most invalid elements of a list named individually before the rest are summarised.
+const MAX_REPORTED_LIST_ERRORS: usize = 10;
+
 pub fn generate_random_id(prefix: &str) -> String {
     let uuid = Uuid::new_v4();
     format!("{}_{}", prefix, uuid)
@@ -85,8 +91,9 @@ pub fn is_valid_enum_value(config: &TomlConfig, key: &str, value: &str) -> bool 
 /// Hyperswitch's rule migration serializes numeric-looking literals as `number` values even for
 /// keys this service declares as `str_value` (`card_bin`, `extended_card_bin`), so those rules
 /// would be rejected by [`validate_routing_rule`] and — if stored as-is — could never match at
-/// evaluation time, since the interpreter only compares `str_value` against `str_value`. Any
-/// length/regex constraints on the key still apply to the coerced string during validation.
+/// evaluation time, since the interpreter only compares `str_value` against `str_value`. The same
+/// goes for a `number_array` on a list key. Any length/regex constraints on the key still apply to
+/// the coerced strings during validation.
 pub fn normalize_rule_value_types(algorithm: &mut StaticRoutingAlgorithm, config: &TomlConfig) {
     let StaticRoutingAlgorithm::Advanced(program) = algorithm else {
         return;
@@ -110,17 +117,19 @@ fn normalize_statement_value_types(statement: &mut IfStatement, config: &TomlCon
 }
 
 fn normalize_condition_value_type(condition: &mut Comparison, config: &TomlConfig) {
-    let is_str_value_key = config
-        .keys
-        .keys
-        .get(&condition.lhs)
-        .is_some_and(|key_config| key_config.data_type == KeyDataType::StrValue);
-    if !is_str_value_key {
+    let Some(key_config) = config.keys.keys.get(&condition.lhs) else {
         return;
-    }
+    };
 
-    if let ValueType::Number(number) = &condition.value {
-        condition.value = ValueType::StrValue(number.to_string());
+    match (&key_config.data_type, &condition.value) {
+        (KeyDataType::StrValue, ValueType::Number(number)) => {
+            condition.value = ValueType::StrValue(number.to_string());
+        }
+        (KeyDataType::StrValueArray, ValueType::NumberArray(numbers)) => {
+            condition.value =
+                ValueType::EnumVariantArray(numbers.iter().map(u64::to_string).collect());
+        }
+        _ => {}
     }
 }
 
@@ -278,6 +287,17 @@ fn validate_condition(
         ) => {}
         (KeyDataType::Enum, ComparisonType::Equal | ComparisonType::NotEqual) => {}
         (KeyDataType::Enum, _) => {
+            errors.push(ValidationErrorDetails::new(
+                &condition.lhs,
+                "invalid_comparison",
+                format!(
+                    "Invalid comparison type '{}': expected Equal or NotEqual, got {:?}",
+                    condition.lhs, condition.comparison
+                ),
+            ));
+        }
+        (KeyDataType::StrValueArray, ComparisonType::Equal | ComparisonType::NotEqual) => {}
+        (KeyDataType::StrValueArray, _) => {
             errors.push(ValidationErrorDetails::new(
                 &condition.lhs,
                 "invalid_comparison",
@@ -457,6 +477,59 @@ fn validate_condition(
                             &condition.lhs,
                             "length_invalid",
                             e,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // A list key's values ride the enum_variant_array wire type; see KeyDataType::StrValueArray.
+        (KeyDataType::StrValueArray, ValueType::EnumVariantArray(values)) => {
+            if values.is_empty() {
+                errors.push(ValidationErrorDetails::new(
+                    &condition.lhs,
+                    "empty_list",
+                    format!("Invalid key '{}': list must not be empty", condition.lhs),
+                ));
+            } else if values.len() > MAX_LIST_VALUES {
+                errors.push(ValidationErrorDetails::new(
+                    &condition.lhs,
+                    "list_too_long",
+                    format!(
+                        "Invalid key '{}': {} values exceeds the maximum of {}",
+                        condition.lhs,
+                        values.len(),
+                        MAX_LIST_VALUES
+                    ),
+                ));
+            }
+
+            if key_config.has_validation_constraints() {
+                if let Ok(rules) = key_config.build_validation_rules() {
+                    let mut invalid = 0usize;
+                    for (index, value) in values.iter().enumerate() {
+                        let Err(e) = validate_string_value(&condition.lhs, value, &rules) else {
+                            continue;
+                        };
+                        invalid += 1;
+                        // A long upload can fail by the hundred; name a few and count the rest.
+                        if invalid <= MAX_REPORTED_LIST_ERRORS {
+                            errors.push(ValidationErrorDetails::new(
+                                &condition.lhs,
+                                "length_invalid",
+                                format!("Element {}: {}", index + 1, e),
+                            ));
+                        }
+                    }
+                    if invalid > MAX_REPORTED_LIST_ERRORS {
+                        errors.push(ValidationErrorDetails::new(
+                            &condition.lhs,
+                            "length_invalid",
+                            format!(
+                                "and {} further invalid values for key '{}'",
+                                invalid - MAX_REPORTED_LIST_ERRORS,
+                                condition.lhs
+                            ),
                         ));
                     }
                 }
