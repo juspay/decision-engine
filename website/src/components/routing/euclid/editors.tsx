@@ -578,7 +578,8 @@ export function ConditionRowEditor({
   return (
     // Fixed tracks so the columns line up down the whole rule. Widths are sized to the content a
     // field actually holds — a stretched box for a two-digit amount reads worse than a small one.
-    <div className="flex items-center gap-3">
+    // Top-aligned, so a value control with more than one line leaves the rest of the row where it is.
+    <div className="flex items-start gap-3">
       <SearchableSelect
         className="w-[13.5rem] shrink-0"
         dataCy="cond-lhs"
@@ -604,13 +605,15 @@ export function ConditionRowEditor({
           <option key={op} value={op}>{OPERATOR_LABELS[op] || op}</option>
         ))}
       </select>
-      <div className="flex items-center gap-2">
+      <div className="flex min-h-[2.375rem] w-[22rem] items-center gap-2">
         {isList ? (
-          <div className="w-[22rem]">
+          <div className="w-full">
             <ValueListInput
               dataCy="cond-val"
               values={selectedValues}
               onChange={(vals) => onChange({ ...row, value: vals })}
+              rules={keyInfo}
+              keyName={row.lhs}
             />
           </div>
         ) : isEnum && isMulti ? (
@@ -667,7 +670,7 @@ export function ConditionRowEditor({
           />
         )}
       </div>
-      <button type="button" onClick={onRemove} aria-label="Remove condition" className="shrink-0 text-red-600 transition-colors hover:text-red-600">
+      <button type="button" onClick={onRemove} aria-label="Remove condition" className="flex h-[2.375rem] shrink-0 items-center text-red-600 transition-colors hover:text-red-600">
         <Trash2 size={15} />
       </button>
     </div>
