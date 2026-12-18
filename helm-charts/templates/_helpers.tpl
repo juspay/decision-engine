@@ -336,6 +336,10 @@ server-side apply rejects a repeated name
   value: {{ .Values.postgresql.auth.password | quote }}
 - name: DECISION_ENGINE__PG_DATABASE__PG_DBNAME
   value: {{ .Values.postgresql.auth.database | quote }}
+{{- with .Values.postgresql.schema }}
+- name: DECISION_ENGINE__TENANT_SECRETS__PUBLIC__SCHEMA
+  value: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- if .Values.decisionEngine.useMySQL }}
 - name: DECISION_ENGINE__DATABASE__HOST

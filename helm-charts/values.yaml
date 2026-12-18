@@ -236,6 +236,7 @@ postgresql:
   enabled: true
   hostname: ""
   port: 5432
+  schema: ""
   image:
     repository: bitnamilegacy/postgresql
     tag: 16.1.0-debian-11-r18
