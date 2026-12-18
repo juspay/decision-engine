@@ -260,6 +260,32 @@ Use `nested` when a parent condition must match first, and then one of multiple 
 }
 ```
 
+### Matching a list of BINs
+
+`card_bin` and `extended_card_bin` each have a list counterpart, `card_bins` and
+`extended_card_bins`, for routing on many BINs in one condition rather than repeating an equality
+condition per BIN.
+
+A list key takes `equal` or `not_equal`, and its values ride the `enum_variant_array` value type:
+
+```json
+{
+  "lhs": "card_bins",
+  "comparison": "equal",
+  "value": { "type": "enum_variant_array", "value": ["424242", "555555", "401288"] },
+  "metadata": {}
+}
+```
+
+`equal` matches when the payment's BIN is one of the listed values, `not_equal` when it is none of
+them. The request still sends `card_bin`, as it always did — only the rule names the list key.
+
+Each value must satisfy the same constraints as the scalar key, so a `card_bins` value is six
+digits and an `extended_card_bins` value is eight. Values are matched exactly: a BIN is the literal
+string the payment carries, so `001234` and `1234` are different BINs and neither a prefix nor a
+range is expanded. A list may not be empty and may hold at most 10,000 values; a longer one, or one
+holding a value the key cannot take, is rejected with the offending element's position.
+
 For more advanced rule examples, including `volume_split_priority`, `enum_variant_array`, `number_array`, and `number_comparison_array`, see [Advanced Routing Example](https://github.com/juspay/decision-engine/blob/main/docs/api-refs/routing-advanced-example.mdx).
 
 ## Response
