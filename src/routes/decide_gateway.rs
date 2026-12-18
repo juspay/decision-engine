@@ -12,7 +12,7 @@ use crate::{
             DecidedGateway, DomainDeciderRequestForApiCallV2, ErrorResponse,
             GatewayDeciderApproach, RankingAlgorithm, ResetApproach, UnifiedError,
         },
-        volume_commitment::{self, steered_approach, test_cycle_log},
+        volume_commitment::{self, test_cycle_log, STEERED_APPROACH},
     },
     logger,
 };
@@ -153,7 +153,7 @@ pub(crate) async fn run_decider_with_analytics(
             }
             .emit_decision();
             // Only where test cycles are allowed: production never pays for the log.
-            if volume_commitment::deps().is_some_and(|deps| deps.config.allow_test_cycles) {
+            if volume_commitment::Deps::get().is_some_and(|deps| deps.config.allow_test_cycles) {
                 record_test_cycle_decision(&payload, &decided_gateway, &routing_approach);
             }
             Ok(decided_gateway)
@@ -191,7 +191,7 @@ fn record_test_cycle_decision(
     // Hedged and pinned payments carry no steer info: they still count, unsteered.
     let info = decided.volume_steer_info.as_ref();
     let merchant_id = payload.merchant_id.clone();
-    let steered = routing_approach == steered_approach();
+    let steered = routing_approach == STEERED_APPROACH.as_str();
     let decision = test_cycle_log::Decision {
         at_ms: chrono::Utc::now().timestamp_millis(),
         gateway: decided.decided_gateway.clone(),
@@ -203,10 +203,10 @@ fn record_test_cycle_decision(
             .map(|i| i.reason.clone())
             .unwrap_or_default(),
         run_id: info.and_then(|i| i.run_id.clone()),
+        blocked: info.map(|i| i.blocked.clone()).unwrap_or_default(),
     };
-    // Off the response path; the marker read is cached per pod, so unmarked merchants stop there.
     tokio::spawn(async move {
-        if let Some(deps) = volume_commitment::deps() {
+        if let Some(deps) = volume_commitment::Deps::get() {
             if deps.state.test_cycle_marked(&merchant_id).await
                 && crate::redis::feature::is_feature_enabled(
                     volume_commitment::FEATURE_FLAG.to_string(),
@@ -215,7 +215,9 @@ fn record_test_cycle_decision(
                 )
                 .await
             {
-                test_cycle_log::record_decision(&merchant_id, &decision).await;
+                test_cycle_log::TestCycleLog::new(&merchant_id)
+                    .record_decision(&decision)
+                    .await;
             }
         }
     });

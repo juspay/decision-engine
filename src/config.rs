@@ -592,6 +592,10 @@ impl VolumeCommitmentConfig {
     pub fn test_day_secs(&self) -> u64 {
         self.test_day_secs.clamp(1, 3_600)
     }
+
+    pub fn default_interval_secs(&self) -> u64 {
+        self.default_forecast_interval_secs.max(1)
+    }
 }
 
 /// One demo contract a merchant can activate to watch a single engine behaviour happen on
@@ -634,7 +638,7 @@ impl Default for VolumeCommitmentConfig {
             // key must land on production behaviour, not on demo behaviour.
             allow_test_cycles: false,
             test_day_secs:
-                crate::decider::gatewaydecider::volume_commitment::math::DEFAULT_TEST_DAY_SECS,
+                crate::decider::gatewaydecider::volume_commitment::clock::DEFAULT_TEST_DAY_SECS,
             samples: Vec::new(),
         }
     }
