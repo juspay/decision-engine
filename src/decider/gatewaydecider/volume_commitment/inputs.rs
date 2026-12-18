@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use super::clock::{ContractDay, SECS_PER_DAY};
+use super::clock::{ContractDay, Cycle, SECS_PER_DAY};
+use super::plan::PaymentValue;
 use crate::config::VolumeCommitmentConfig;
 
 const TEST_CYCLE_LIFETIME_SECS: i64 = 24 * 60 * 60;
@@ -22,7 +23,7 @@ impl CommitmentInputs {
     pub fn day_secs(&self) -> u64 {
         self.commitments
             .first()
-            .map(|c| c.day_secs)
+            .map(|c| c.cycle.day_secs)
             .unwrap_or(SECS_PER_DAY)
     }
 
@@ -51,7 +52,7 @@ impl CommitmentInputs {
     pub fn cycle_start_ms(&self) -> i64 {
         self.commitments
             .iter()
-            .map(|c| c.period_start_ms)
+            .map(|c| c.cycle.start_ms)
             .min()
             .unwrap_or(0)
     }
@@ -59,7 +60,7 @@ impl CommitmentInputs {
     pub fn soonest_cycle_end_secs(&self) -> i64 {
         self.commitments
             .iter()
-            .map(|c| c.period_end_ms / 1000)
+            .map(|c| c.cycle.end_ms / 1000)
             .min()
             .unwrap_or(i64::MAX)
     }
@@ -67,7 +68,7 @@ impl CommitmentInputs {
     pub fn longest_cycle_ms(&self) -> i64 {
         self.commitments
             .iter()
-            .map(|c| c.period_end_ms - c.period_start_ms)
+            .map(|c| c.cycle.span_ms())
             .max()
             .unwrap_or(0)
     }
@@ -79,21 +80,9 @@ pub struct Commitment {
     pub goal: f64,
     pub reward: f64,
     pub reward_note: String,
-    pub period_start_ms: i64,
-    pub period_end_ms: i64,
-    pub day_secs: u64,
+    pub cycle: Cycle,
+    pub payment_value: Option<PaymentValue>,
     pub timezone: String,
-}
-
-impl Commitment {
-    pub fn day(&self) -> ContractDay {
-        ContractDay::new(self.day_secs)
-    }
-
-    pub fn days_total(&self) -> u32 {
-        self.day()
-            .days_total(self.period_start_ms, self.period_end_ms)
-    }
 }
 
 #[derive(Debug, Clone, Default)]

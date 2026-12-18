@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::analytics::models::{
     CommitmentAnalytics, CommitmentAnalyticsQuery, CommitmentAuditEvent, CommitmentAuditKind,
-    CommitmentDayVolume, CommitmentWindow,
+    CommitmentDayVolume, CommitmentImpactData, CommitmentWindow,
 };
 use crate::auth::AuthContext;
 use crate::decider::gatewaydecider::volume_commitment;
 use crate::error::RouteError;
-use volume_commitment::clock::{ContractDay, RunId, PACE_WINDOW_DAYS};
+use volume_commitment::clock::{Cycle, RunId, PACE_WINDOW_DAYS};
 use volume_commitment::controller::{Forecaster, RunReport};
 use volume_commitment::test_cycle_log::TestCycleLog;
 use volume_commitment::{Commitment, CommitmentInputs, Deps, SteeringPlan, STEERED_APPROACH};
@@ -35,10 +35,8 @@ async fn authorize_run(
     session: Option<&AuthContext>,
     merchant_id: Option<&str>,
 ) -> Result<(), RouteError> {
-    if admin {
-        return Ok(());
-    }
     match (session, merchant_id) {
+        _ if admin => Ok(()),
         (_, None) => Err(RouteError::new(
             StatusCode::FORBIDDEN,
             "running a forecast for every merchant needs the admin secret",
@@ -71,21 +69,24 @@ pub async fn run_forecast(
     )
     .await?;
 
-    let Some(deps) = Deps::get() else {
-        return Err(RouteError::new(
+    let deps = Deps::get().ok_or_else(|| {
+        RouteError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "volume commitment is not configured in this process",
-        ));
-    };
+        )
+    })?;
 
-    let Some(merchant_id) = query.merchant_id else {
-        return Ok(Json(Forecaster::new(deps).run_all().await));
+    let report = match query.merchant_id {
+        None => Forecaster::new(deps).run_all().await,
+        Some(merchant_id) => run_one(deps, &merchant_id).await,
     };
+    Ok(Json(report))
+}
 
-    let outcome =
-        std::panic::AssertUnwindSafe(Forecaster::new(deps).run_for_merchant(&merchant_id))
-            .catch_unwind()
-            .await;
+async fn run_one(deps: &Deps, merchant_id: &str) -> RunReport {
+    let outcome = std::panic::AssertUnwindSafe(Forecaster::new(deps).run_for_merchant(merchant_id))
+        .catch_unwind()
+        .await;
 
     let (processed, skipped, failed, merchants) = match outcome {
         Ok(Ok(Some(run))) => (1, 0, 0, vec![run]),
@@ -94,14 +95,14 @@ pub async fn run_forecast(
         Err(_) => {
             crate::logger::error!(
                 tag = "volume_commitment",
-                merchant_id = merchant_id.as_str(),
+                merchant_id = merchant_id,
                 "panic in volume commitment pass"
             );
             (0, 0, 1, Vec::new())
         }
     };
 
-    Ok(Json(RunReport {
+    RunReport {
         merchants_processed: processed,
         merchants_skipped: skipped,
         merchants_failed: failed,
@@ -110,7 +111,7 @@ pub async fn run_forecast(
             .map(|run| run.next_run_in_secs)
             .unwrap_or_else(|| deps.config.default_interval_secs()),
         merchants,
-    }))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -220,40 +221,46 @@ fn view_from_plan(
 }
 
 async fn pacing_view(merchant_id: String) -> VolumeCommitmentView {
-    let Some(deps) = Deps::get() else {
-        return inactive(merchant_id);
-    };
-
-    let feature_enabled = deps.inputs.feature_enabled(&merchant_id).await;
-
-    let Some(inputs) = deps.inputs.load_configured(&merchant_id).await else {
-        return VolumeCommitmentView {
-            feature_enabled,
-            ..inactive(merchant_id)
-        };
-    };
-
-    if !feature_enabled {
-        return VolumeCommitmentView {
-            contract_configured: true,
-            expected_daily_traffic: Some(inputs.expected_daily_traffic),
-            day_secs: Some(inputs.day_secs()),
-            rule_id: Some(inputs.contract_rule_id.clone()),
-            ..inactive(merchant_id)
-        };
+    match Deps::get() {
+        None => inactive(merchant_id),
+        Some(deps) => {
+            let feature_enabled = deps.inputs.feature_enabled(&merchant_id).await;
+            match deps.inputs.load_configured(&merchant_id).await {
+                None => VolumeCommitmentView {
+                    feature_enabled,
+                    ..inactive(merchant_id)
+                },
+                Some(inputs) if !feature_enabled => VolumeCommitmentView {
+                    contract_configured: true,
+                    expected_daily_traffic: Some(inputs.expected_daily_traffic),
+                    day_secs: Some(inputs.day_secs()),
+                    rule_id: Some(inputs.contract_rule_id.clone()),
+                    ..inactive(merchant_id)
+                },
+                Some(inputs)
+                    if !inputs
+                        .is_scheduled(&deps.config, chrono::Utc::now().timestamp_millis()) =>
+                {
+                    VolumeCommitmentView {
+                        expired: true,
+                        ..pending(merchant_id, &inputs)
+                    }
+                }
+                Some(inputs) => match current_plan(deps, &inputs).await {
+                    None => pending(merchant_id, &inputs),
+                    Some(plan) => live_view(deps, merchant_id, &inputs, &plan).await,
+                },
+            }
+        }
     }
+}
 
-    if !inputs.is_scheduled(&deps.config, chrono::Utc::now().timestamp_millis()) {
-        return VolumeCommitmentView {
-            expired: true,
-            ..pending(merchant_id, &inputs)
-        };
-    }
-
-    let Some(plan) = current_plan(deps, &inputs).await else {
-        return pending(merchant_id, &inputs);
-    };
-
+async fn live_view(
+    deps: &Deps,
+    merchant_id: String,
+    inputs: &CommitmentInputs,
+    plan: &SteeringPlan,
+) -> VolumeCommitmentView {
     let measured = deps
         .volume
         .measure(
@@ -275,41 +282,42 @@ async fn pacing_view(merchant_id: String) -> VolumeCommitmentView {
             }
         });
 
-    view_from_plan(merchant_id, &inputs, &plan, &measured)
+    view_from_plan(merchant_id, inputs, plan, &measured)
 }
 
 pub async fn get_projection(
     MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<Json<VolumeCommitmentView>, RouteError> {
     let merchant_id = merchant.as_str().to_string();
-    let Some(deps) = Deps::get() else {
-        return Ok(Json(inactive(merchant_id)));
+    let view = match Deps::get() {
+        None => inactive(merchant_id),
+        Some(deps) => {
+            let feature_enabled = deps.inputs.feature_enabled(&merchant_id).await;
+            match deps.inputs.load_configured(&merchant_id).await {
+                None => VolumeCommitmentView {
+                    feature_enabled,
+                    ..inactive(merchant_id)
+                },
+                Some(inputs) => {
+                    let (plan, measured) = Forecaster::new(deps)
+                        .compute_plan(&inputs)
+                        .await
+                        .map_err(|error| {
+                            RouteError::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!("delivered volume cannot be measured right now: {error}"),
+                            )
+                        })?;
+                    VolumeCommitmentView {
+                        active: feature_enabled,
+                        feature_enabled,
+                        ..view_from_plan(merchant_id, &inputs, &plan, &measured)
+                    }
+                }
+            }
+        }
     };
-
-    let feature_enabled = deps.inputs.feature_enabled(&merchant_id).await;
-
-    let Some(inputs) = deps.inputs.load_configured(&merchant_id).await else {
-        return Ok(Json(VolumeCommitmentView {
-            feature_enabled,
-            ..inactive(merchant_id)
-        }));
-    };
-
-    let (plan, measured) = Forecaster::new(deps)
-        .compute_plan(&inputs)
-        .await
-        .map_err(|error| {
-            RouteError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("delivered volume cannot be measured right now: {error}"),
-            )
-        })?;
-
-    Ok(Json(VolumeCommitmentView {
-        active: feature_enabled,
-        feature_enabled,
-        ..view_from_plan(merchant_id, &inputs, &plan, &measured)
-    }))
+    Ok(Json(view))
 }
 
 async fn current_plan(deps: &Deps, inputs: &CommitmentInputs) -> Option<SteeringPlan> {
@@ -340,7 +348,7 @@ fn pending(merchant_id: String, inputs: &CommitmentInputs) -> VolumeCommitmentVi
     let mut windows = inputs
         .commitments
         .iter()
-        .map(|c| (c.period_start_ms, c.period_end_ms));
+        .map(|c| (c.cycle.start_ms, c.cycle.end_ms));
     let first = windows.next();
     let shared = first.filter(|first| windows.all(|w| w == *first));
     let (start_ms, end_ms) = (shared.map(|w| w.0), shared.map(|w| w.1));
@@ -353,9 +361,14 @@ fn pending(merchant_id: String, inputs: &CommitmentInputs) -> VolumeCommitmentVi
         rule_id: Some(inputs.contract_rule_id.clone()),
         cycle_start: start_ms.map(rfc3339),
         cycle_end: end_ms.map(rfc3339),
-        days_total: start_ms
-            .zip(end_ms)
-            .map(|(start, end)| ContractDay::new(inputs.day_secs()).days_total(start, end)),
+        days_total: start_ms.zip(end_ms).map(|(start_ms, end_ms)| {
+            Cycle {
+                start_ms,
+                end_ms,
+                day_secs: inputs.day_secs(),
+            }
+            .days_total()
+        }),
         currency: inputs.currency.clone(),
         ..inactive(merchant_id)
     }
@@ -427,8 +440,7 @@ fn commitments_for_run(commitments: &[Commitment], run_id: Option<&str>) -> Vec<
         Some(start_ms) => commitments
             .iter()
             .map(|c| Commitment {
-                period_start_ms: start_ms,
-                period_end_ms: start_ms.saturating_add(c.period_end_ms - c.period_start_ms),
+                cycle: c.cycle.starting_at(start_ms),
                 ..c.clone()
             })
             .collect(),
@@ -442,6 +454,31 @@ fn read_store() -> Option<std::sync::Arc<dyn crate::analytics::store::AnalyticsR
         .map(|state| state.analytics_runtime.read_store())
 }
 
+async fn read_analytics(
+    inputs: &CommitmentInputs,
+    query: &CommitmentAnalyticsQuery,
+) -> CommitmentAnalytics {
+    match read_store() {
+        _ if inputs.is_test_cycle() => TestCycleLog::new(&query.merchant_id).analytics(query).await,
+        Some(store) => store.volume_commitment(query).await.unwrap_or_default(),
+        None => CommitmentAnalytics::default(),
+    }
+}
+
+async fn read_impact(
+    inputs: &CommitmentInputs,
+    query: &CommitmentAnalyticsQuery,
+) -> CommitmentImpactData {
+    match read_store() {
+        _ if inputs.is_test_cycle() => TestCycleLog::new(&query.merchant_id).impact(query).await,
+        Some(store) => store
+            .volume_commitment_impact(query)
+            .await
+            .unwrap_or_default(),
+        None => CommitmentImpactData::default(),
+    }
+}
+
 fn analytics_query(
     inputs: &CommitmentInputs,
     commitments: &[Commitment],
@@ -453,9 +490,9 @@ fn analytics_query(
             .iter()
             .map(|c| CommitmentWindow {
                 connector: c.connector.clone(),
-                cycle_start_ms: c.period_start_ms,
-                cycle_end_ms: c.period_end_ms,
-                day_secs: c.day_secs,
+                cycle_start_ms: c.cycle.start_ms,
+                cycle_end_ms: c.cycle.end_ms,
+                day_secs: c.cycle.day_secs,
             })
             .collect(),
         per_day,
@@ -475,7 +512,7 @@ fn series_response(
     SeriesResponse {
         merchant_id,
         currency: inputs.currency.clone(),
-        day_secs: commitments.first().map(|c| c.day_secs),
+        day_secs: commitments.first().map(|c| c.cycle.day_secs),
         connectors: commitments
             .iter()
             .map(|commitment| ConnectorSeries {
@@ -483,9 +520,9 @@ fn series_response(
                 goal: commitment.goal,
                 reward: commitment.reward,
                 reward_note: commitment.reward_note.clone(),
-                cycle_start: rfc3339(commitment.period_start_ms),
-                cycle_end: rfc3339(commitment.period_end_ms),
-                days_total: commitment.days_total(),
+                cycle_start: rfc3339(commitment.cycle.start_ms),
+                cycle_end: rfc3339(commitment.cycle.end_ms),
+                days_total: commitment.cycle.days_total(),
                 eliminated: eliminated.contains(&commitment.connector),
                 points: points
                     .iter()
@@ -595,6 +632,7 @@ async fn dashboard_parts(
     Vec<Commitment>,
     Vec<String>,
     CommitmentAnalytics,
+    Option<String>,
 )> {
     let inputs = deps.inputs.load(merchant_id).await?;
     let eliminated: Vec<String> = current_plan(deps, &inputs)
@@ -603,16 +641,13 @@ async fn dashboard_parts(
         .unwrap_or_default();
     let commitments = commitments_for_run(&inputs.commitments, run_id);
     let query = analytics_query(&inputs, &commitments, per_day);
-    let analytics = match read_store() {
-        _ if inputs.is_test_cycle() => {
-            TestCycleLog::new(&query.merchant_id)
-                .analytics(&query)
-                .await
-        }
-        Some(store) => store.volume_commitment(&query).await.unwrap_or_default(),
-        None => CommitmentAnalytics::default(),
-    };
-    Some((inputs, commitments, eliminated, analytics))
+    let analytics = read_analytics(&inputs, &query).await;
+    let current_run = deps
+        .state
+        .load_plan(merchant_id)
+        .await
+        .map(|plan| plan.run_id);
+    Some((inputs, commitments, eliminated, analytics, current_run))
 }
 
 pub async fn get_dashboard(
@@ -620,57 +655,47 @@ pub async fn get_dashboard(
     Query(query): Query<SeriesQuery>,
 ) -> Result<Json<DashboardResponse>, RouteError> {
     let merchant_id = merchant.as_str().to_string();
-    let empty_series = || SeriesResponse {
-        merchant_id: merchant_id.clone(),
-        currency: None,
-        day_secs: None,
-        connectors: Vec::new(),
-    };
-    let empty_audit = || AuditResponse {
-        merchant_id: merchant_id.clone(),
-        runs: Vec::new(),
-        events: Vec::new(),
-    };
-
     let pacing = pacing_view(merchant_id.clone()).await;
-    let Some(deps) = Deps::get() else {
-        return Ok(Json(DashboardResponse {
-            pacing,
-            series: empty_series(),
-            audit: empty_audit(),
-        }));
-    };
     let per_day = query.per_day.unwrap_or(1).clamp(1, MAX_BUCKETS_PER_DAY);
-    let Some((inputs, commitments, eliminated, analytics)) =
-        dashboard_parts(deps, &merchant_id, query.run_id.as_deref(), per_day).await
-    else {
-        return Ok(Json(DashboardResponse {
-            pacing,
-            series: empty_series(),
-            audit: empty_audit(),
-        }));
+    let parts = match Deps::get() {
+        Some(deps) => dashboard_parts(deps, &merchant_id, query.run_id.as_deref(), per_day).await,
+        None => None,
     };
-    let current_run = deps
-        .state
-        .load_plan(&merchant_id)
-        .await
-        .map(|plan| plan.run_id);
 
+    let (series, audit) = match parts {
+        Some((inputs, commitments, eliminated, analytics, current_run)) => (
+            series_response(
+                merchant_id.clone(),
+                &inputs,
+                &commitments,
+                &eliminated,
+                &analytics.series,
+            ),
+            audit_response(
+                merchant_id,
+                analytics.audit,
+                current_run,
+                query.run_id.as_deref(),
+            ),
+        ),
+        None => (
+            SeriesResponse {
+                merchant_id: merchant_id.clone(),
+                currency: None,
+                day_secs: None,
+                connectors: Vec::new(),
+            },
+            AuditResponse {
+                merchant_id,
+                runs: Vec::new(),
+                events: Vec::new(),
+            },
+        ),
+    };
     Ok(Json(DashboardResponse {
         pacing,
-        series: series_response(
-            merchant_id.clone(),
-            &inputs,
-            &commitments,
-            &eliminated,
-            &analytics.series,
-        ),
-        audit: audit_response(
-            merchant_id,
-            analytics.audit,
-            current_run,
-            query.run_id.as_deref(),
-        ),
+        series,
+        audit,
     }))
 }
 
@@ -694,6 +719,7 @@ pub struct ConnectorImpact {
     pub unaided: ImpactSlice,
     pub steered: ImpactSlice,
     pub ceded: ImpactSlice,
+    pub blocked: HashMap<String, u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -727,12 +753,12 @@ pub async fn get_impact(
             "no active volume contract for merchant {merchant_id}"
         ))
     };
-    let Some(deps) = Deps::get() else {
-        return Err(not_active().into());
-    };
-    let Some(inputs) = deps.inputs.load(&merchant_id).await else {
-        return Err(not_active().into());
-    };
+    let deps = Deps::get().ok_or_else(not_active)?;
+    let inputs = deps
+        .inputs
+        .load(&merchant_id)
+        .await
+        .ok_or_else(not_active)?;
 
     let (eliminated, steering): (Vec<String>, Vec<String>) =
         plan_for_run(deps, &inputs, query.run_id.as_deref())
@@ -748,28 +774,26 @@ pub async fn get_impact(
             .unwrap_or_default();
 
     let commitments = commitments_for_run(&inputs.commitments, query.run_id.as_deref());
-    let Some(first) = commitments.first() else {
-        return Err(not_active().into());
-    };
+    let first = commitments.first().ok_or_else(not_active)?;
     let cycle_start_ms = commitments
         .iter()
-        .map(|c| c.period_start_ms)
+        .map(|c| c.cycle.start_ms)
         .min()
-        .unwrap_or(first.period_start_ms);
+        .unwrap_or(first.cycle.start_ms);
     let cycle_end_ms = commitments
         .iter()
-        .map(|c| c.period_end_ms)
+        .map(|c| c.cycle.end_ms)
         .max()
-        .unwrap_or(first.period_end_ms);
-    let day_secs = first.day_secs;
+        .unwrap_or(first.cycle.end_ms);
+    let day_secs = first.cycle.day_secs;
     let days_total = commitments
         .iter()
-        .map(Commitment::days_total)
+        .map(|c| c.cycle.days_total())
         .max()
         .unwrap_or(1);
     let cycle_len_ms = commitments
         .iter()
-        .map(|c| c.period_end_ms - c.period_start_ms)
+        .map(|c| c.cycle.span_ms())
         .max()
         .unwrap_or(1)
         .max(1);
@@ -778,14 +802,7 @@ pub async fn get_impact(
     let baseline_start_ms = baseline_end_ms.saturating_sub(cycle_len_ms);
 
     let query = analytics_query(&inputs, &commitments, 1);
-    let impact = match read_store() {
-        _ if inputs.is_test_cycle() => TestCycleLog::new(&query.merchant_id).impact(&query).await,
-        Some(store) => store
-            .volume_commitment_impact(&query)
-            .await
-            .unwrap_or_default(),
-        None => crate::analytics::models::CommitmentImpactData::default(),
-    };
+    let impact = read_impact(&inputs, &query).await;
     let (before, during) = (impact.before, impact.during);
     let (baseline_days, cycle_days) = (impact.baseline_days, impact.cycle_days);
 
@@ -817,6 +834,7 @@ pub async fn get_impact(
                 ceded: d
                     .map(|t| slice(t.ceded_payments, t.ceded_volume))
                     .unwrap_or_default(),
+                blocked: d.map(|t| t.blocked.clone()).unwrap_or_default(),
             }
         })
         .collect();
@@ -851,28 +869,24 @@ pub async fn get_samples(
     MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<Json<SamplesResponse>, RouteError> {
     let merchant_id = merchant.as_str().to_string();
-    let Some(deps) = Deps::get() else {
-        return Ok(Json(SamplesResponse {
-            merchant_id,
-            samples: Vec::new(),
-        }));
-    };
-
-    let samples = deps
-        .config
-        .samples
-        .iter()
-        .filter(|sample| {
-            crate::euclid::volume_contract::validate_volume_contract_config(
-                &sample.contract,
-                deps.config
-                    .allow_test_cycles
-                    .then(|| deps.config.test_day_secs()),
-            )
-            .is_empty()
+    let samples = Deps::get()
+        .map(|deps| {
+            deps.config
+                .samples
+                .iter()
+                .filter(|sample| {
+                    crate::euclid::volume_contract::validate_volume_contract_config(
+                        &sample.contract,
+                        deps.config
+                            .allow_test_cycles
+                            .then(|| deps.config.test_day_secs()),
+                    )
+                    .is_empty()
+                })
+                .cloned()
+                .collect()
         })
-        .cloned()
-        .collect();
+        .unwrap_or_default();
 
     Ok(Json(SamplesResponse {
         merchant_id,

@@ -148,6 +148,15 @@ function isDenial(gate: SteerBlock): gate is DenialGate {
   return gate !== 'ALREADY_CHOSEN'
 }
 
+/** The gate that denied a commitment most often, with how many payments it denied. */
+export function topDenial(
+  blocked: Partial<Record<SteerBlock, number>> | undefined,
+): [DenialGate, number] | undefined {
+  return Object.entries(blocked ?? {})
+    .filter((entry): entry is [DenialGate, number] => isDenial(entry[0] as SteerBlock))
+    .sort((a, b) => b[1] - a[1])[0]
+}
+
 /**
  * Tighter than the default polls while someone is watching a run; a test cycle is only minutes,
  * and its series is bucketed by the second, so the poll is what decides how often those points
@@ -201,6 +210,12 @@ function StatusBadge({ row }: { row: Row }) {
         </span>
       ) : (
         <Badge variant="orange">Steering · {(row.steerRate * 100).toFixed(0)}% of eligible</Badge>
+      )
+    case 'priced_out':
+      return (
+        <span title={`Each steer would give up more approval than the reward pays for: ${row.noSteerReason}.`}>
+          <Badge variant="gray">Reward too small to steer</Badge>
+        </span>
       )
     case 'on_pace':
       return <Badge variant="green">On pace</Badge>
@@ -414,6 +429,12 @@ export function VolumeCommitmentRunChart({
         dropped?.achieved ??
         seriesFor?.points.reduce((s, p) => s + p.total, 0) ??
         0
+      // The gate that denied this commitment most often. One reason, not a tally: the row is a
+      // line of text, and the dominant gate is the one that explains the zero.
+      const denial = steered === 0 ? topDenial(counted?.blocked) : undefined
+      const noSteerReason = denial ? (GATE_REASONS[denial[0]] ?? GATE_REASONS.UNKNOWN)(denial[1]) : undefined
+      // Every steer would cost more approval than the reward pays for, so it is not really steering.
+      const pricedOut = denial?.[0] === 'OUTSIDE_TOLERANCE'
       const status: PacingStatus = goal > 0 && achieved >= goal
         ? 'met'
         : cycleOver
@@ -422,21 +443,13 @@ export function VolumeCommitmentRunChart({
             ? 'eliminated'
             : live
               ? live.steering
-                ? 'steering'
+                ? pricedOut
+                  ? 'priced_out'
+                  : 'steering'
                 : 'on_pace'
               : view.pacing?.expired
                 ? 'expired'
                 : 'pending'
-      // The gate that denied this commitment most often. One reason, not a tally: the row is a
-      // line of text, and the dominant gate is the one that explains the zero.
-      let noSteerReason: string | undefined
-      if (steered === 0) {
-        const top = Object.entries(counted?.blocked ?? {})
-          .filter((entry): entry is [DenialGate, number] => isDenial(entry[0] as SteerBlock))
-          .sort((a, b) => b[1] - a[1])[0]
-        if (top) noSteerReason = GATE_REASONS[top[0]]?.(top[1]) ?? GATE_REASONS.UNKNOWN(top[1])
-      }
-
       // Who, if anyone, is soaking up every payment this one is waiting for.
       const blockedBy =
         live?.steering

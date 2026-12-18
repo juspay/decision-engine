@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::plan::{PspPlan, SteeringPlan};
+use crate::types::currency::Currency;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -171,6 +172,7 @@ impl SteeringPlan {
         &self,
         scores: &HashMap<String, f64>,
         routing_picked: Option<&str>,
+        payment: Option<(f64, &Currency)>,
         now: DateTime<Utc>,
         roll: &mut impl FnMut() -> f64,
     ) -> NudgeOutcome {
@@ -192,9 +194,15 @@ impl SteeringPlan {
                     Vec::new(),
                 )
             }
-            Some((best_psp, best_score)) => {
-                self.steer(&scores, best_psp, best_score, now, roll, steering_count)
-            }
+            Some((best_psp, best_score)) => self.steer(
+                &scores,
+                best_psp,
+                best_score,
+                payment,
+                now,
+                roll,
+                steering_count,
+            ),
         }
     }
 
@@ -203,6 +211,7 @@ impl SteeringPlan {
         scores: &Scores<'_>,
         best_psp: String,
         best_score: f64,
+        payment: Option<(f64, &Currency)>,
         now: DateTime<Utc>,
         roll: &mut impl FnMut() -> f64,
         steering_count: usize,
@@ -214,6 +223,7 @@ impl SteeringPlan {
                 scores,
                 &best_psp,
                 best_score,
+                payment,
                 now.timestamp_millis(),
                 roll,
             ) {
@@ -282,20 +292,18 @@ impl SteeringPlan {
         scores: &Scores<'_>,
         best_psp: &str,
         best_score: f64,
+        payment: Option<(f64, &Currency)>,
         now_ms: i64,
         roll: &mut impl FnMut() -> f64,
     ) -> PspCheck {
-        let cycle_closed = now_ms >= psp.period_end_ms;
         match scores.0.get(&psp.connector) {
             None => PspCheck::Blocked(SteerBlock::NotOffered),
-            Some(_) if psp.connector == best_psp && cycle_closed => {
-                PspCheck::Blocked(SteerBlock::CycleClosed)
-            }
+            Some(_) if psp.cycle.is_closed(now_ms) => PspCheck::Blocked(SteerBlock::CycleClosed),
             Some(_) if psp.connector == best_psp => PspCheck::KeepChosen,
-            Some(_) if cycle_closed => PspCheck::Blocked(SteerBlock::CycleClosed),
             Some(&score) => {
                 let approval_given_up = (best_score - score).max(0.0);
-                if approval_given_up > self.tolerance.min(psp.reward_density()) {
+                let budget = self.tolerance.min(psp.approval_budget(score, payment));
+                if approval_given_up > budget {
                     PspCheck::Blocked(SteerBlock::OutsideTolerance)
                 } else if roll() >= psp.steer_rate {
                     PspCheck::Blocked(SteerBlock::LostRoll)

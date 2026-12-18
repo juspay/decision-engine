@@ -203,6 +203,7 @@ fn record_test_cycle_decision(
             .map(|i| i.reason.clone())
             .unwrap_or_default(),
         run_id: info.and_then(|i| i.run_id.clone()),
+        blocked: info.map(|i| i.blocked.clone()).unwrap_or_default(),
     };
     tokio::spawn(async move {
         if let Some(deps) = volume_commitment::Deps::get() {

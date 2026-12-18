@@ -806,6 +806,9 @@ pub async fn run_decider_flow(
                                 let outcome = plan.nudge(
                                     &currentGatewayScoreMap,
                                     decidedGateway.as_deref(),
+                                    deciderParams.dpTxnDetail.txnAmount.as_ref().map(|amount| {
+                                        (amount.to_double(), &deciderParams.dpTxnDetail.currency)
+                                    }),
                                     chrono::Utc::now(),
                                     &mut roll,
                                 );

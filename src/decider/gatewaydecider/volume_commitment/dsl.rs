@@ -3,8 +3,9 @@ use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
 use chrono_tz::Tz;
 use diesel::{BoolExpressionMethods, ExpressionMethods};
 
-use super::clock::{MIN_TEST_CYCLE_DAYS, SECS_PER_DAY};
+use super::clock::{Cycle, MIN_TEST_CYCLE_DAYS, SECS_PER_DAY};
 use super::inputs::{Commitment, CommitmentInputs};
+use super::plan::PaymentValue;
 use super::FEATURE_FLAG;
 use crate::app::get_tenant_app_state;
 use crate::euclid::types::StaticRoutingAlgorithm;
@@ -126,12 +127,20 @@ impl DslInputSource {
             None
         } else {
             let expected_daily_traffic = Self::canonical(&config.expected_daily_traffic)?;
+            let minor_scale = 10f64.powi(minor_unit_exponent(&config.currency.denomination) as i32);
+            let count_value =
+                matches!(config.metric, CommitmentMetric::Volume).then(|| PaymentValue {
+                    currency: config.currency.denomination.clone(),
+                    minor_scale,
+                });
 
             let commitments: Vec<Commitment> = config
                 .volume_contracts
                 .iter()
                 .filter(|contract| contract.status == ContractStatus::Active)
-                .filter_map(|contract| self.to_commitment(merchant_id, contract, anchor_ms))
+                .filter_map(|contract| {
+                    self.to_commitment(merchant_id, contract, anchor_ms, count_value.as_ref())
+                })
                 .collect();
 
             (!commitments.is_empty()).then(|| CommitmentInputs {
@@ -144,9 +153,7 @@ impl DslInputSource {
                 currency: matches!(config.metric, CommitmentMetric::Gmv)
                     .then(|| config.currency.denomination.to_string()),
                 amount_scale: match config.metric {
-                    CommitmentMetric::Gmv => {
-                        10f64.powi(minor_unit_exponent(&config.currency.denomination) as i32)
-                    }
+                    CommitmentMetric::Gmv => minor_scale,
                     CommitmentMetric::Volume => 1.0,
                 },
                 commitments,
@@ -159,7 +166,14 @@ impl DslInputSource {
         merchant_id: &str,
         contract: &VolumeContract,
         anchor_ms: i64,
+        count_value: Option<&PaymentValue>,
     ) -> Option<Commitment> {
+        let payment_value = match &contract.terms {
+            ContractTerms::Lumpsum(terms) if matches!(terms.reward, Reward::Flat(_)) => {
+                count_value.cloned()
+            }
+            _ => None,
+        };
         let terms: Result<(f64, f64, String), &str> = match &contract.terms {
             ContractTerms::Lumpsum(terms) => {
                 let goal = Self::canonical(&terms.target)?;
@@ -188,25 +202,24 @@ impl DslInputSource {
         };
 
         let paced = terms.and_then(|terms| {
-            CycleWindow::resolve(
+            Self::resolve_cycle(
                 &contract.billing_cycle,
                 Utc::now(),
                 anchor_ms,
                 self.test_day_secs,
             )
-            .map(|window| (terms, window))
+            .map(|cycle| (terms, cycle))
             .ok_or("its billing cycle could not be resolved")
         });
 
         match paced {
-            Ok(((goal, reward, reward_note), window)) => Some(Commitment {
+            Ok(((goal, reward, reward_note), cycle)) => Some(Commitment {
                 connector: contract.connector.clone(),
                 goal,
                 reward,
                 reward_note,
-                period_start_ms: window.start_ms,
-                period_end_ms: window.end_ms,
-                day_secs: window.day_secs,
+                cycle,
+                payment_value,
                 timezone: contract.billing_cycle.timezone.clone(),
             }),
             Err(why) => {
@@ -248,38 +261,30 @@ impl DslInputSource {
     fn canonical(amount: &Amount) -> Option<f64> {
         amount.as_canonical().map(|value| value as f64)
     }
-}
 
-pub struct CycleWindow {
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub day_secs: u64,
-}
-
-impl CycleWindow {
-    pub fn resolve(
+    fn resolve_cycle(
         cycle: &BillingCycle,
         now: DateTime<Utc>,
         anchor_ms: i64,
         test_day_secs: u64,
-    ) -> Option<Self> {
+    ) -> Option<Cycle> {
         if cycle.cycle_type == BillingCycleType::TestMinutes {
             let days = u32::from(cycle.anchor).max(MIN_TEST_CYCLE_DAYS);
             let day_secs = test_day_secs.max(1);
             let span_ms = i64::from(days) * i64::try_from(day_secs).unwrap_or(60) * 1000;
             let elapsed = now.timestamp_millis().saturating_sub(anchor_ms).max(0);
             let start_ms = anchor_ms + (elapsed / span_ms) * span_ms;
-            Some(Self {
+            Some(Cycle {
                 start_ms,
                 end_ms: start_ms + span_ms,
                 day_secs,
             })
         } else {
-            Self::calendar(cycle, now)
+            Self::calendar_cycle(cycle, now)
         }
     }
 
-    fn calendar(cycle: &BillingCycle, now: DateTime<Utc>) -> Option<Self> {
+    fn calendar_cycle(cycle: &BillingCycle, now: DateTime<Utc>) -> Option<Cycle> {
         let tz: Tz = cycle.timezone.parse().ok()?;
         let today = now.with_timezone(&tz).date_naive();
         let anchor = u32::from(cycle.anchor);
@@ -316,7 +321,7 @@ impl CycleWindow {
         }?;
 
         let end = start.checked_add_months(span)?;
-        Some(Self {
+        Some(Cycle {
             start_ms: Self::start_of_day_ms(start, &tz),
             end_ms: Self::start_of_day_ms(end, &tz),
             day_secs: SECS_PER_DAY,

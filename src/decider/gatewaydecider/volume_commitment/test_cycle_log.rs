@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::clock::PACE_WINDOW_DAYS;
+use super::nudge::BlockedCommitment;
 use crate::analytics::clickhouse::metrics::commitment_audit::forecast_events;
 use crate::analytics::models::{
     CommitmentAnalytics, CommitmentAnalyticsQuery, CommitmentAuditEvent, CommitmentAuditKind,
@@ -23,6 +24,8 @@ pub struct Decision {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<BlockedCommitment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,6 +235,16 @@ impl<'a> TestCycleLog<'a> {
                     touched = true;
                     t.ceded_payments += 1;
                     t.ceded_volume += amount;
+                }
+                for gate in d
+                    .blocked
+                    .iter()
+                    .filter(|block| block.connector == window.connector)
+                    .filter_map(|block| serde_json::to_value(block.gate).ok())
+                    .filter_map(|gate| gate.as_str().map(str::to_string))
+                {
+                    touched = true;
+                    *t.blocked.entry(gate).or_default() += 1;
                 }
             }
             if touched {

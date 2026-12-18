@@ -4,7 +4,7 @@ use clickhouse::{Client, Row};
 use masking::PeekInterface;
 use serde::Deserialize;
 
-use super::clock::{ContractDay, SECS_PER_DAY};
+use super::clock::{ContractDay, Cycle, SECS_PER_DAY};
 use super::inputs::{Commitment, MeasuredVolume};
 use super::test_cycle_log::{Decision, TestCycleLog};
 use crate::analytics::clickhouse::common::{
@@ -71,7 +71,7 @@ impl VolumeReader {
     ) -> Result<(), VolumeError> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let pace_days = i64::from(pace_window_days.max(1));
-        let recent_days = Windows::recent_traffic_days(cycle.days, pace_days);
+        let recent_days = Windows::recent_traffic_days(Self::whole_days(cycle), pace_days);
         let windows = Windows::new(
             cycle.start_ms,
             now_ms,
@@ -125,8 +125,8 @@ impl VolumeReader {
         pace_days: i64,
         into: &mut MeasuredVolume,
     ) {
-        let day_ms = ContractDay::new(cycle.day_secs).ms();
-        let recent_days = Windows::recent_traffic_days(cycle.days, pace_days);
+        let day_ms = cycle.day().ms();
+        let recent_days = Windows::recent_traffic_days(Self::whole_days(cycle), pace_days);
         let traffic_from_ms = Windows::covered_from(
             windows.traffic_start_ms,
             VolumeRow::first_seen(&rows, |r| r.traffic_first_ms),
@@ -178,6 +178,10 @@ impl VolumeReader {
                 None => group_recent_daily,
             });
         }
+    }
+
+    fn whole_days(cycle: Cycle) -> i64 {
+        cycle.days_in().round() as i64
     }
 
     fn volume_query(
@@ -240,26 +244,15 @@ impl VolumeReader {
             Some(client) => {
                 let mut measured = MeasuredVolume::default();
 
-                let mut by_cycle: HashMap<(i64, i64, u64), Vec<String>> = HashMap::new();
+                let mut by_cycle: HashMap<Cycle, Vec<String>> = HashMap::new();
                 for commitment in commitments {
                     by_cycle
-                        .entry((
-                            commitment.period_start_ms,
-                            commitment.period_end_ms,
-                            commitment.day_secs,
-                        ))
+                        .entry(commitment.cycle)
                         .or_default()
                         .push(commitment.connector.clone());
                 }
 
-                for ((cycle_start_ms, cycle_end_ms, day_secs), connectors) in by_cycle {
-                    let cycle = Cycle {
-                        start_ms: cycle_start_ms,
-                        days: ContractDay::new(day_secs)
-                            .days_in(cycle_start_ms, cycle_end_ms)
-                            .round() as i64,
-                        day_secs,
-                    };
+                for (cycle, connectors) in by_cycle {
                     Self::measure_group(
                         client,
                         merchant_id,
@@ -275,13 +268,6 @@ impl VolumeReader {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Cycle {
-    start_ms: i64,
-    days: i64,
-    day_secs: u64,
 }
 
 #[derive(Debug, Deserialize, Row)]

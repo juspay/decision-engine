@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use chrono::{DateTime, Utc};
 
-use super::clock::{ContractDay, MIN_DAYS_LEFT, SECS_PER_DAY};
+use super::clock::{Cycle, MIN_DAYS_LEFT, SECS_PER_DAY};
 use super::inputs::{Commitment, MeasuredVolume, TrafficRates};
 use crate::logger;
+use crate::types::currency::Currency;
 
 const PACE_WITHIN_CYCLE: f64 = 0.9;
 
@@ -23,9 +24,24 @@ pub struct PspPlan {
     pub routing_gives_daily: f64,
     pub needs_steering: bool,
     pub steer_rate: f64,
-    pub period_start_ms: i64,
-    pub period_end_ms: i64,
-    pub day_secs: u64,
+    #[serde(flatten)]
+    pub cycle: Cycle,
+    #[serde(default)]
+    pub payment_value: Option<PaymentValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaymentValue {
+    pub currency: Currency,
+    pub minor_scale: f64,
+}
+
+impl PaymentValue {
+    fn of(&self, payment: Option<(f64, &Currency)>) -> Option<f64> {
+        payment
+            .filter(|(amount, currency)| *amount > 0.0 && *currency == &self.currency)
+            .map(|(amount, _)| amount * self.minor_scale)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,9 +142,7 @@ impl PspPlan {
         now: DateTime<Utc>,
         merchant_id: &str,
     ) -> (Self, f64) {
-        let days_left = commitment
-            .day()
-            .days_left(commitment.period_end_ms, now.timestamp_millis());
+        let days_left = commitment.cycle.days_left(now.timestamp_millis());
 
         let achieved = measured.achieved_for(&commitment.connector);
         let pace = measured
@@ -161,9 +175,8 @@ impl PspPlan {
                 routing_gives_daily,
                 needs_steering: false,
                 steer_rate: 0.0,
-                period_start_ms: commitment.period_start_ms,
-                period_end_ms: commitment.period_end_ms,
-                day_secs: commitment.day_secs,
+                cycle: commitment.cycle,
+                payment_value: commitment.payment_value.clone(),
             },
             days_left,
         )
@@ -211,9 +224,8 @@ impl PspPlan {
     }
 
     pub fn paced_daily_need(&self, now_ms: i64) -> f64 {
-        let day = self.day();
-        let days_left = day.days_left(self.period_end_ms, now_ms);
-        let cycle_days = day.days_in(self.period_start_ms, self.period_end_ms);
+        let days_left = self.cycle.days_left(now_ms);
+        let cycle_days = self.cycle.days_in();
         let pacing_days_left =
             (days_left - cycle_days * (1.0 - PACE_WITHIN_CYCLE)).max(MIN_DAYS_LEFT);
         Self::per_day(self.remaining, pacing_days_left)
@@ -224,8 +236,8 @@ impl PspPlan {
     }
 
     pub fn steer_rate_for(&self, now_ms: i64, already_today: f64, divertible_daily: f64) -> f64 {
-        let day_ms = self.day().ms() as f64;
-        let elapsed_in_day = ((now_ms - self.period_start_ms).max(0) as f64) % day_ms;
+        let day_ms = self.cycle.day().ms() as f64;
+        let elapsed_in_day = ((now_ms - self.cycle.start_ms).max(0) as f64) % day_ms;
         let day_remaining = ((day_ms - elapsed_in_day) / day_ms).clamp(0.0, 1.0);
         let shortfall = (self.steering_shortfall_daily(now_ms) - already_today).max(0.0);
         let divertible = divertible_daily * day_remaining;
@@ -236,16 +248,16 @@ impl PspPlan {
         }
     }
 
-    pub fn reward_density(&self) -> f64 {
-        if self.remaining <= 0.0 {
-            0.0
-        } else {
-            self.reward / self.remaining
+    pub fn approval_budget(&self, score: f64, payment: Option<(f64, &Currency)>) -> f64 {
+        match self
+            .payment_value
+            .as_ref()
+            .map_or(Some(1.0), |value| value.of(payment))
+        {
+            None => f64::INFINITY,
+            Some(_) if self.remaining <= 0.0 => 0.0,
+            Some(value) => score * self.reward / (self.remaining * value),
         }
-    }
-
-    fn day(&self) -> ContractDay {
-        ContractDay::new(self.day_secs)
     }
 
     fn per_day(remaining: f64, days_left: f64) -> f64 {
@@ -272,13 +284,13 @@ impl PspPlan {
     }
 
     fn promised_by(&self, now_ms: i64) -> f64 {
-        let span = (self.period_end_ms - self.period_start_ms).max(1);
-        let elapsed = (now_ms - self.period_start_ms).clamp(0, span);
+        let span = self.cycle.span_ms().max(1);
+        let elapsed = (now_ms - self.cycle.start_ms).clamp(0, span);
         self.goal * (elapsed as f64 / span as f64)
     }
 
     fn rate_is_measurable(&self, now_ms: i64) -> bool {
-        now_ms.saturating_sub(self.period_start_ms) >= self.day().ms()
+        now_ms.saturating_sub(self.cycle.start_ms) >= self.cycle.day().ms()
     }
 
     fn is_behind(&self, now_ms: i64) -> bool {

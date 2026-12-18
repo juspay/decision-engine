@@ -1135,6 +1135,8 @@ export interface CommitmentConnectorImpact {
   steered: CommitmentImpactSlice
   /** What routing would have sent here but the nudge moved to a PSP behind on its commitment. */
   ceded: CommitmentImpactSlice
+  /** Payments on which it was behind but not steered to, by the gate that held it back. */
+  blocked?: Partial<Record<SteerBlock, number>>
 }
 
 export interface CommitmentImpactWindow {
