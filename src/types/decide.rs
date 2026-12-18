@@ -182,7 +182,8 @@ fn routing_value(
         KeyDataType::GlobalRef => raw
             .as_str()
             .map(|value| ValueType::GlobalRef(value.to_string())),
-        KeyDataType::StrValue | KeyDataType::Udf => raw
+        // A list key is matched against the one value the payment supplies, so it reads as a scalar.
+        KeyDataType::StrValue | KeyDataType::Udf | KeyDataType::StrValueArray => raw
             .as_str()
             .map(|value| ValueType::StrValue(value.to_string())),
     }
