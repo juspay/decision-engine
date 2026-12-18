@@ -12,6 +12,7 @@ use crate::{
             DecidedGateway, DomainDeciderRequestForApiCallV2, ErrorResponse,
             GatewayDeciderApproach, RankingAlgorithm, ResetApproach, UnifiedError,
         },
+        volume_commitment::{self, steered_approach, test_cycle_log},
     },
     logger,
 };
@@ -123,7 +124,7 @@ pub(crate) async fn run_decider_with_analytics(
             let (payment_method, payment_method_type) = payload.instrument().analytics_columns();
 
             DomainAnalyticsEvent {
-                routing_approach: Some(routing_approach),
+                routing_approach: Some(routing_approach.clone()),
                 gateway: Some(decided_gateway.decided_gateway.clone()),
                 status: Some("success".to_string()),
                 rule_name: decided_gateway.priority_logic_tag.clone(),
@@ -151,6 +152,10 @@ pub(crate) async fn run_decider_with_analytics(
                 ..scope.event(FlowType::DecideGatewayDecision)
             }
             .emit_decision();
+            // Only where test cycles are allowed: production never pays for the log.
+            if volume_commitment::deps().is_some_and(|deps| deps.config.allow_test_cycles) {
+                record_test_cycle_decision(&payload, &decided_gateway, &routing_approach);
+            }
             Ok(decided_gateway)
         }
         Err(e) => {
@@ -175,6 +180,45 @@ pub(crate) async fn run_decider_with_analytics(
             Err(e)
         }
     }
+}
+
+/// Logs a test-cycle decision to Redis, off the response path.
+fn record_test_cycle_decision(
+    payload: &DomainDeciderRequestForApiCallV2,
+    decided: &DecidedGateway,
+    routing_approach: &str,
+) {
+    // Hedged and pinned payments carry no steer info: they still count, unsteered.
+    let info = decided.volume_steer_info.as_ref();
+    let merchant_id = payload.merchant_id.clone();
+    let steered = routing_approach == steered_approach();
+    let decision = test_cycle_log::Decision {
+        at_ms: chrono::Utc::now().timestamp_millis(),
+        gateway: decided.decided_gateway.clone(),
+        amount: payload.payment_info.amount,
+        steered,
+        sr_head: info.and_then(|i| i.sr_head.clone()),
+        reason: info
+            .filter(|_| steered)
+            .map(|i| i.reason.clone())
+            .unwrap_or_default(),
+        run_id: info.and_then(|i| i.run_id.clone()),
+    };
+    // Off the response path; the marker read is cached per pod, so unmarked merchants stop there.
+    tokio::spawn(async move {
+        if let Some(deps) = volume_commitment::deps() {
+            if deps.state.test_cycle_marked(&merchant_id).await
+                && crate::redis::feature::is_feature_enabled(
+                    volume_commitment::FEATURE_FLAG.to_string(),
+                    merchant_id.clone(),
+                    crate::feedback::constants::kvRedis(),
+                )
+                .await
+            {
+                test_cycle_log::record_decision(&merchant_id, &decision).await;
+            }
+        }
+    });
 }
 
 #[axum::debug_handler]

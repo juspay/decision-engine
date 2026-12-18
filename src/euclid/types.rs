@@ -532,10 +532,28 @@ impl fmt::Display for InterpreterError {
     }
 }
 
+/// Scalar routing keys, and the list key whose conditions are matched against each.
+const LIST_KEY_ALIASES: [(&str, &str); 2] = [
+    ("card_bin", "card_bins"),
+    ("extended_card_bin", "extended_card_bins"),
+];
+
 #[derive(Debug)]
 pub struct Context(HashMap<String, Option<ValueType>>);
 impl Context {
-    pub fn new(parameters: HashMap<String, Option<ValueType>>) -> Self {
+    /// Gives each list key the value its conditions match against; requests supply only the scalar.
+    pub fn new(mut parameters: HashMap<String, Option<ValueType>>) -> Self {
+        for (scalar, list) in LIST_KEY_ALIASES {
+            // A caller that supplied the list key itself keeps what it sent.
+            if parameters.contains_key(list) {
+                continue;
+            }
+            let value = match parameters.get(scalar) {
+                Some(Some(value @ ValueType::StrValue(_))) => value.clone(),
+                _ => continue,
+            };
+            parameters.insert(list.to_string(), Some(value));
+        }
         Self(parameters)
     }
 }
@@ -560,6 +578,9 @@ pub enum KeyDataType {
     StrValue,
     #[serde(rename = "global_ref")]
     GlobalRef,
+    /// A list of strings in the condition, matched against the one value the payment supplies.
+    #[serde(rename = "str_value_array")]
+    StrValueArray,
 }
 
 impl KeyDataType {
@@ -570,6 +591,7 @@ impl KeyDataType {
             Self::Udf => "udf",
             Self::StrValue => "str_value",
             Self::GlobalRef => "global_ref",
+            Self::StrValueArray => "str_value_array",
         }
     }
 }
