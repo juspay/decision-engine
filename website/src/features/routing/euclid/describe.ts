@@ -15,6 +15,9 @@ import { toLabel, OPERATOR_LABELS } from './state'
  * `A and B and C and D or E` that a naive walk produces, which is a different rule.
  */
 
+/** A list condition can carry hundreds of values; a rule's overview still has to read as a line. */
+const MAX_LISTED_VALUES = 5
+
 const API_OP_TO_WORDS: Record<string, string> = {
   equal: 'equals',
   not_equal: 'does not equal',
@@ -40,7 +43,9 @@ function valueWords(cond: EuclidCondition): string {
     return String(meta.value ?? '')
   }
   if (Array.isArray(raw)) {
-    return raw.map((v) => toLabel(String(v))).join(', ')
+    const shown = raw.slice(0, MAX_LISTED_VALUES).map((v) => toLabel(String(v))).join(', ')
+    const hidden = raw.length - MAX_LISTED_VALUES
+    return hidden > 0 ? `${shown} and ${hidden} more` : shown
   }
   if (type === 'enum_variant' || type === 'enum_variant_array') {
     return toLabel(String(raw ?? ''))

@@ -20,6 +20,7 @@ import { Plus, Trash2, GripVertical, CornerDownRight, ChevronDown, ChevronUp, Pe
 import { Button } from '../../ui/Button'
 import { FieldError } from '../../ui/FieldError'
 import { SearchableSelect } from '../../ui/SearchableSelect'
+import { ValueListInput } from './ValueListInput'
 import { GatewaySelect } from '../../ui/GatewaySelect'
 import { gatewayOptions, type GatewayOption } from '../../../lib/connectors'
 import { RoutingKeyConfig } from '../../../hooks/useDynamicRoutingConfig'
@@ -548,12 +549,16 @@ export function ConditionRowEditor({
   const isEnum = keyInfo?.type === 'enum'
   const isInt = keyInfo?.type === 'integer'
   const isMetadata = keyInfo?.type === 'udf' || keyInfo?.type === 'global_ref'
+  const isList = keyInfo?.type === 'str_value_array'
   const isMulti = row.operator === 'in' || row.operator === 'not_in'
 
+  // A list key holds many values by definition, so membership is the only comparison it supports.
   const operators = isInt
     ? ['>', '<', '>=', '<=', '==', '!=']
     : isEnum
     ? ['==', '!=', 'in', 'not_in']
+    : isList
+    ? ['in', 'not_in']
     : ['==', '!=']
 
   const selectedValues = Array.isArray(row.value) ? row.value : []
@@ -580,6 +585,10 @@ export function ConditionRowEditor({
         value={row.lhs}
         onChange={(newKey) => {
           const newConfig = routingKeys[newKey]
+          if (newConfig?.type === 'str_value_array') {
+            onChange({ ...row, lhs: newKey, value: [], operator: 'in' })
+            return
+          }
           const defaultValue = newConfig?.type === 'enum' ? (newConfig.values?.[0] ?? '') : ''
           onChange({ ...row, lhs: newKey, value: defaultValue, operator: '==' })
         }}
@@ -596,7 +605,15 @@ export function ConditionRowEditor({
         ))}
       </select>
       <div className="flex items-center gap-2">
-        {isEnum && isMulti ? (
+        {isList ? (
+          <div className="w-[22rem]">
+            <ValueListInput
+              dataCy="cond-val"
+              values={selectedValues}
+              onChange={(vals) => onChange({ ...row, value: vals })}
+            />
+          </div>
+        ) : isEnum && isMulti ? (
           <div data-cy="cond-val" className="w-[14rem]">
             <SearchableSelect
               multiple

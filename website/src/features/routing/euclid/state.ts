@@ -31,8 +31,16 @@ export const OPERATOR_LABELS: Record<string, string> = {
 }
 
 
+/** Keys the generic rule renders poorly, or too close to the scalar key beside them. */
+const KEY_LABELS: Record<string, string> = {
+  card_bin: 'Card BIN',
+  card_bins: 'Card BIN (list)',
+  extended_card_bin: 'Extended Card BIN',
+  extended_card_bins: 'Extended Card BIN (list)',
+}
+
 export function toLabel(key: string): string {
-  return key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+  return KEY_LABELS[key] ?? key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
 }
 
 
@@ -99,6 +107,7 @@ export function buildAlgorithmData(rules: RuleBlock[], defaultOutput: DefaultOut
     const keyType = routingKeys[c.lhs]?.type
     const isMulti = c.operator === 'in' || c.operator === 'not_in'
 
+    // A list key's values ride this same tag; its own type is what marks the field as a list.
     if (isMulti && Array.isArray(c.value)) {
       return {
         lhs: c.lhs,
