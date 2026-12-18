@@ -170,6 +170,11 @@ export default defineConfig({
       },
     },
     {
+      // Pure logic shared with the dashboard; needs no server, but runs with the rest.
+      name: 'unit',
+      testDir: 'tests/unit',
+    },
+    {
       name: 'ui',
       testDir: 'tests/e2e',
       use: {

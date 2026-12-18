@@ -1358,6 +1358,7 @@ mod payment_audit_filter_tests {
     fn routing_keys() -> std::collections::BTreeMap<String, crate::euclid::types::KeyConfig> {
         serde_json::from_value(serde_json::json!({
             "card_bin": {"type": "str_value"},
+            "card_bins": {"type": "str_value_array"},
             "billing_country": {"type": "enum", "values": "India, UnitedStatesOfAmerica"},
             "amount": {"type": "integer"},
             "metadata": {"type": "udf"},
@@ -1399,6 +1400,19 @@ mod payment_audit_filter_tests {
         assert_eq!(
             PaymentFieldFilter::parse_all(Some(" "), &routing_keys()),
             Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn payment_fields_cannot_filter_a_list_field() {
+        use super::PaymentFieldFilter;
+        // No payment carries a list key, so such a filter would always match nothing.
+        let error =
+            PaymentFieldFilter::parse_all(Some(r#"{"card_bins": "424242"}"#), &routing_keys())
+                .expect_err("a list field is not filterable");
+        assert!(
+            error.contains("filter the single-value field instead"),
+            "{error}"
         );
     }
 
