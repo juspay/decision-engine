@@ -28,6 +28,42 @@ test.describe('Autopilot control surface (API)', () => {
     expect(list.body.features.find((f: any) => f.feature === 'autopilot')?.enabled).toBe(false)
   })
 
+  test('admin autopilot config is set, validated and removed', async ({ api, merchant }) => {
+    const path = `/admin/merchant-account/${merchant.id}/autopilot`
+    const autopilotOn = async () =>
+      (await api.raw('GET', `/merchant-account/${merchant.id}/features`)).body.features.find(
+        (f: any) => f.feature === 'autopilot',
+      )?.enabled
+
+    const none = await api.raw('GET', path)
+    expect(none.status).toBe(200)
+    expect(none.body.config).toBeNull()
+
+    const config = { enabled: true, max_bucket_size: 500, max_hedging_percent: 12.5, lookback_secs: 600 }
+    const set = await api.raw('PUT', path, { body: config })
+    expect(set.status, JSON.stringify(set.body)).toBe(200)
+    expect(set.body.config).toEqual(config)
+    expect(set.body.bounds_in_use).toMatchObject({ max_bucket_size: 500, max_hedging_percent: 12.5, lookback_secs: 600 })
+    expect((await api.raw('GET', path)).body.config).toEqual(config)
+    expect(await autopilotOn()).toBe(true)
+
+    for (const bad of [
+      { enabled: true, min_volume: 0 },
+      { enabled: true, min_bucket_size: 500, max_bucket_size: 200 },
+      { enabled: true, max_hedging_percent: 150 },
+    ]) {
+      const refused = await api.raw('PUT', path, { body: bad, failOnStatusCode: false })
+      expect(refused.status, JSON.stringify(bad)).toBe(400)
+    }
+    expect((await api.raw('GET', path)).body.config).toEqual(config)
+
+    const removed = await api.raw('DELETE', path)
+    expect(removed.status).toBe(200)
+    expect(removed.body.config).toBeNull()
+    expect(await autopilotOn()).toBe(false)
+    expect((await api.raw('DELETE', path)).status).toBe(200)
+  })
+
   test('gateway-score reset succeeds and reports counts', async ({ api, merchant }) => {
     await api.createSuccessRateConfig(merchant.id)
 

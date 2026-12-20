@@ -60,14 +60,49 @@ Response is the same shape as the list call, re-read after the change so you alw
 
 ## What Autopilot Does
 
-`autopilot` controls a background job — there is no separate "run autopilot" endpoint. A merchant listed in this flag's `merchants` array is picked up by the job on its next cycle.
+`autopilot` controls a background job — there is no separate "run autopilot" endpoint. Toggling it sets `enabled` in the merchant's own service configuration row, `AUTOPILOT_CONFIG_<merchant_id>`, and the job picks the merchant up on its next cycle.
+
+That row also holds the merchant's calibration bounds. Every bound is optional; one left out falls back to `[sr_auto_calibration]` in `config/*.toml`, then to the built-in default shown below. One merchant's bounds never affect another merchant.
+
+```json
+{
+  "enabled": true,
+  "min_bucket_size": 100,
+  "max_bucket_size": 2000,
+  "max_hedging_percent": 30.0,
+  "reaction_horizon_secs": 3600,
+  "lookback_secs": 3600,
+  "min_volume": 100
+}
+```
+
+`reaction_horizon_secs` defaults to the merchant's `lookback_secs`. The polling interval is global and cannot be set per merchant. Merchants still listed in the legacy `autopilot_enabled` flag, and with no `AUTOPILOT_CONFIG_<merchant_id>` row, stay enrolled with the `[sr_auto_calibration]` bounds. Toggling `autopilot` or setting the config below moves the merchant to its own row.
+
+### Setting the bounds
+
+The row is read and written with an admin-only API:
+
+```bash
+# Set it (replaces the whole row; a bound left out goes back to [sr_auto_calibration])
+curl -X PUT "$BASE_URL/admin/merchant-account/merchant_demo/autopilot" \
+  -H 'x-admin-secret: <admin secret>' -H 'Content-Type: application/json' \
+  -d '{"enabled": true, "max_bucket_size": 500, "max_hedging_percent": 12.0}'
+
+# Read it ("config": null when the merchant has none)
+curl "$BASE_URL/admin/merchant-account/merchant_demo/autopilot" -H 'x-admin-secret: <admin secret>'
+
+# Remove it: autopilot stops for the merchant (also succeeds when there is none)
+curl -X DELETE "$BASE_URL/admin/merchant-account/merchant_demo/autopilot" -H 'x-admin-secret: <admin secret>'
+```
+
+Each call returns `{"merchant_id", "config", "bounds_in_use"}`. `config` is the stored row, and `bounds_in_use` holds all six bounds the job applies after the fallbacks. `enabled` is required. A bound must be positive, `min_bucket_size` must not exceed `max_bucket_size`, and `max_hedging_percent` must be at most 100; otherwise the call gets `400`. A merchant that was never created gets `404`. The job picks up a change on its next cycle.
 
 Every polling interval (default 900s, configurable via `[sr_auto_calibration]` in `config/*.toml` or `SR_AUTO_CALIBRATION_INTERVAL_SECS`), the job:
 
-1. Reads recent traffic volume from ClickHouse (default 3600s lookback).
-2. Derives two SRv3 knobs purely from observed data — no merchant input:
-   - **Bucket size** — clamped between 100 and 2000, only rewritten on a meaningful (25-step) change.
-   - **Hedging %** — capped at 30%, with a 1.0pp minimum move before it updates.
+1. Reads recent traffic volume from ClickHouse over the merchant's `lookback_secs` (default 3600s).
+2. Derives two SRv3 knobs from observed data, within the merchant's bounds:
+   - **Bucket size** — clamped between `min_bucket_size` and `max_bucket_size` (default 100–2000), only rewritten on a meaningful (25-step) change.
+   - **Hedging %** — capped at `max_hedging_percent` (default 30%), with a 1.0pp minimum move before it updates.
 3. Writes the result back into the merchant's SR config (readable via [`GET /config/routing-keys`](https://github.com/juspay/decision-engine/blob/main/docs/api-refs/config-endpoints.mdx) and [`GET /config-sr-dimension/:merchant_id`](https://github.com/juspay/decision-engine/blob/main/docs/api-refs/config-endpoints.mdx#get-sr-dimensions)), stamped with `"source": "autopilot"` so autopilot-written values are distinguishable from human-authored overrides.
 
 Every calibration run also emits an analytics event (`flow_type: autopilot_calibration`) — this is what powers the "Autopilot Actions" panel in the simulation UI, and is queryable via [Routing Events](https://github.com/juspay/decision-engine/blob/main/docs/api-refs/analytics-endpoints.mdx#routing-events).
