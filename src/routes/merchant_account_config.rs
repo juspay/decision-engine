@@ -443,6 +443,13 @@ async fn features_of(merchant: &AuthorizedMerchant) -> MerchantFeaturesResponse 
             KnownFeature::Autopilot => {
                 service_configuration::get::<service_configuration::Autopilot>(merchant)
                     .await
+                    .map_err(|err| {
+                        logger::warn!(
+                            "reading autopilot config for {} failed, showing the legacy flag: {:?}",
+                            merchant.as_str(),
+                            err
+                        )
+                    })
                     .ok()
                     .flatten()
                     .map(|conf| conf.enabled)

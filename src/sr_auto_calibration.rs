@@ -96,30 +96,6 @@ impl CalibrationParams {
     }
 }
 
-/// The bounds a merchant is calibrated with, once its own values fall back to `[sr_auto_calibration]`
-/// and the built-in defaults.
-#[derive(Debug, PartialEq, serde::Serialize)]
-pub struct BoundsInUse {
-    pub min_bucket_size: i32,
-    pub max_bucket_size: i32,
-    pub max_hedging_percent: f64,
-    pub reaction_horizon_secs: u64,
-    pub lookback_secs: u64,
-    pub min_volume: i64,
-}
-
-pub fn bounds_in_use(global: &SrAutoCalibrationConfig, merchant: &AutopilotConfig) -> BoundsInUse {
-    let p = CalibrationParams::resolve(global, merchant);
-    BoundsInUse {
-        min_bucket_size: p.min_bucket,
-        max_bucket_size: p.max_bucket,
-        max_hedging_percent: p.max_hedging_pct,
-        reaction_horizon_secs: p.reaction_horizon_secs as u64,
-        lookback_secs: p.lookback_secs as u64,
-        min_volume: p.min_volume,
-    }
-}
-
 fn round25(x: f64) -> i32 {
     (((x / 25.0).round()) * 25.0) as i32
 }
@@ -270,16 +246,20 @@ async fn run_once(
 }
 
 async fn enrolled_merchants() -> Vec<(String, AutopilotConfig)> {
-    let rows = list_all::<Autopilot>().await.unwrap_or_else(|err| {
-        logger::warn!(
-            tag = "sr_auto_calibration",
-            action = "list_error",
-            "reading autopilot configs failed: {:?}",
-            err
-        );
-        Vec::new()
-    });
-    merge_enrollment(rows, merchants_for_flag(AUTOPILOT_CONF_KEY).await)
+    // Skip the whole cycle on a read error: without the rows we can't tell which legacy-flag
+    // merchants have since been turned off by their own row.
+    match list_all::<Autopilot>().await {
+        Ok(rows) => merge_enrollment(rows, merchants_for_flag(AUTOPILOT_CONF_KEY).await),
+        Err(err) => {
+            logger::warn!(
+                tag = "sr_auto_calibration",
+                action = "list_error",
+                "reading autopilot configs failed, skipping this cycle: {:?}",
+                err
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Merchants with an enabled row, plus legacy-flag merchants that have no row yet.

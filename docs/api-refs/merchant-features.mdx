@@ -95,7 +95,7 @@ curl "$BASE_URL/admin/merchant-account/merchant_demo/autopilot" -H 'x-admin-secr
 curl -X DELETE "$BASE_URL/admin/merchant-account/merchant_demo/autopilot" -H 'x-admin-secret: <admin secret>'
 ```
 
-Each call returns `{"merchant_id", "config", "bounds_in_use"}`. `config` is the stored row, and `bounds_in_use` holds all six bounds the job applies after the fallbacks. `enabled` is required. A bound must be positive, `min_bucket_size` must not exceed `max_bucket_size`, and `max_hedging_percent` must be at most 100; otherwise the call gets `400`. A merchant that was never created gets `404`. The job picks up a change on its next cycle.
+Each call returns `{"merchant_id", "config"}`, where `config` is the stored row (`null` after `DELETE`). A bound missing from it is taken from `[sr_auto_calibration]`, then the built-in default. `enabled` is required. A bound must be positive, `min_bucket_size` must not exceed `max_bucket_size`, and `max_hedging_percent` must be at most 100; otherwise the call gets `400`. A merchant that was never created gets `404`. The job picks up a change on its next cycle.
 
 Every polling interval (default 900s, configurable via `[sr_auto_calibration]` in `config/*.toml` or `SR_AUTO_CALIBRATION_INTERVAL_SECS`), the job:
 

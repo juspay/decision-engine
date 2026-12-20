@@ -267,27 +267,44 @@ pub struct AutopilotConfig {
 impl AutopilotConfig {
     /// Why the API refuses this value, if it does.
     pub fn validate(&self) -> Result<(), &'static str> {
-        let positive = self.min_bucket_size.is_none_or(|v| v > 0)
-            && self.max_bucket_size.is_none_or(|v| v > 0)
-            && self.reaction_horizon_secs.is_none_or(|v| v > 0)
-            && self.lookback_secs.is_none_or(|v| v > 0)
-            && self.min_volume.is_none_or(|v| v > 0);
-        let ordered = match (self.min_bucket_size, self.max_bucket_size) {
-            (Some(min), Some(max)) => min <= max,
-            _ => true,
-        };
-        let hedging_ok = self
-            .max_hedging_percent
-            .is_none_or(|pct| pct > 0.0 && pct <= 100.0);
-        if !positive {
-            Err("every bound must be positive")
-        } else if !ordered {
-            Err("min_bucket_size must not exceed max_bucket_size")
-        } else if !hedging_ok {
-            Err("max_hedging_percent must be above 0 and at most 100")
-        } else {
-            Ok(())
-        }
+        [
+            (
+                self.min_bucket_size.is_some_and(|v| v <= 0),
+                "min_bucket_size must be positive",
+            ),
+            (
+                self.max_bucket_size.is_some_and(|v| v <= 0),
+                "max_bucket_size must be positive",
+            ),
+            (
+                self.reaction_horizon_secs == Some(0),
+                "reaction_horizon_secs must be positive",
+            ),
+            (
+                self.lookback_secs == Some(0),
+                "lookback_secs must be positive",
+            ),
+            (
+                self.min_volume.is_some_and(|v| v <= 0),
+                "min_volume must be positive",
+            ),
+            // Negated `is_none_or` so NaN is rejected too.
+            (
+                !self
+                    .max_hedging_percent
+                    .is_none_or(|p| p > 0.0 && p <= 100.0),
+                "max_hedging_percent must be above 0 and at most 100",
+            ),
+            (
+                self.min_bucket_size
+                    .zip(self.max_bucket_size)
+                    .is_some_and(|(min, max)| min > max),
+                "min_bucket_size must not exceed max_bucket_size",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(fails, why)| fails.then_some(why))
+        .map_or(Ok(()), Err)
     }
 }
 
@@ -435,7 +452,10 @@ mod tests {
         assert!(with(r#"{"enabled":true}"#).is_ok());
         assert!(with(r#"{"enabled":true,"min_bucket_size":200,"max_bucket_size":200}"#).is_ok());
         assert!(with(r#"{"enabled":true,"max_hedging_percent":100}"#).is_ok());
-        assert!(with(r#"{"enabled":true,"min_volume":0}"#).is_err());
+        assert_eq!(
+            with(r#"{"enabled":true,"min_volume":0}"#),
+            Err("min_volume must be positive")
+        );
         assert!(with(r#"{"enabled":true,"min_bucket_size":-5}"#).is_err());
         assert!(with(r#"{"enabled":true,"min_bucket_size":500,"max_bucket_size":200}"#).is_err());
         assert!(with(r#"{"enabled":true,"max_hedging_percent":0}"#).is_err());

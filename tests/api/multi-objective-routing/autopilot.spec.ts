@@ -43,7 +43,6 @@ test.describe('Autopilot control surface (API)', () => {
     const set = await api.raw('PUT', path, { body: config })
     expect(set.status, JSON.stringify(set.body)).toBe(200)
     expect(set.body.config).toEqual(config)
-    expect(set.body.bounds_in_use).toMatchObject({ max_bucket_size: 500, max_hedging_percent: 12.5, lookback_secs: 600 })
     expect((await api.raw('GET', path)).body.config).toEqual(config)
     expect(await autopilotOn()).toBe(true)
 
