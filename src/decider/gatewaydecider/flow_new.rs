@@ -792,18 +792,26 @@ pub async fn run_decider_flow(
 
                     // Volume-commitment nudge runs last on its own flag; fails open when flag,
                     // deps or plan is absent. Under hedging the flag is not even read.
-                    // When the caller sends `volume_commitment = true`, that overrides the
-                    // feature flag — the ROUTINGS rollout already decided this txn is CBR.
+                    // When the caller sends `volume_commitment = true` and ROUTINGS cutover
+                    // is active, that overrides the feature flag. Without cutover the request
+                    // override is ignored so rollback behaves identically to before.
+                    let vc_override = if get_tenant_app_state().await.config.use_routings_config {
+                        volume_commitment_override
+                    } else {
+                        None
+                    };
                     let volume_commitment_on = !hedging_on
                         && functional_preferred_connector.is_none()
-                        && match volume_commitment_override {
+                        && match vc_override {
                             Some(vc) => vc,
-                            None => is_feature_enabled(
-                                volume_commitment::FEATURE_FLAG.to_string(),
-                                merchant_id_text.clone(),
-                                kvRedis(),
-                            )
-                            .await,
+                            None => {
+                                is_feature_enabled(
+                                    volume_commitment::FEATURE_FLAG.to_string(),
+                                    merchant_id_text.clone(),
+                                    kvRedis(),
+                                )
+                                .await
+                            }
                         };
                     if volume_commitment_on {
                         if let Some(vc_deps) = volume_commitment::Deps::get() {

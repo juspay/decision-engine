@@ -173,7 +173,11 @@ pub fn resolve_sr_config(
     payment_method_type: &str,
 ) -> Option<SrV3InputConfigBlock> {
     let pmt_upper = payment_method_type.to_ascii_uppercase();
-    let pmt_config = routings.strategies.sr_v3.payment_method_types.get(&pmt_upper)?;
+    let pmt_config = routings
+        .strategies
+        .sr_v3
+        .payment_method_types
+        .get(&pmt_upper)?;
     if !pmt_config.enabled {
         return None;
     }
@@ -181,6 +185,7 @@ pub fn resolve_sr_config(
 }
 
 /// Check if explore-and-exploit is enabled for a PMT in ROUTINGS.
+/// Returns false when the PMT itself is disabled, even if `exploreAndExploitEnabled` is true.
 pub fn is_explore_exploit_enabled(routings: &RoutingsConfig, payment_method_type: &str) -> bool {
     let pmt_upper = payment_method_type.to_ascii_uppercase();
     routings
@@ -188,6 +193,7 @@ pub fn is_explore_exploit_enabled(routings: &RoutingsConfig, payment_method_type
         .sr_v3
         .payment_method_types
         .get(&pmt_upper)
+        .filter(|c| c.enabled)
         .and_then(|c| c.explore_and_exploit_enabled)
         .unwrap_or(false)
 }
@@ -220,39 +226,32 @@ pub fn resolve_cbr_config(routings: &RoutingsConfig) -> (Option<f64>, Option<f64
 /// numeric `merchant_account_id`). Convenience wrapper for call sites that only have the
 /// string merchant identifier (e.g. the feedback path).
 pub async fn load_routings_config_by_merchant_id(merchant_id: &str) -> Option<RoutingsConfig> {
-    let ma =
-        crate::types::merchant::merchant_account::load_merchant_by_merchant_id(merchant_id.to_string())
-            .await?;
+    let ma = crate::types::merchant::merchant_account::load_merchant_by_merchant_id(
+        merchant_id.to_string(),
+    )
+    .await?;
     load_routings_config(ma.id.0).await
 }
 
 /// Convert ROUTINGS config into the existing `SrV3InputConfig` type used by the scoring
-/// pipeline. Each enabled PMT in ROUTINGS becomes a sub-level entry; the first PMT's values
-/// double as defaults. This lets all downstream resolution (`get_sr_v3_bucket_size`,
-/// `get_sr_v3_hedging_percent`, etc.) work unchanged — only the source is swapped.
+/// pipeline. Each enabled PMT in ROUTINGS becomes a sub-level entry keyed by `paymentMethod`
+/// (the category: CARD, UPI) with `paymentMethodType` left unset. Top-level defaults are
+/// intentionally `None` so unconfigured methods fall through to `SR_V3_INPUT_CONFIG_DEFAULT`.
 pub fn to_sr_v3_input_config(
     routings: &RoutingsConfig,
 ) -> crate::decider::gatewaydecider::types::SrV3InputConfig {
     use crate::decider::gatewaydecider::types::{SrV3InputConfig, SrV3SubLevelInputConfig};
 
     let mut sub_levels = Vec::new();
-    let mut default_bucket: Option<i32> = None;
-    let mut default_hedging: Option<f64> = None;
-    let mut default_latency: Option<f64> = None;
 
     for (pmt, pmt_cfg) in &routings.strategies.sr_v3.payment_method_types {
         if !pmt_cfg.enabled {
             continue;
         }
         if let Some(ref input) = pmt_cfg.input_config {
-            if default_bucket.is_none() {
-                default_bucket = input.bucket_size;
-                default_hedging = input.hedging_percent;
-                default_latency = input.latency_threshold.map(|v| v as f64);
-            }
             sub_levels.push(SrV3SubLevelInputConfig {
-                paymentMethodType: Some(pmt.clone()),
-                paymentMethod: None,
+                paymentMethod: Some(pmt.clone()),
+                paymentMethodType: None,
                 cardNetwork: None,
                 cardIsIn: None,
                 currency: None,
@@ -270,9 +269,9 @@ pub fn to_sr_v3_input_config(
     }
 
     SrV3InputConfig {
-        defaultLatencyThreshold: default_latency,
-        defaultBucketSize: default_bucket,
-        defaultHedgingPercent: default_hedging,
+        defaultLatencyThreshold: None,
+        defaultBucketSize: None,
+        defaultHedgingPercent: None,
         defaultLowerResetFactor: None,
         defaultUpperResetFactor: None,
         defaultGatewayExtraScore: None,
@@ -408,21 +407,24 @@ mod tests {
         let cfg = sample_config();
         let sr_cfg = to_sr_v3_input_config(&cfg);
 
-        // Defaults are populated from the first enabled PMT
-        assert!(sr_cfg.defaultBucketSize.is_some());
-        assert!(sr_cfg.defaultHedgingPercent.is_some());
-        assert!(sr_cfg.defaultLatencyThreshold.is_some());
+        // Defaults are intentionally None so unconfigured PMTs fall through
+        assert!(sr_cfg.defaultBucketSize.is_none());
+        assert!(sr_cfg.defaultHedgingPercent.is_none());
+        assert!(sr_cfg.defaultLatencyThreshold.is_none());
 
-        // Sub-levels: one per enabled PMT
+        // Sub-levels: one per enabled PMT, keyed by paymentMethod (category)
         let subs = sr_cfg.subLevelInputConfig.as_ref().unwrap();
         assert_eq!(subs.len(), 2);
 
         // CARD: verify every field
-        let card = subs.iter().find(|s| s.paymentMethodType.as_deref() == Some("CARD")).unwrap();
+        let card = subs
+            .iter()
+            .find(|s| s.paymentMethod.as_deref() == Some("CARD"))
+            .unwrap();
         assert_eq!(card.bucketSize, Some(100));
         assert_eq!(card.hedgingPercent, Some(10.5));
         assert_eq!(card.latencyThreshold, Some(500.0));
-        assert!(card.paymentMethod.is_none());
+        assert!(card.paymentMethodType.is_none());
         assert!(card.cardNetwork.is_none());
         assert!(card.currency.is_none());
         assert!(card.country.is_none());
@@ -433,7 +435,10 @@ mod tests {
         assert!(card.source.is_none());
 
         // UPI: verify every field
-        let upi = subs.iter().find(|s| s.paymentMethodType.as_deref() == Some("UPI")).unwrap();
+        let upi = subs
+            .iter()
+            .find(|s| s.paymentMethod.as_deref() == Some("UPI"))
+            .unwrap();
         assert_eq!(upi.bucketSize, Some(50));
         assert_eq!(upi.hedgingPercent, Some(5.0));
         assert_eq!(upi.latencyThreshold, Some(300.0));
@@ -468,9 +473,9 @@ mod tests {
         let upi_bucket = get_sr_v3_bucket_size(Some(sr_cfg.clone()), "UPI", "", &dims, true);
         assert_eq!(upi_bucket, Some(50));
 
-        // Unknown PMT → falls back to default
+        // Unknown PMT → None (no defaults; caller chain falls to SR_V3_DEFAULT_INPUT_CONFIG)
         let other_bucket = get_sr_v3_bucket_size(Some(sr_cfg), "WALLET", "", &dims, true);
-        assert!(other_bucket.is_some()); // falls to defaultBucketSize
+        assert!(other_bucket.is_none());
     }
 
     #[test]
@@ -497,9 +502,9 @@ mod tests {
         let upi_hedge = get_sr_v3_hedging_percent(Some(sr_cfg.clone()), "UPI", "", &dims, true);
         assert_eq!(upi_hedge, Some(5.0));
 
-        // Unknown PMT → falls to default
+        // Unknown PMT → None (no defaults; caller chain falls to SR_V3_DEFAULT_INPUT_CONFIG)
         let other_hedge = get_sr_v3_hedging_percent(Some(sr_cfg), "WALLET", "", &dims, true);
-        assert!(other_hedge.is_some());
+        assert!(other_hedge.is_none());
     }
 
     #[test]
@@ -533,9 +538,9 @@ mod tests {
         let subs = sr_cfg.subLevelInputConfig.unwrap();
         // Only UPI should be present (CARD is disabled)
         assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].paymentMethodType.as_deref(), Some("UPI"));
+        assert_eq!(subs[0].paymentMethod.as_deref(), Some("UPI"));
         assert_eq!(subs[0].bucketSize, Some(200));
-        assert_eq!(sr_cfg.defaultBucketSize, Some(200));
+        assert!(sr_cfg.defaultBucketSize.is_none());
     }
 
     #[test]
@@ -557,7 +562,8 @@ mod tests {
                     "commitmentBased": { "paymentMethodTypes": {} }
                 }
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
 
         let sr_cfg = to_sr_v3_input_config(&cfg);
         // PMT is enabled but has no input_config → no sub-levels
@@ -588,7 +594,8 @@ mod tests {
                     "commitmentBased": { "paymentMethodTypes": {} }
                 }
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
 
         let sr_cfg = to_sr_v3_input_config(&cfg);
         let subs = sr_cfg.subLevelInputConfig.unwrap();
@@ -597,7 +604,7 @@ mod tests {
         // hedgingPercent and latencyThreshold not in JSON → None
         assert!(subs[0].hedgingPercent.is_none());
         assert!(subs[0].latencyThreshold.is_none());
-        assert_eq!(sr_cfg.defaultBucketSize, Some(150));
+        assert!(sr_cfg.defaultBucketSize.is_none());
         assert!(sr_cfg.defaultHedgingPercent.is_none());
         assert!(sr_cfg.defaultLatencyThreshold.is_none());
     }
@@ -611,12 +618,18 @@ mod tests {
         // to_sr_v3_input_config converts for the pipeline
         let sr_cfg = to_sr_v3_input_config(&cfg);
         let subs = sr_cfg.subLevelInputConfig.unwrap();
-        let card_converted = subs.iter().find(|s| s.paymentMethodType.as_deref() == Some("CARD")).unwrap();
+        let card_converted = subs
+            .iter()
+            .find(|s| s.paymentMethod.as_deref() == Some("CARD"))
+            .unwrap();
 
         // Values must match
         assert_eq!(card_raw.bucket_size, card_converted.bucketSize);
         assert_eq!(card_raw.hedging_percent, card_converted.hedgingPercent);
-        assert_eq!(card_raw.latency_threshold.map(|v| v as f64), card_converted.latencyThreshold);
+        assert_eq!(
+            card_raw.latency_threshold.map(|v| v as f64),
+            card_converted.latencyThreshold
+        );
     }
 
     #[test]
@@ -681,7 +694,8 @@ mod tests {
                     "commitmentBased": { "paymentMethodTypes": {} }
                 }
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(cfg.autopilot.is_none());
     }
 
@@ -698,7 +712,8 @@ mod tests {
                 },
                 "autopilot": { "enabled": true }
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
         let ap = cfg.autopilot.unwrap();
         assert!(ap.enabled);
         assert!(ap.min_bucket_size.is_none());
@@ -731,15 +746,28 @@ mod tests {
                     }},
                     "autopilot": {json}
                 }}"#
-            )).unwrap();
+            ))
+            .unwrap();
             routings.autopilot.unwrap().to_autopilot_config()
         };
 
-        assert!(make(r#"{"enabled":true,"minVolume":0}"#).validate().is_err());
-        assert!(make(r#"{"enabled":true,"minBucketSize":-5}"#).validate().is_err());
-        assert!(make(r#"{"enabled":true,"minBucketSize":500,"maxBucketSize":200}"#).validate().is_err());
-        assert!(make(r#"{"enabled":true,"maxHedgingPercent":150}"#).validate().is_err());
-        assert!(make(r#"{"enabled":true,"maxHedgingPercent":0}"#).validate().is_err());
+        assert!(make(r#"{"enabled":true,"minVolume":0}"#)
+            .validate()
+            .is_err());
+        assert!(make(r#"{"enabled":true,"minBucketSize":-5}"#)
+            .validate()
+            .is_err());
+        assert!(
+            make(r#"{"enabled":true,"minBucketSize":500,"maxBucketSize":200}"#)
+                .validate()
+                .is_err()
+        );
+        assert!(make(r#"{"enabled":true,"maxHedgingPercent":150}"#)
+            .validate()
+            .is_err());
+        assert!(make(r#"{"enabled":true,"maxHedgingPercent":0}"#)
+            .validate()
+            .is_err());
     }
 
     #[test]
@@ -760,7 +788,8 @@ mod tests {
                     "lookbackSecs": 600
                 }
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
         let ap = cfg.autopilot.unwrap();
         assert!(ap.enabled);
         assert_eq!(ap.max_bucket_size, Some(500));
@@ -807,7 +836,8 @@ mod tests {
                 },
                 "autopilot": { "enabled": false }
             }"#,
-        ).unwrap();
+        )
+        .unwrap();
         let de_ap = cfg.autopilot.unwrap().to_autopilot_config();
         assert!(!de_ap.enabled);
     }
@@ -840,7 +870,11 @@ mod tests {
                 .payment_method_types
                 .get(pmt)
                 .map_or(0, |p| p.rollout);
-            assert_eq!(pl + sr + ca + cb, 100, "PMT {pmt} rollouts don't sum to 100");
+            assert_eq!(
+                pl + sr + ca + cb,
+                100,
+                "PMT {pmt} rollouts don't sum to 100"
+            );
         }
     }
 }

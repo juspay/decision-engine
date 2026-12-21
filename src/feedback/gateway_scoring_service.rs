@@ -301,10 +301,7 @@ pub async fn get_gateway_scoring_type(
         return GatewayScoringType::Penalise;
     }
     let time_difference = get_time_from_txn_created_in_mills(txn_detail.clone());
-    let use_routings = get_tenant_app_state()
-        .await
-        .config
-        .use_routings_config;
+    let use_routings = get_tenant_app_state().await.config.use_routings_config;
     let merchant_sr_v3_input_config = if use_routings {
         crate::types::routings_config::load_routings_config_by_merchant_id(&merchant_id)
             .await
@@ -1095,17 +1092,16 @@ pub async fn update_gateway_score(
                     country: txn_detail.country.as_ref().map(|c| c.to_string()),
                     auth_type: txn_card_info.authType.as_ref().map(|a| a.to_string()),
                 };
-                let merchant_sr_v3_input_config = if get_tenant_app_state()
-                    .await
-                    .config
-                    .use_routings_config
-                {
-                    crate::types::routings_config::load_routings_config_by_merchant_id(&merchant_id)
+                let merchant_sr_v3_input_config =
+                    if get_tenant_app_state().await.config.use_routings_config {
+                        crate::types::routings_config::load_routings_config_by_merchant_id(
+                            &merchant_id,
+                        )
                         .await
                         .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc))
-                } else {
-                    findByNameFromRedis(SrV3InputConfig(merchant_id.clone()).get_key()).await
-                };
+                    } else {
+                        findByNameFromRedis(SrV3InputConfig(merchant_id.clone()).get_key()).await
+                    };
                 let default_sr_v3_input_config =
                     findByNameFromRedis(SR_V3_DEFAULT_INPUT_CONFIG.get_key()).await;
                 let bucket_size = GU::get_sr_v3_bucket_size(
