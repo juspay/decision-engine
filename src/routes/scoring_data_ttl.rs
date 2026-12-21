@@ -47,7 +47,9 @@ async fn response(merchant_id: &str, merchant_ttl_secs: Option<i64>) -> ScoringD
 }
 
 // A TTL is kept by merchant id whether or not the merchant exists, so an unknown one is a 404.
-async fn ensure_merchant_exists(merchant: &AuthorizedMerchant) -> Result<(), RouteError> {
+pub(crate) async fn ensure_merchant_exists(
+    merchant: &AuthorizedMerchant,
+) -> Result<(), RouteError> {
     crate::types::merchant::merchant_account::load_authorized(merchant)
         .await
         .map(|_| ())

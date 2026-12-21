@@ -176,6 +176,33 @@ impl KnownFeature {
     }
 }
 
+/// Sets `enabled` in the merchant's autopilot row, keeping its bounds, and takes the merchant off the
+/// legacy flag, which the row now overrides. An unparsable row is refused, not overwritten.
+async fn set_autopilot_enabled(
+    merchant: &AuthorizedMerchant,
+    enabled: bool,
+) -> error_stack::Result<(), crate::generics::MeshError> {
+    use service_configuration::Autopilot;
+    let mut conf = service_configuration::get::<Autopilot>(merchant)
+        .await
+        .change_context(crate::generics::MeshError::Others)?
+        .unwrap_or_default();
+    conf.enabled = enabled;
+    service_configuration::upsert::<Autopilot>(merchant, &conf)
+        .await
+        .change_context(crate::generics::MeshError::Others)?;
+    remove_from_legacy_autopilot_flag(merchant.as_str()).await
+}
+
+/// Takes the merchant off the shared `autopilot_enabled` flag, once its own row decides instead.
+pub(crate) async fn remove_from_legacy_autopilot_flag(
+    merchant_id: &str,
+) -> error_stack::Result<(), crate::generics::MeshError> {
+    KnownFeature::Autopilot
+        .update_conf(merchant_id, false)
+        .await
+}
+
 /// How many times a feature toggle is redone after losing a race with another instance's toggle.
 const FEATURE_CONF_UPDATE_ATTEMPTS: usize = 10;
 
@@ -411,7 +438,28 @@ pub async fn update_debit_routing(
 async fn features_of(merchant: &AuthorizedMerchant) -> MerchantFeaturesResponse {
     let mut features = Vec::new();
     for feature in KnownFeature::iter() {
-        let enabled = feature.read_effective(merchant.as_str()).await;
+        // A merchant's own autopilot row wins over the shared flag.
+        let own_autopilot = match feature {
+            KnownFeature::Autopilot => {
+                service_configuration::get::<service_configuration::Autopilot>(merchant)
+                    .await
+                    .map_err(|err| {
+                        logger::warn!(
+                            "reading autopilot config for {} failed, showing the legacy flag: {:?}",
+                            merchant.as_str(),
+                            err
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|conf| conf.enabled)
+            }
+            _ => None,
+        };
+        let enabled = match own_autopilot {
+            Some(enabled) => enabled,
+            None => feature.read_effective(merchant.as_str()).await,
+        };
         features.push(MerchantFeatureEntry { feature, enabled });
     }
     MerchantFeaturesResponse {
@@ -452,10 +500,15 @@ pub async fn update_merchant_feature(
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
     ensure_merchant_exists(&merchant).await?;
-    feature
-        .update_conf(merchant.as_str(), payload.enabled)
-        .await
-        .change_context(error::MerchantAccountConfigurationError::StorageError)?;
+    match feature {
+        KnownFeature::Autopilot => set_autopilot_enabled(&merchant, payload.enabled).await,
+        _ => {
+            feature
+                .update_conf(merchant.as_str(), payload.enabled)
+                .await
+        }
+    }
+    .change_context(error::MerchantAccountConfigurationError::StorageError)?;
     Ok(Json(features_of(&merchant).await))
 }
 

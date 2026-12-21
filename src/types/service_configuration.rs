@@ -239,6 +239,95 @@ impl MerchantConfig for SrDimensions {
     type Value = crate::euclid::types::SrDimensionConfig;
 }
 
+/// Whether autopilot runs for the merchant, and its own calibration bounds.
+pub struct Autopilot;
+impl MerchantConfig for Autopilot {
+    const PREFIX: &'static str = "AUTOPILOT_CONFIG";
+    type Value = AutopilotConfig;
+}
+
+/// An unset bound falls back to `[sr_auto_calibration]`, then the built-in default.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AutopilotConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bucket_size: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bucket_size: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hedging_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction_horizon_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_volume: Option<i64>,
+}
+
+impl AutopilotConfig {
+    /// Why the API refuses this value, if it does.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        [
+            (
+                self.min_bucket_size.is_some_and(|v| v <= 0),
+                "min_bucket_size must be positive",
+            ),
+            (
+                self.max_bucket_size.is_some_and(|v| v <= 0),
+                "max_bucket_size must be positive",
+            ),
+            (
+                self.reaction_horizon_secs == Some(0),
+                "reaction_horizon_secs must be positive",
+            ),
+            (
+                self.lookback_secs == Some(0),
+                "lookback_secs must be positive",
+            ),
+            (
+                self.min_volume.is_some_and(|v| v <= 0),
+                "min_volume must be positive",
+            ),
+            // Negated `is_none_or` so NaN is rejected too.
+            (
+                !self
+                    .max_hedging_percent
+                    .is_none_or(|p| p > 0.0 && p <= 100.0),
+                "max_hedging_percent must be above 0 and at most 100",
+            ),
+            (
+                self.min_bucket_size
+                    .zip(self.max_bucket_size)
+                    .is_some_and(|(min, max)| min > max),
+                "min_bucket_size must not exceed max_bucket_size",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(fails, why)| fails.then_some(why))
+        .map_or(Ok(()), Err)
+    }
+}
+
+/// Every stored `K` as `(merchant_id, value)`, read from the DB, skipping values that do not parse.
+pub async fn list_all<K: MerchantConfig>(
+) -> error_stack::Result<Vec<(String, K::Value)>, crate::generics::MeshError> {
+    let app_state = get_tenant_app_state().await;
+    let prefix = format!("{}_", K::PREFIX);
+    let rows =
+        ServiceConfiguration::find_all(&app_state.db, dsl::name.like(format!("{prefix}%"))).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            // `_` is a LIKE wildcard, so the prefix is checked again exactly.
+            let merchant_id = row.name.strip_prefix(&prefix)?.to_string();
+            let value = serde_json::from_str(row.value.as_deref()?)
+                .map_err(|err| crate::logger::warn!("skipping unreadable {}: {}", row.name, err))
+                .ok()?;
+            Some((merchant_id, value))
+        })
+        .collect())
+}
+
 /// Why a typed configuration read or write failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -330,6 +419,47 @@ mod tests {
         assert_eq!(DebitRoutingRule::name("m1"), "DEBIT_ROUTING_CONFIG_m1");
         assert_eq!(DebitRoutingEnabled::name("m1"), "DEBIT_ROUTING_ENABLED_m1");
         assert_eq!(SrDimensions::name("m1"), "SR_DIMENSION_CONFIG_m1");
+        assert_eq!(Autopilot::name("m1"), "AUTOPILOT_CONFIG_m1");
+    }
+
+    #[test]
+    fn autopilot_config_needs_only_enabled() {
+        let min: AutopilotConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(
+            min,
+            AutopilotConfig {
+                enabled: true,
+                ..Default::default()
+            }
+        );
+        let full: AutopilotConfig = serde_json::from_str(
+            r#"{"enabled":true,"min_bucket_size":100,"max_bucket_size":2000,
+                "max_hedging_percent":30.0,"reaction_horizon_secs":3600,
+                "lookback_secs":3600,"min_volume":100}"#,
+        )
+        .unwrap();
+        assert_eq!(full.max_bucket_size, Some(2000));
+        assert_eq!(full.min_volume, Some(100));
+    }
+
+    #[test]
+    fn autopilot_config_validation() {
+        let with = |json: &str| {
+            serde_json::from_str::<AutopilotConfig>(json)
+                .unwrap()
+                .validate()
+        };
+        assert!(with(r#"{"enabled":true}"#).is_ok());
+        assert!(with(r#"{"enabled":true,"min_bucket_size":200,"max_bucket_size":200}"#).is_ok());
+        assert!(with(r#"{"enabled":true,"max_hedging_percent":100}"#).is_ok());
+        assert_eq!(
+            with(r#"{"enabled":true,"min_volume":0}"#),
+            Err("min_volume must be positive")
+        );
+        assert!(with(r#"{"enabled":true,"min_bucket_size":-5}"#).is_err());
+        assert!(with(r#"{"enabled":true,"min_bucket_size":500,"max_bucket_size":200}"#).is_err());
+        assert!(with(r#"{"enabled":true,"max_hedging_percent":0}"#).is_err());
+        assert!(with(r#"{"enabled":true,"max_hedging_percent":150}"#).is_err());
     }
 
     #[test]

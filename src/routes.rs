@@ -1,5 +1,6 @@
 pub mod analytics;
 pub mod api_key;
+pub mod autopilot_config;
 pub mod body;
 pub mod connector_credentials;
 pub mod connector_fees;

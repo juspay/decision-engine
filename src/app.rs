@@ -676,6 +676,19 @@ fn admin_routes() -> axum::Router<Arc<GlobalAppState>> {
                     routes::scoring_data_ttl::delete_scoring_data_ttl
                 )),
         )
+        // Read, set or clear a merchant's autopilot config.
+        .route(
+            "/admin/merchant-account/:merchant_id/autopilot",
+            metered!(get, routes::autopilot_config::get_autopilot_config)
+                .merge(metered!(
+                    put,
+                    routes::autopilot_config::set_autopilot_config
+                ))
+                .merge(metered!(
+                    delete,
+                    routes::autopilot_config::delete_autopilot_config
+                )),
+        )
         .route_layer(middleware::from_fn(custom_middleware::require_admin_secret))
 }
 
@@ -788,7 +801,7 @@ where
     }
 
     // Background job: periodically auto-calibrate SRv3 bucket size + hedging from observed
-    // traffic for merchants enrolled via the `autopilot_enabled` flag. Spawned after
+    // traffic for merchants with autopilot enabled. Spawned after
     // APP_STATE is set so config reads/writes resolve the tenant app state.
     crate::sr_auto_calibration::spawn(
         global_app_state.analytics_runtime.clone(),
