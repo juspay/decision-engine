@@ -257,7 +257,7 @@ pub async fn scoring_flow(
                 let merchant_sr_v3_input_config = if routings_snapshot.is_some() {
                     routings_snapshot
                         .as_ref()
-                        .map(|rc| crate::types::routings_config::to_sr_v3_input_config(rc))
+                        .map(crate::types::routings_config::to_sr_v3_input_config)
                 } else {
                     findByNameFromRedis(
                         C::srV3InputConfig(Utils::get_m_id(merchant.merchantId.clone())).get_key(),
