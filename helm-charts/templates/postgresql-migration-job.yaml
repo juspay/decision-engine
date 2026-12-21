@@ -61,11 +61,12 @@ spec:
                 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE SCHEMA IF NOT EXISTS \"$POSTGRES_SCHEMA\""
                 DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3D$POSTGRES_SCHEMA"
               fi
+              : > diesel-job.toml
               diesel migration \
                 --database-url "$DATABASE_URL" \
                 run \
                 --migration-dir "$MIGRATION_DIR" \
-                --config-file diesel_pg.toml
+                --config-file diesel-job.toml
               echo "Completed decision engine database migration"
           env:
             - name: DIESEL_INSTALLER
