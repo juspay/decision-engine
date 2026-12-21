@@ -187,6 +187,9 @@ pub fn resolve_sr_config(
 /// Check if explore-and-exploit is enabled for a PMT in ROUTINGS.
 /// Returns false when the PMT itself is disabled, even if `exploreAndExploitEnabled` is true.
 pub fn is_explore_exploit_enabled(routings: &RoutingsConfig, payment_method_type: &str) -> bool {
+    if !routings.sr_based_routing_enabled {
+        return false;
+    }
     let pmt_upper = payment_method_type.to_ascii_uppercase();
     routings
         .strategies
@@ -242,6 +245,18 @@ pub fn to_sr_v3_input_config(
 ) -> crate::decider::gatewaydecider::types::SrV3InputConfig {
     use crate::decider::gatewaydecider::types::{SrV3InputConfig, SrV3SubLevelInputConfig};
 
+    if !routings.sr_based_routing_enabled {
+        return SrV3InputConfig {
+            defaultLatencyThreshold: None,
+            defaultBucketSize: None,
+            defaultHedgingPercent: None,
+            defaultLowerResetFactor: None,
+            defaultUpperResetFactor: None,
+            defaultGatewayExtraScore: None,
+            subLevelInputConfig: None,
+        };
+    }
+
     let mut sub_levels = Vec::new();
 
     for (pmt, pmt_cfg) in &routings.strategies.sr_v3.payment_method_types {
@@ -250,7 +265,7 @@ pub fn to_sr_v3_input_config(
         }
         if let Some(ref input) = pmt_cfg.input_config {
             sub_levels.push(SrV3SubLevelInputConfig {
-                paymentMethod: Some(pmt.clone()),
+                paymentMethod: Some(pmt.to_ascii_uppercase()),
                 paymentMethodType: None,
                 cardNetwork: None,
                 cardIsIn: None,
@@ -541,6 +556,35 @@ mod tests {
         assert_eq!(subs[0].paymentMethod.as_deref(), Some("UPI"));
         assert_eq!(subs[0].bucketSize, Some(200));
         assert!(sr_cfg.defaultBucketSize.is_none());
+    }
+
+    #[test]
+    fn to_sr_v3_input_config_sr_routing_disabled_returns_empty() {
+        let cfg: RoutingsConfig = serde_json::from_str(
+            r#"{
+                "srBasedRoutingEnabled": false,
+                "strategies": {
+                    "priorityLogic": { "paymentMethodTypes": { "CARD": { "rollout": 50 } } },
+                    "srV3": {
+                        "paymentMethodTypes": {
+                            "CARD": {
+                                "rollout": 50,
+                                "enabled": true,
+                                "inputConfig": { "bucketSize": 100, "hedgingPercent": 10.0 }
+                            }
+                        }
+                    },
+                    "costAware": { "paymentMethodTypes": {} },
+                    "commitmentBased": { "paymentMethodTypes": {} }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let sr_cfg = to_sr_v3_input_config(&cfg);
+        assert!(sr_cfg.subLevelInputConfig.is_none());
+        assert!(sr_cfg.defaultBucketSize.is_none());
+        assert!(!is_explore_exploit_enabled(&cfg, "CARD"));
     }
 
     #[test]

@@ -1094,11 +1094,9 @@ pub async fn update_gateway_score(
                 };
                 let merchant_sr_v3_input_config =
                     if get_tenant_app_state().await.config.use_routings_config {
-                        crate::types::routings_config::load_routings_config_by_merchant_id(
-                            &merchant_id,
-                        )
-                        .await
-                        .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc))
+                        crate::types::routings_config::load_routings_config(mer_acc.id.0)
+                            .await
+                            .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc))
                     } else {
                         findByNameFromRedis(SrV3InputConfig(merchant_id.clone()).get_key()).await
                     };
