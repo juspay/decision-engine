@@ -74,6 +74,12 @@ pub struct GlobalConfig {
     /// A/B experiment settings; defaults apply when the section is missing.
     #[serde(default)]
     pub ab_test: AbTestSettings,
+    /// When true, SR V3 configs (bucket size, hedging %, etc.) are read from the merchant's
+    /// unified ROUTINGS config (`merchant_config` table, `GENERAL_CONFIG` / `ROUTINGS`) instead
+    /// of from `service_configuration` (`SR_V3_INPUT_CONFIG_{merchant}`). Enable when deploying
+    /// in the Euler stack where ROUTINGS is the source of truth.
+    #[serde(default)]
+    pub use_routings_config: bool,
 }
 
 /// `[ab_test]`: Redis retention of the A/B guardrail's state.
@@ -549,6 +555,9 @@ pub struct TenantConfig {
     pub scoring_data: ScoringDataConfig,
     /// A/B experiment settings, copied from the global config.
     pub ab_test: AbTestSettings,
+    /// When true, SR V3 configs are read from the merchant's unified ROUTINGS config instead of
+    /// `service_configuration`. Copied from [`GlobalConfig::use_routings_config`].
+    pub use_routings_config: bool,
 }
 
 /// Deployment-level mechanics for volume commitment routing; everything per-merchant arrives
@@ -835,6 +844,7 @@ impl TenantConfig {
             hyperswitch_service: global_config.hyperswitch_service.clone(),
             scoring_data: global_config.scoring_data.clone(),
             ab_test: global_config.ab_test.clone(),
+            use_routings_config: global_config.use_routings_config,
         }
     }
 }

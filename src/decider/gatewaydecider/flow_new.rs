@@ -251,6 +251,7 @@ pub async fn decider_full_payload_hs_function(
             cpu_start,
             ab_test_sr_override,
             dreq_.enable_multi_objective,
+            dreq_.volume_commitment,
         )
         .await;
 
@@ -299,6 +300,7 @@ async fn perform_hybrid_routing(
         cpu_start,
         None,
         dreq_.enable_multi_objective,
+        dreq_.volume_commitment,
     )
     .await;
 
@@ -451,6 +453,7 @@ pub async fn run_decider_flow(
     cpu_start: Instant,
     ab_test_sr_override: Option<crate::euclid::types::SrConfigOverride>,
     enable_multi_objective_override: Option<bool>,
+    volume_commitment_override: Option<bool>,
 ) -> Result<T::DecidedGateway, T::ErrorResponse> {
     let txnCreationTime = deciderParams
         .dpTxnDetail
@@ -789,14 +792,19 @@ pub async fn run_decider_flow(
 
                     // Volume-commitment nudge runs last on its own flag; fails open when flag,
                     // deps or plan is absent. Under hedging the flag is not even read.
+                    // When the caller sends `volume_commitment = true`, that overrides the
+                    // feature flag — the ROUTINGS rollout already decided this txn is CBR.
                     let volume_commitment_on = !hedging_on
                         && functional_preferred_connector.is_none()
-                        && is_feature_enabled(
-                            volume_commitment::FEATURE_FLAG.to_string(),
-                            merchant_id_text.clone(),
-                            kvRedis(),
-                        )
-                        .await;
+                        && match volume_commitment_override {
+                            Some(vc) => vc,
+                            None => is_feature_enabled(
+                                volume_commitment::FEATURE_FLAG.to_string(),
+                                merchant_id_text.clone(),
+                                kvRedis(),
+                            )
+                            .await,
+                        };
                     if volume_commitment_on {
                         if let Some(vc_deps) = volume_commitment::Deps::get() {
                             if let Some(plan) = vc_deps.state.load_plan(&merchant_id_text).await {

@@ -184,6 +184,14 @@ async fn run_once(
     global: &SrAutoCalibrationConfig,
     interval_secs: u64,
 ) {
+    if get_tenant_app_state().await.config.use_routings_config {
+        logger::debug!(
+            tag = "sr_auto_calibration",
+            action = "skip_routings",
+            "use_routings_config is enabled; skipping autopilot (ROUTINGS is externally managed)"
+        );
+        return;
+    }
     let merchants = enrolled_merchants().await;
     if merchants.is_empty() {
         return;
