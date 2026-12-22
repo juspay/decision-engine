@@ -48,7 +48,7 @@ spec:
             - |-
               set -eo pipefail
               apt-get update -qq
-              apt-get install -y -qq curl tar xz-utils libpq5 ca-certificates
+              apt-get install -y -qq curl tar xz-utils libpq5 ca-certificates ${POSTGRES_SCHEMA:+postgresql-client}
               # The release installer, as cargo install would compile diesel_cli on every run
               curl --proto '=https' --tlsv1.2 -LsSf "$DIESEL_INSTALLER" | sh
               export PATH="$HOME/.cargo/bin:$PATH"
@@ -56,11 +56,17 @@ spec:
               curl -fsSL --retry 3 --retry-delay 5 -o decision-engine.tar.gz "$SOURCE_URL"
               tar -xzf decision-engine.tar.gz --transform 's|[^/]*/|decision-engine/|'
               cd decision-engine
+              DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$POSTGRES_HOST:$POSTGRES_PORT/$DBNAME"
+              if [ -n "$POSTGRES_SCHEMA" ]; then
+                psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE SCHEMA IF NOT EXISTS \"$POSTGRES_SCHEMA\""
+                DATABASE_URL="$DATABASE_URL?options=-c%20search_path%3D$POSTGRES_SCHEMA"
+              fi
+              : > diesel-job.toml
               diesel migration \
-                --database-url "postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$POSTGRES_HOST:$POSTGRES_PORT/$DBNAME" \
+                --database-url "$DATABASE_URL" \
                 run \
                 --migration-dir "$MIGRATION_DIR" \
-                --config-file diesel_pg.toml
+                --config-file diesel-job.toml
               echo "Completed decision engine database migration"
           env:
             - name: DIESEL_INSTALLER
@@ -75,6 +81,8 @@ spec:
               value: {{ .Values.postgresql.port | quote }}
             - name: DBNAME
               value: {{ .Values.postgresql.auth.database | quote }}
+            - name: POSTGRES_SCHEMA
+              value: {{ .Values.postgresql.schema | quote }}
             - name: POSTGRES_USER
               value: {{ .Values.postgresql.auth.username | quote }}
             - name: POSTGRES_PASSWORD

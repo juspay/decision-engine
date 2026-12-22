@@ -44,13 +44,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // routing path and the controller's own port see the same plan and the same counters.
     let volume_commitment_admin_secret = global_config.admin_secret.secret.peek().clone();
     let volume_commitment_deps = std::sync::Arc::new(
-        volume_commitment::build_deps(
+        volume_commitment::Deps::build(
             &global_config.volume_commitment,
             &global_config.analytics.clickhouse,
         )
         .await,
     );
-    volume_commitment::init_deps(volume_commitment_deps.clone());
+    volume_commitment::Deps::install(volume_commitment_deps.clone());
 
     // Run the servers concurrently using tokio::spawn
     let main_server_handle = tokio::spawn(async move {

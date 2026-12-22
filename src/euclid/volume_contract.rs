@@ -1,36 +1,3 @@
-//! Volume-commitment contract configuration DSL.
-//!
-//! Expresses a merchant's PSP volume-commitment contracts as a typed document that rides the
-//! euclid rule machinery: the document is the `volume_contract` variant of
-//! [`StaticRoutingAlgorithm`](super::types::StaticRoutingAlgorithm), persisted in
-//! `routing_algorithm.algorithm_data` and activated through `routing_algorithm_mapper` under the
-//! dedicated `algorithm_for = "volume_commitment"` slot, so it can never collide with the
-//! merchant's live payment/payout/3DS algorithm.
-//!
-//! v1 scope is expression + storage only: no forecasting, pacing, feasibility or steering logic
-//! reads this document yet. Archetypes `lumpsum` (A) and `tiered` (C) are writable;
-//! `min_commitment` (B) parses — its wire format is frozen for forward compatibility — but is
-//! rejected by validation until the terms are finalized.
-//!
-//! # Canonical form
-//! The document declares one `metric` (gmv or transaction count) and one `currency` — the
-//! consuming engine has no concept of currencies or mixed units, so `expected_daily_traffic`
-//! and every per-PSP goal must be comparable numbers. Amounts are accepted as JSON integers or
-//! decimal strings, in the units declared by `currency.amount_units` (`major` or `minor`,
-//! default `minor`). [`canonicalize`] converts every amount to an integer in *minor* currency
-//! units (or a plain count for `metric: volume`) and rewrites `amount_units` to `minor` before
-//! the document is stored, so every consumer reads exactly one representation. Tolerance is
-//! likewise accepted as `"5pp"` / `"550bps"` / plain basis points and stored as integer basis
-//! points. The DSL stores contract facts only — deriving goals/rewards from tiers, fractions
-//! from bps, or period-end dates from billing cycles is deliberately left to the consumer.
-//!
-//! # Schema evolution
-//! Documents carry `schema_version`; writes accept only `SCHEMA_VERSION_MIN..=SCHEMA_VERSION_MAX`.
-//! - Adding an optional field with a serde default: no bump.
-//! - Adding a required field, removing a field, or changing the meaning of one: bump
-//!   `SCHEMA_VERSION_MAX` and keep parse support for older versions.
-//! - Enabling archetype B, or the reserved `scope` conditions, is a validation change only.
-
 use serde::{Deserialize, Serialize};
 
 use super::ast::Comparison;
@@ -44,18 +11,13 @@ fn default_schema_version() -> u32 {
     SCHEMA_VERSION_MAX
 }
 
-/// Hard caps on document size and rates, enforced by [`validate_volume_contract_config`].
 const MAX_CONTRACTS: usize = 50;
 const MAX_TIERS: usize = 20;
 const MAX_TOLERANCE_BPS: u16 = 2000;
 const MAX_RATE_BPS: u32 = 10_000;
 const MAX_REBATE_LAG_DAYS: u16 = 365;
-/// Low enough that a `test_minutes` cycle can still forecast and release in chunks; production
-/// contracts simply set sane values.
 const MIN_INTERVAL_SECS: u32 = 5;
-const MAX_INTERVAL_SECS: u32 = 604_800; // one week
-
-// ── Document root ─────────────────────────────────────────────────────────────
+const MAX_INTERVAL_SECS: u32 = 604_800;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,23 +25,12 @@ pub struct VolumeContractConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub routing_mode: RoutingMode,
-    /// SR-gap tolerance between the best PSP and a steered PSP. Accepts `500`, `"5pp"` or
-    /// `"500bps"` on input; stored as basis points.
     #[serde(alias = "tolerance")]
     pub tolerance_bps: ToleranceBps,
-    /// What every amount in this document counts — money processed or transactions. One metric
-    /// per merchant: the consumer compares `expected_daily_traffic` against per-PSP goals, so
-    /// they must all be in the same unit.
     #[serde(default)]
     pub metric: CommitmentMetric,
-    /// The single currency every amount in this document is denominated in (informational for
-    /// `metric: volume`, where amounts are plain counts).
     pub currency: CurrencySpec,
-    /// Expected total volume per day across all PSPs, in the document's metric/currency unit.
-    /// Seeds the consumer's day-0 pace forecast.
     pub expected_daily_traffic: Amount,
-    /// Per-merchant override of the forecast cadence; omit to derive one from the contract's own
-    /// day (see `controller::interval_secs`), which is what every contract should normally do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast_interval_secs: Option<u32>,
     pub volume_contracts: Vec<VolumeContract>,
@@ -89,35 +40,19 @@ pub struct VolumeContractConfig {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum RoutingMode {
-    /// Mode 1: optimize auth rate by default, steer only when a commitment drifts short.
     PaceGuarded,
-    /// Mode 2: fulfill the commitments first.
     VolumeCommitment,
 }
 
-// ── Per-PSP contract ──────────────────────────────────────────────────────────
-
-/// One volume-commitment contract with one PSP.
-///
-/// `Deserialize` is hand-written (delegating to a derived mirror struct) because
-/// `#[serde(flatten)]` on `terms` disables `deny_unknown_fields`; the manual impl restores
-/// unknown-key rejection so a typo'd field is a 400, not silently dropped.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VolumeContract {
-    /// Unique within the document. `[A-Za-z0-9_-]{1,64}`.
     pub id: String,
-    /// PSP connector value, e.g. `"adyen"` — a value, never an enum, matching
-    /// `ConnectorInfo.gateway_name` and `cost_ingestion.connector`.
     pub connector: String,
     #[serde(default)]
     pub status: ContractStatus,
     pub billing_cycle: BillingCycle,
-    /// Archetype discriminator plus the matching terms block, adjacently tagged and flattened —
-    /// the archetype↔block pairing is enforced by the type system, not by validation.
     #[serde(flatten)]
     pub terms: ContractTerms,
-    /// RESERVED: future payment-cluster scoping (card_scheme / funding_type / country …)
-    /// expressed as euclid conditions. Must be absent in v1 (validated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<Vec<Comparison>>,
 }
@@ -206,20 +141,15 @@ pub enum ContractStatus {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum CommitmentMetric {
-    /// Goal counted in money processed; amounts are currency amounts.
     #[default]
     Gmv,
-    /// Goal counted in transactions; amounts are plain counts.
     Volume,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CurrencySpec {
-    /// ISO-4217 currency every amount in this contract is denominated in.
     pub denomination: Currency,
-    /// How amounts were expressed on input. Always rewritten to `minor` by [`canonicalize`]
-    /// before storage.
     #[serde(default)]
     pub amount_units: AmountUnits,
 }
@@ -227,9 +157,7 @@ pub struct CurrencySpec {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AmountUnits {
-    /// `6_000_000` = $6M. Converted to minor units at write time.
     Major,
-    /// `600_000_000` = 6M USD cents. The canonical stored form.
     #[default]
     Minor,
 }
@@ -239,11 +167,7 @@ pub enum AmountUnits {
 pub struct BillingCycle {
     #[serde(rename = "type")]
     pub cycle_type: BillingCycleType,
-    /// `calendar_month`: day-of-month 1–30; `calendar_quarter`: month-in-quarter 1–3;
-    /// `calendar_year`: start month 1–12; `test_minutes`: contract days in the cycle 2–240.
-    /// Range-validated per cycle type on write.
     pub anchor: u8,
-    /// IANA zone name, e.g. `"America/New_York"`. Validated against the tz database on write.
     pub timezone: String,
     #[serde(default)]
     pub proration: Proration,
@@ -256,11 +180,6 @@ pub enum BillingCycleType {
     CalendarMonth,
     CalendarQuarter,
     CalendarYear,
-    /// TESTING: the cycle runs `anchor` contract "days" of `volume_commitment.test_day_secs`
-    /// each (thirty seconds unless a deployment says otherwise) and repeats from
-    /// the contract's activation instant (its stamped anchor), so a fresh contract always plays
-    /// out a whole period while you watch. Pacing, elimination and steering behave exactly as on
-    /// a calendar cycle — only faster.
     TestMinutes,
 }
 
@@ -271,35 +190,22 @@ pub enum Proration {
     FullPeriod,
 }
 
-// ── Archetypes ────────────────────────────────────────────────────────────────
-
-/// Contract archetype and its terms, adjacently tagged — the same `tag`/`content` idiom as
-/// `StaticRoutingAlgorithm` and `ValueType`, so an archetype can never carry the wrong block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, strum::Display)]
 #[serde(tag = "archetype", content = "terms", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ContractTerms {
-    /// Archetype A: hit `target`, earn `reward`.
     Lumpsum(FlatTerms),
-    /// Archetype B: committed floor with a flat fee. Parses (wire format frozen) but is
-    /// rejected by v1 validation until the business finalizes the terms.
     MinCommitment(CommitmentTerms),
-    /// Archetype C: staggered rebates across volume/GMV tiers.
     Tiered(TieredTerms),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlatTerms {
-    /// GMV (or transaction count, per `metric`) that unlocks the reward.
     pub target: Amount,
     pub reward: Reward,
 }
 
-/// The PRD's "`flat_amount` iff `kind == flat`, `rebate_bps` iff `kind == percentage`" rule as a
-/// tagged enum — the mutual exclusion cannot be violated on the wire. The payloads are
-/// standalone structs (not struct variants) because `deny_unknown_fields` only works on
-/// structs, and a `flat` reward smuggling a `rebate_bps` must be a parse error.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Reward {
@@ -322,10 +228,8 @@ pub struct PercentageReward {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitmentTerms {
-    /// Committed volume floor the flat fee pays for.
     pub floor: Amount,
     pub reward: Reward,
-    /// Rate charged above the floor, in basis points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overage_rate_bps: Option<u32>,
 }
@@ -333,25 +237,16 @@ pub struct CommitmentTerms {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TieredTerms {
-    /// Non-empty, thresholds strictly increasing (validated).
     pub tiers: Vec<Tier>,
 }
 
-/// One rebate tier. `Deserialize` is hand-written for the same flatten/unknown-key reason as
-/// [`VolumeContract`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tier {
-    /// Tier kind and the rate field that goes with it — `retroactive` pays `rebate_bps` on the
-    /// whole period once crossed, `marginal` pays `rate_bps` on volume above the threshold.
     #[serde(flatten)]
     pub rate: TierRate,
     pub threshold: Amount,
-    /// The tier the merchant is steering for. Exactly one tier per contract must carry this
-    /// (validated); the consumer reads that tier's threshold as the PSP's goal and its rebate as
-    /// the reward, without interpreting the rest of the ladder.
     #[serde(default)]
     pub targeted: bool,
-    /// Days after cycle close until the reward lands.
     #[serde(default)]
     pub rebate_lag_days: u16,
     #[serde(default)]
@@ -400,13 +295,10 @@ impl<'de> Deserialize<'de> for Tier {
     }
 }
 
-/// Same standalone-struct pattern as [`Reward`], for the same unknown-field reason.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "rate", rename_all = "snake_case")]
 pub enum TierRate {
-    /// Rebate on the whole period's volume once the threshold is crossed.
     Retroactive(RetroactiveRate),
-    /// Rate applied only to volume above the threshold.
     Marginal(MarginalRate),
 }
 
@@ -430,11 +322,6 @@ pub enum RebateSettlement {
     Cash,
 }
 
-// ── Amounts and tolerance ─────────────────────────────────────────────────────
-
-/// A monetary quantity (or transaction count for `metric: volume`). Input accepts a JSON integer
-/// or a decimal string like `"6000000.50"`; [`canonicalize`] converts every amount to
-/// `Amount::Int` in minor units before storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Amount {
@@ -443,7 +330,6 @@ pub enum Amount {
 }
 
 impl Amount {
-    /// The canonical integer value. `None` until [`canonicalize`] has run.
     pub fn as_canonical(&self) -> Option<u64> {
         match self {
             Self::Int(n) => Some(*n),
@@ -452,7 +338,6 @@ impl Amount {
     }
 }
 
-/// Basis points, stored as a plain number. Input accepts `500`, `"5pp"`, `"500bps"` or `"500"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ToleranceBps(pub u16);
@@ -494,31 +379,18 @@ fn parse_tolerance(s: &str) -> Result<u64, String> {
     }
 }
 
-/// ISO-4217 minor-unit exponent. Matched on the code (not the enum variant) so the mapping does
-/// not have to track the `Currency` enum's contents.
 pub fn minor_unit_exponent(currency: &Currency) -> u32 {
     match currency.to_string().as_str() {
-        // Zero-decimal currencies.
         "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX"
         | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
-        // Three-decimal currencies.
         "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         _ => 2,
     }
 }
 
-// ── Canonicalization ──────────────────────────────────────────────────────────
-
-/// Rewrites every amount in the document to its canonical integer form — minor currency units
-/// for `metric: gmv`, a plain count for `metric: volume` — and sets `amount_units` to `minor`.
-/// The document declares one metric and one currency, so a single unit applies everywhere,
-/// `expected_daily_traffic` included. Runs before validation on both create and update; a
-/// document is never stored un-canonicalized.
 pub fn canonicalize(config: &mut VolumeContractConfig) -> Result<(), Vec<ValidationErrorDetails>> {
     let mut errors = Vec::new();
 
-    // For transaction counts the currency exponent is meaningless: treat every amount as an
-    // already-minor integer and reject fractions.
     let exponent = match config.metric {
         CommitmentMetric::Gmv => minor_unit_exponent(&config.currency.denomination),
         CommitmentMetric::Volume => 0,
@@ -653,7 +525,6 @@ fn to_minor(amount: &Amount, units: AmountUnits, exponent: u32) -> Result<u64, S
                             "'{s}' has more than {exponent} decimal place(s) for this currency"
                         ));
                     }
-                    // Pad to exactly `exponent` digits so it is already in minor units.
                     format!("{trimmed:0<width$}", width = exponent as usize)
                 }
             };
@@ -676,8 +547,6 @@ fn to_minor(amount: &Amount, units: AmountUnits, exponent: u32) -> Result<u64, S
     u64::try_from(minor).map_err(|_| "amount overflows the supported range".to_string())
 }
 
-/// Splits a non-negative decimal literal into integer and fraction digits. Rejects signs,
-/// exponents, separators and empty parts.
 fn parse_decimal(s: &str) -> Result<(String, String), String> {
     let t = s.trim();
     let (int_part, frac_part) = match t.split_once('.') {
@@ -694,12 +563,6 @@ fn parse_decimal(s: &str) -> Result<(String, String), String> {
     Ok((int_part.to_string(), frac_part.to_string()))
 }
 
-// ── Validation ────────────────────────────────────────────────────────────────
-
-/// Semantic write-time checks, run after [`canonicalize`] from `validate_routing_rule`. Parse-level
-/// rules (unknown enum values, archetype↔terms mismatch, reward mutual exclusion, unknown fields)
-/// are already guaranteed by the type definitions above.
-/// `test_day_secs` is the deployment's test contract day; `None` refuses `test_minutes` cycles.
 pub fn validate_volume_contract_config(
     config: &VolumeContractConfig,
     test_day_secs: Option<u64>,
@@ -796,8 +659,6 @@ pub fn validate_volume_contract_config(
             ));
         }
 
-        // Two active contracts on the same connector would compete for the same traffic — the
-        // document has one metric, so there is one commitment per PSP.
         if contract.status == ContractStatus::Active
             && !seen_active_connectors.insert(contract.connector.clone())
         {
@@ -837,8 +698,6 @@ fn validate_billing_cycle(
     test_day_secs: Option<u64>,
     errors: &mut Vec<ValidationErrorDetails>,
 ) {
-    // A `test_minutes` cycle exists to make a whole period play out while someone watches. Against
-    // real billing it is meaningless, so only a deployment that says so may store one.
     if cycle.cycle_type == BillingCycleType::TestMinutes && test_day_secs.is_none() {
         errors.push(ValidationErrorDetails::new(
             format!("{path}.type"),
@@ -849,11 +708,9 @@ fn validate_billing_cycle(
     }
 
     let anchor_range = match cycle.cycle_type {
-        // 1–30 per the PRD; February clamping is the evaluation layer's concern.
         BillingCycleType::CalendarMonth => 1..=30u8,
         BillingCycleType::CalendarQuarter => 1..=3u8,
         BillingCycleType::CalendarYear => 1..=12u8,
-        // At least two minutes, so the cycle spans more than a single contract day to pace across.
         BillingCycleType::TestMinutes => 2..=240u8,
     };
     if !anchor_range.contains(&cycle.anchor) {
@@ -923,9 +780,6 @@ fn validate_terms(terms: &ContractTerms, path: &str, errors: &mut Vec<Validation
                     format!("at most {MAX_TIERS} tiers are supported"),
                 ));
             }
-            // The consumer takes one (goal, reward) per PSP: exactly one tier is the target.
-            // A marginal tier cannot be the target — its rate applies only above the
-            // threshold, so "reward at the goal" would be zero.
             let targeted = tiered.tiers.iter().filter(|t| t.targeted).count();
             if targeted != 1 {
                 errors.push(ValidationErrorDetails::new(
@@ -1028,7 +882,7 @@ fn is_valid_connector(connector: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decider::gatewaydecider::volume_commitment::math::DEFAULT_TEST_DAY_SECS;
+    use crate::decider::gatewaydecider::volume_commitment::clock::DEFAULT_TEST_DAY_SECS;
 
     fn lumpsum_doc() -> serde_json::Value {
         serde_json::json!({
@@ -1463,7 +1317,7 @@ mod tests {
 mod shipped_samples {
     use super::validate_volume_contract_config;
     use crate::config::SampleScenario;
-    use crate::decider::gatewaydecider::volume_commitment::math::DEFAULT_TEST_DAY_SECS;
+    use crate::decider::gatewaydecider::volume_commitment::clock::DEFAULT_TEST_DAY_SECS;
 
     /// The demo templates this deployment ships. They are config now, so the config is the thing
     /// that has to be tested: a sample the write path would reject reads to a merchant as an offer

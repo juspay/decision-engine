@@ -182,10 +182,10 @@ pub fn validate_routing_rule(
             }
         }
         StaticRoutingAlgorithm::VolumeContract(contract_config) => {
-            // `test_minutes` cycles are a deployment-level permission, and `deps()` is where the
+            // `test_minutes` cycles are a deployment-level permission, and `Deps::get()` is where the
             // volume-commitment config is already reachable without threading it through every
             // caller. Absent deps — the feature never started — is the closed answer.
-            let test_day_secs = crate::decider::gatewaydecider::volume_commitment::deps()
+            let test_day_secs = crate::decider::gatewaydecider::volume_commitment::Deps::get()
                 .filter(|deps| deps.config.allow_test_cycles)
                 .map(|deps| deps.config.test_day_secs());
             let validation_errors = crate::euclid::volume_contract::validate_volume_contract_config(

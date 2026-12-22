@@ -1761,7 +1761,7 @@ fn record_routing_evaluate_preview_error(
 use crate::storage::backend::schema::routing_algorithm_mapper::dsl as mapper_dsl;
 
 /// Bump `modified_at` on activation of a volume contract — it anchors `test_minutes` cycles (see
-/// `volume_commitment::dsl::active_config`); other rule types keep it as a plain edit timestamp.
+/// `DslInputSource::active_config`); other rule types keep it as a plain edit timestamp.
 async fn stamp_contract_activation(
     conn: &crate::storage::backend::PoolConn,
     algorithm: &RoutingAlgorithm,
@@ -1788,7 +1788,7 @@ async fn clear_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) {
     if algorithm_for != AlgorithmType::VolumeCommitment.to_string() {
         return;
     }
-    if let Some(deps) = crate::decider::gatewaydecider::volume_commitment::deps() {
+    if let Some(deps) = crate::decider::gatewaydecider::volume_commitment::Deps::get() {
         deps.state.clear_plan(merchant_id).await;
     }
 }
@@ -1799,7 +1799,7 @@ async fn refresh_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) 
     if algorithm_for != AlgorithmType::VolumeCommitment.to_string() {
         return;
     }
-    let Some(deps) = crate::decider::gatewaydecider::volume_commitment::deps() else {
+    let Some(deps) = crate::decider::gatewaydecider::volume_commitment::Deps::get() else {
         return;
     };
     // Marked now, not by the spawned forecast, so payments made before it lands are logged too.
@@ -1816,11 +1816,10 @@ async fn refresh_volume_commitment_plan(algorithm_for: &str, merchant_id: &str) 
     tokio::spawn(async move {
         // A failure is logged where it happens; the merchant simply has no plan until the
         // scheduler's next successful run.
-        let _ = crate::decider::gatewaydecider::volume_commitment::controller::run_for_merchant(
-            deps,
-            &merchant_id,
-        )
-        .await;
+        let _ =
+            crate::decider::gatewaydecider::volume_commitment::controller::Forecaster::new(deps)
+                .run_for_merchant(&merchant_id)
+                .await;
     });
 }
 

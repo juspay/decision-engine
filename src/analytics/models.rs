@@ -1680,6 +1680,8 @@ pub struct CommitmentWindowTotals {
     pub steered_volume: f64,
     pub ceded_payments: u64,
     pub ceded_volume: f64,
+    /// Payments on which this PSP was behind but not steered to, by the gate that held it back.
+    pub blocked: std::collections::HashMap<String, u64>,
 }
 
 /// What the pacing dashboard reads from analytics, gathered in one pass.
