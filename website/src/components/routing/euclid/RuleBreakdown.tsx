@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { RoutingAlgorithm, EuclidAlgorithmData, EuclidCondition, EuclidStatement } from '../../../types/api'
 import { toLabel, formatOp } from '../../../features/routing/euclid/state'
 import { gatewayLabel, normalizeRuleOutput } from '../../../features/routing/euclid/summarize'
@@ -120,6 +121,13 @@ const MAX_CHIP_VALUES = 12
  * A condition's value as text. A list is capped and counted rather than printed whole: String()
  * on a 500-BIN array gives one comma run with nowhere to wrap, which stretches the row sideways.
  */
+/** A list condition's values, already labelled; null when the value is not a list. */
+function listValues(value: EuclidCondition['value']): string[] | null {
+  const raw = value?.value
+  if (value?.type === 'metadata_variant') return null
+  return Array.isArray(raw) ? (raw as unknown[]).map((v) => toLabel(String(v))) : null
+}
+
 function valueText(value: EuclidCondition['value']): string {
   const raw = value?.value
   if (value?.type === 'metadata_variant' && raw && typeof raw === 'object') {
@@ -137,6 +145,10 @@ function valueText(value: EuclidCondition['value']): string {
 
 /** One condition chip: `Payment Method = Card`, preceded by the operator that joins it. */
 function ConditionChip({ cond, op }: { cond: EuclidCondition; op: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const values = listValues(cond.value)
+  const hidden = values ? values.length - MAX_CHIP_VALUES : 0
+
   return (
     <span className="inline-flex max-w-full items-start gap-1.5 text-xs">
       <span className="mt-1 shrink-0 select-none text-[11px] font-bold text-slate-500 dark:text-[#78849a] leading-4">
@@ -146,7 +158,20 @@ function ConditionChip({ cond, op }: { cond: EuclidCondition; op: string }) {
         {toLabel(String(cond.lhs ?? ''))}{' '}
         <span className="font-mono text-slate-500 dark:text-[#78849a]">{formatOp(String(cond.comparison ?? ''))}</span>{' '}
         <span className="font-medium">
-          {valueText(cond.value)}
+          {values && hidden > 0 ? (
+            <>
+              {(expanded ? values : values.slice(0, MAX_CHIP_VALUES)).join(', ')}{' '}
+              <button
+                type="button"
+                onClick={() => setExpanded(!expanded)}
+                className="font-normal text-brand-500 underline-offset-2 hover:underline"
+              >
+                {expanded ? 'Show fewer' : `+${hidden} more`}
+              </button>
+            </>
+          ) : (
+            valueText(cond.value)
+          )}
         </span>
       </span>
     </span>
