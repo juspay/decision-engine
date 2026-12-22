@@ -1236,12 +1236,15 @@ impl GlobalConfig {
                 logger::error!("Unable to deserialize application configuration: {error}");
                 error.into_inner()
             })?;
-        // Payment method keys come from the code, not the file.
+        // Payment method keys, and the BIN list keys, come from the code and not the file.
         global_config.routing_config =
             global_config
                 .routing_config
                 .map(|routing_config| TomlConfig {
-                    keys: routing_config.keys.with_payment_method_keys(),
+                    keys: routing_config
+                        .keys
+                        .with_payment_method_keys()
+                        .with_bin_list_keys(),
                 });
         Ok(global_config)
     }
