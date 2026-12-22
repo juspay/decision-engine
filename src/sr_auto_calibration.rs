@@ -184,6 +184,7 @@ async fn run_once(
     global: &SrAutoCalibrationConfig,
     interval_secs: u64,
 ) {
+    #[cfg(feature = "use_routings_config")]
     if get_tenant_app_state().await.config.use_routings_config {
         logger::debug!(
             tag = "sr_auto_calibration",

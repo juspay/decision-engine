@@ -249,21 +249,30 @@ pub async fn scoring_flow(
                     txn_detail.txnId.clone()
                 );
 
-                let routings_snapshot = if decider_flow.state().config.use_routings_config {
-                    crate::types::routings_config::load_routings_config(merchant.id.0).await
-                } else {
-                    None
-                };
-                let merchant_sr_v3_input_config = if routings_snapshot.is_some() {
-                    routings_snapshot
-                        .as_ref()
-                        .map(crate::types::routings_config::to_sr_v3_input_config)
-                } else {
-                    findByNameFromRedis(
-                        C::srV3InputConfig(Utils::get_m_id(merchant.merchantId.clone())).get_key(),
-                    )
-                    .await
-                };
+                #[cfg(feature = "use_routings_config")]
+                let (routings_snapshot, merchant_sr_v3_input_config) =
+                    if decider_flow.state().config.use_routings_config {
+                        let rc = crate::types::routings_config::load_routings_config(merchant.id.0)
+                            .await;
+                        let sr_cfg = rc
+                            .as_ref()
+                            .map(crate::types::routings_config::to_sr_v3_input_config);
+                        (rc, sr_cfg)
+                    } else {
+                        (
+                            None,
+                            findByNameFromRedis(
+                                C::srV3InputConfig(Utils::get_m_id(merchant.merchantId.clone()))
+                                    .get_key(),
+                            )
+                            .await,
+                        )
+                    };
+                #[cfg(not(feature = "use_routings_config"))]
+                let merchant_sr_v3_input_config = findByNameFromRedis(
+                    C::srV3InputConfig(Utils::get_m_id(merchant.merchantId.clone())).get_key(),
+                )
+                .await;
                 let default_sr_v3_input_config =
                     findByNameFromRedis(C::SR_V3_DEFAULT_INPUT_CONFIG.get_key()).await;
 
@@ -325,16 +334,32 @@ pub async fn scoring_flow(
 
                 Utils::set_sr_v3_hedging_percent(decider_flow, hedging_percent);
 
-                let is_explore_and_exploit_enabled = if let Some(ref rc) = routings_snapshot {
-                    crate::types::routings_config::is_explore_exploit_enabled(rc, &pmt_str)
-                } else {
-                    is_feature_enabled(
-                        C::enableExploreAndExploitOnSrV3(pmt_str).get_key(),
-                        Utils::get_m_id(merchant.merchantId.clone()),
-                        "kv_redis".to_string(),
-                    )
-                    .await
-                };
+                #[cfg(feature = "use_routings_config")]
+                let is_explore_and_exploit_enabled =
+                    if decider_flow.state().config.use_routings_config {
+                        routings_snapshot
+                            .as_ref()
+                            .map(|rc| {
+                                crate::types::routings_config::is_explore_exploit_enabled(
+                                    rc, &pmt_str,
+                                )
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        is_feature_enabled(
+                            C::enableExploreAndExploitOnSrV3(pmt_str).get_key(),
+                            Utils::get_m_id(merchant.merchantId.clone()),
+                            "kv_redis".to_string(),
+                        )
+                        .await
+                    };
+                #[cfg(not(feature = "use_routings_config"))]
+                let is_explore_and_exploit_enabled = is_feature_enabled(
+                    C::enableExploreAndExploitOnSrV3(pmt_str).get_key(),
+                    Utils::get_m_id(merchant.merchantId.clone()),
+                    "kv_redis".to_string(),
+                )
+                .await;
 
                 let should_explore = if is_explore_and_exploit_enabled {
                     Utils::route_random_traffic_to_explore(
