@@ -189,19 +189,12 @@ pub async fn updateScoreAndQueue(
 //Original Haskell function: getSrV3MerchantBucketSize
 pub async fn getSrV3MerchantBucketSize(txn_detail: TxnDetail, txn_card_info: TxnCardInfo) -> i32 {
     let merchant_id_str = MID::merchant_id_to_text(txn_detail.merchantId);
-    #[cfg(feature = "use_routings_config")]
-    let merchant_sr_v3_input_config: Option<SrV3InputConfig> = if crate::app::get_tenant_app_state()
-        .await
-        .config
-        .use_routings_config
-    {
+    #[cfg(feature = "mysql")]
+    let merchant_sr_v3_input_config: Option<SrV3InputConfig> =
         crate::types::routings_config::load_routings_config_by_merchant_id(&merchant_id_str)
             .await
-            .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc))
-    } else {
-        findByNameFromRedis(C::SrV3InputConfig(merchant_id_str).get_key()).await
-    };
-    #[cfg(not(feature = "use_routings_config"))]
+            .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc));
+    #[cfg(not(feature = "mysql"))]
     let merchant_sr_v3_input_config: Option<SrV3InputConfig> =
         findByNameFromRedis(C::SrV3InputConfig(merchant_id_str).get_key()).await;
     let pmt = txn_card_info.instrument.method_code();

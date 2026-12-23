@@ -7,6 +7,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingsConfig {
+    #[serde(default)]
     pub sr_based_routing_enabled: bool,
     pub strategies: Strategies,
     #[serde(default)]
@@ -16,17 +17,21 @@ pub struct RoutingsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Strategies {
+    #[serde(default)]
     pub priority_logic: StrategyBlock,
     pub sr_v3: SrV3StrategyBlock,
+    #[serde(default)]
     pub cost_aware: CostAwareStrategyBlock,
+    #[serde(default)]
     pub commitment_based: CommitmentBasedStrategyBlock,
 }
 
 // ── Priority Logic ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StrategyBlock {
+    #[serde(default)]
     pub payment_method_types: HashMap<String, PmtRollout>,
 }
 
@@ -96,9 +101,10 @@ pub struct SrV3SubLevelConfigEntry {
 
 // ── Cost-Aware Routing ──────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostAwareStrategyBlock {
+    #[serde(default)]
     pub payment_method_types: HashMap<String, CostAwarePmtConfig>,
 }
 
@@ -111,11 +117,14 @@ pub struct CostAwarePmtConfig {
 
 // ── Commitment-Based Routing ────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitmentBasedStrategyBlock {
+    #[serde(default)]
     pub exploit_explore_cutoff: Option<f64>,
+    #[serde(default)]
     pub sr_tolerance_pp: Option<f64>,
+    #[serde(default)]
     pub payment_method_types: HashMap<String, CommitmentBasedPmtConfig>,
 }
 
@@ -192,6 +201,67 @@ pub async fn load_routings_config(merchant_account_id: i64) -> Option<RoutingsCo
             None
         }
     }
+}
+
+/// Load all ROUTINGS rows from `merchant_config` and return those with autopilot enabled,
+/// as `(merchant_id_string, AutopilotConfig)` pairs ready for the calibration loop.
+pub async fn enrolled_autopilot_merchants(
+) -> Vec<(String, crate::types::service_configuration::AutopilotConfig)> {
+    use crate::generics::Repository;
+    use crate::storage::backend::schema::merchant_config::dsl;
+    use crate::storage::types::MerchantConfig as DBMerchantConfig;
+
+    let app_state = crate::app::get_tenant_app_state().await;
+    let rows = match DBMerchantConfig::find_all(
+        &app_state.db,
+        dsl::config_category
+            .eq(CONFIG_CATEGORY)
+            .and(dsl::config_name.eq(CONFIG_NAME)),
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            crate::logger::warn!(
+                tag = "routings_config",
+                "Failed to load ROUTINGS rows for autopilot enrollment: {:?}",
+                e
+            );
+            return Vec::new();
+        }
+    };
+
+    use crate::storage::backend::schema::merchant_account::dsl as ma_dsl;
+    use crate::storage::types::MerchantAccount as DBMerchantAccount;
+    use diesel::{BoolExpressionMethods, ExpressionMethods};
+
+    let mut result = Vec::new();
+    for db_row in rows {
+        let Some(cfg) = db_row
+            .config_value
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<RoutingsConfig>(v).ok())
+        else {
+            continue;
+        };
+        let Some(ap) = cfg.autopilot.filter(|a| a.enabled) else {
+            continue;
+        };
+        let merchant_id = match DBMerchantAccount::find_optional(
+            &app_state.db,
+            ma_dsl::id.eq(db_row.merchant_account_id),
+        )
+        .await
+        {
+            Ok(Some(ma)) => match ma.merchant_id {
+                Some(mid) => mid,
+                None => continue,
+            },
+            _ => continue,
+        };
+        result.push((merchant_id, ap.to_autopilot_config()));
+    }
+    result
 }
 
 /// Extract the SR V3 input config for a specific payment method type from ROUTINGS.

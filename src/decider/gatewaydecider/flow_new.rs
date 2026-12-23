@@ -795,13 +795,9 @@ pub async fn run_decider_flow(
                     // When the caller sends `volume_commitment = true` and ROUTINGS cutover
                     // is active, that overrides the feature flag. Without cutover the request
                     // override is ignored so rollback behaves identically to before.
-                    #[cfg(feature = "use_routings_config")]
-                    let vc_override = if get_tenant_app_state().await.config.use_routings_config {
-                        volume_commitment_override
-                    } else {
-                        None
-                    };
-                    #[cfg(not(feature = "use_routings_config"))]
+                    #[cfg(feature = "mysql")]
+                    let vc_override = volume_commitment_override;
+                    #[cfg(not(feature = "mysql"))]
                     let vc_override = None;
                     let volume_commitment_on = !hedging_on
                         && functional_preferred_connector.is_none()

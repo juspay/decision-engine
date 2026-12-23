@@ -24,7 +24,6 @@ external_key_manager_mtls = ["external_key_manager", "reqwest/rustls-tls"]
 postgres = []
 mysql = []
 redis_compression = ["dep:zstd"]
-use_routings_config = []
 
 [dependencies]
 gsm = { path = "crates/gsm", features = ["loader", "s3"] }

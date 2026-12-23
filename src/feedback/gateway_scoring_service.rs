@@ -40,8 +40,10 @@ use crate::{
 use fred::types::SetOptions;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(feature = "mysql"))]
+use super::constants::SrV3InputConfig;
 use super::constants::{
-    default_sr_v3_latency_threshold_in_secs, GsmBasedScoringFilterEnabledMerchant, SrV3InputConfig,
+    default_sr_v3_latency_threshold_in_secs, GsmBasedScoringFilterEnabledMerchant,
 };
 use super::utils::get_time_from_txn_created_in_mills;
 use crate::logger;
@@ -301,15 +303,12 @@ pub async fn get_gateway_scoring_type(
         return GatewayScoringType::Penalise;
     }
     let time_difference = get_time_from_txn_created_in_mills(txn_detail.clone());
-    #[cfg(feature = "use_routings_config")]
-    let merchant_sr_v3_input_config = if get_tenant_app_state().await.config.use_routings_config {
+    #[cfg(feature = "mysql")]
+    let merchant_sr_v3_input_config =
         crate::types::routings_config::load_routings_config_by_merchant_id(&merchant_id)
             .await
-            .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc))
-    } else {
-        findByNameFromRedis(SrV3InputConfig(merchant_id).get_key()).await
-    };
-    #[cfg(not(feature = "use_routings_config"))]
+            .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc));
+    #[cfg(not(feature = "mysql"))]
     let merchant_sr_v3_input_config =
         findByNameFromRedis(SrV3InputConfig(merchant_id).get_key()).await;
     let pmt = txn_card_info.instrument.method_code();
@@ -1095,16 +1094,12 @@ pub async fn update_gateway_score(
                     country: txn_detail.country.as_ref().map(|c| c.to_string()),
                     auth_type: txn_card_info.authType.as_ref().map(|a| a.to_string()),
                 };
-                #[cfg(feature = "use_routings_config")]
+                #[cfg(feature = "mysql")]
                 let merchant_sr_v3_input_config =
-                    if get_tenant_app_state().await.config.use_routings_config {
-                        crate::types::routings_config::load_routings_config(mer_acc.id.0)
-                            .await
-                            .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc))
-                    } else {
-                        findByNameFromRedis(SrV3InputConfig(merchant_id.clone()).get_key()).await
-                    };
-                #[cfg(not(feature = "use_routings_config"))]
+                    crate::types::routings_config::load_routings_config(mer_acc.id.0)
+                        .await
+                        .map(|rc| crate::types::routings_config::to_sr_v3_input_config(&rc));
+                #[cfg(not(feature = "mysql"))]
                 let merchant_sr_v3_input_config =
                     findByNameFromRedis(SrV3InputConfig(merchant_id.clone()).get_key()).await;
                 let default_sr_v3_input_config =
