@@ -739,7 +739,9 @@ mod tests {
     #[test]
     fn to_sr_v3_input_config_includes_sub_level_entries() {
         use crate::decider::gatewaydecider::types::SrRoutingDimensions;
-        use crate::decider::gatewaydecider::utils::{get_sr_v3_bucket_size, get_sr_v3_hedging_percent};
+        use crate::decider::gatewaydecider::utils::{
+            get_sr_v3_bucket_size, get_sr_v3_hedging_percent,
+        };
 
         let cfg: RoutingsConfig = serde_json::from_str(
             r#"{
@@ -805,7 +807,8 @@ mod tests {
         let bucket = get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, true);
         assert_eq!(bucket, Some(450));
 
-        let hedge = get_sr_v3_hedging_percent(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, true);
+        let hedge =
+            get_sr_v3_hedging_percent(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, true);
         assert_eq!(hedge, Some(8.0));
 
         // No matching sub-level → falls back to PMT-level entry
@@ -816,7 +819,8 @@ mod tests {
             country: None,
             auth_type: None,
         };
-        let bucket_fallback = get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_empty, true);
+        let bucket_fallback =
+            get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_empty, true);
         assert_eq!(bucket_fallback, Some(300));
     }
 
