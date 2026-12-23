@@ -249,6 +249,16 @@ pub async fn scoring_flow(
                     txn_detail.txnId.clone()
                 );
 
+                #[cfg(feature = "mysql")]
+                let (routings_snapshot, merchant_sr_v3_input_config) = {
+                    let rc =
+                        crate::types::routings_config::load_routings_config(merchant.id.0).await;
+                    let sr_cfg = rc
+                        .as_ref()
+                        .map(crate::types::routings_config::to_sr_v3_input_config);
+                    (rc, sr_cfg)
+                };
+                #[cfg(not(feature = "mysql"))]
                 let merchant_sr_v3_input_config = findByNameFromRedis(
                     C::srV3InputConfig(Utils::get_m_id(merchant.merchantId.clone())).get_key(),
                 )
@@ -314,6 +324,14 @@ pub async fn scoring_flow(
 
                 Utils::set_sr_v3_hedging_percent(decider_flow, hedging_percent);
 
+                #[cfg(feature = "mysql")]
+                let is_explore_and_exploit_enabled = routings_snapshot
+                    .as_ref()
+                    .map(|rc| {
+                        crate::types::routings_config::is_explore_exploit_enabled(rc, &pmt_str)
+                    })
+                    .unwrap_or(false);
+                #[cfg(not(feature = "mysql"))]
                 let is_explore_and_exploit_enabled = is_feature_enabled(
                     C::enableExploreAndExploitOnSrV3(pmt_str).get_key(),
                     Utils::get_m_id(merchant.merchantId.clone()),

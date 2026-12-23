@@ -21,11 +21,13 @@ use crate::app::get_tenant_app_state;
 use crate::config::SrAutoCalibrationConfig;
 use crate::euclid::types::SrDimensionConfig;
 use crate::logger;
+#[cfg(not(feature = "mysql"))]
 use crate::types::merchant_config::types::FeatureConf;
-use crate::types::service_configuration::{
-    find_config_by_name, list_all, upsert_config, Autopilot, AutopilotConfig,
-};
+use crate::types::service_configuration::{find_config_by_name, upsert_config, AutopilotConfig};
+#[cfg(not(feature = "mysql"))]
+use crate::types::service_configuration::{list_all, Autopilot};
 
+#[cfg(not(feature = "mysql"))]
 const AUTOPILOT_CONF_KEY: &str = "autopilot_enabled";
 /// Default recalc cadence. 15 min tracks within-day traffic shifts while each tick still sees a
 /// statistically meaningful volume delta and stays clear of analytics ingestion lag. Override
@@ -246,24 +248,28 @@ async fn run_once(
 }
 
 async fn enrolled_merchants() -> Vec<(String, AutopilotConfig)> {
-    // Skip the whole cycle on a read error: without the rows we can't tell which legacy-flag
-    // merchants have since been turned off by their own row.
-    match list_all::<Autopilot>().await {
-        Ok(rows) => merge_enrollment(rows, merchants_for_flag(AUTOPILOT_CONF_KEY).await),
-        Err(err) => {
-            logger::warn!(
-                tag = "sr_auto_calibration",
-                action = "list_error",
-                "reading autopilot configs failed, skipping this cycle: {:?}",
-                err
-            );
-            Vec::new()
+    #[cfg(feature = "mysql")]
+    {
+        crate::types::routings_config::enrolled_autopilot_merchants().await
+    }
+    #[cfg(not(feature = "mysql"))]
+    {
+        match list_all::<Autopilot>().await {
+            Ok(rows) => merge_enrollment(rows, merchants_for_flag(AUTOPILOT_CONF_KEY).await),
+            Err(err) => {
+                logger::warn!(
+                    tag = "sr_auto_calibration",
+                    action = "list_error",
+                    "reading autopilot configs failed, skipping this cycle: {:?}",
+                    err
+                );
+                Vec::new()
+            }
         }
     }
 }
 
-/// Merchants with an enabled row, plus legacy-flag merchants that have no row yet.
-// shortcut: still reads the legacy `autopilot_enabled` flag; drop it once every merchant has a row.
+#[cfg(not(feature = "mysql"))]
 fn merge_enrollment(
     rows: Vec<(String, AutopilotConfig)>,
     legacy: Vec<String>,
@@ -287,7 +293,7 @@ fn merge_enrollment(
         .collect()
 }
 
-/// Merchant IDs listed in a feature flag's FeatureConf `merchants` array.
+#[cfg(not(feature = "mysql"))]
 async fn merchants_for_flag(key: &str) -> Vec<String> {
     let value = match find_config_by_name(key.to_string()).await {
         Ok(Some(cfg)) => cfg.value,

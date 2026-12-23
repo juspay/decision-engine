@@ -1084,6 +1084,8 @@ pub struct DomainDeciderRequestForApiCallV2 {
     pub elimination_enabled: Option<bool>,
     #[serde(default)]
     pub enable_multi_objective: Option<bool>,
+    #[serde(default)]
+    pub volume_commitment: Option<bool>,
 }
 
 pub fn deserialize_optional_udfs_to_hashmap<'de, D>(
@@ -1225,6 +1227,7 @@ impl From<(&RoutingRequest, Option<Self>)> for DomainDeciderRequestForApiCallV2 
             ranking_algorithm: Some(RankingAlgorithm::SrBasedRouting),
             elimination_enabled: None,
             enable_multi_objective: None,
+            volume_commitment: None,
         }
     }
 }
@@ -1298,6 +1301,7 @@ impl DomainDeciderRequestForApiCallV2 {
             .or(dynamic.ranking_algorithm);
         dynamic.elimination_enabled = request.routing_config.elimination_enabled;
         dynamic.enable_multi_objective = request.routing_config.enable_multi_objective;
+        dynamic.volume_commitment = request.routing_config.volume_commitment;
         Ok(dynamic)
     }
 

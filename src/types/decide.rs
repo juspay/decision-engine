@@ -79,6 +79,7 @@ pub struct DecideRoutingConfig {
     pub decision_arm: Option<DecisionArm>,
     pub elimination_enabled: Option<bool>,
     pub enable_multi_objective: Option<bool>,
+    pub volume_commitment: Option<bool>,
     pub ranking_algorithm: Option<RankingAlgorithm>,
     pub eligible_connectors: Vec<DecideConnector>,
     pub preferred_connectors: Option<Vec<DecideConnector>>,
