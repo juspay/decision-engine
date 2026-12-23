@@ -45,6 +45,8 @@ pub struct SrV3StrategyBlock {
     pub producer_flow_cutover_enabled: Option<bool>,
     pub producer_isolation_enabled: Option<bool>,
     pub payment_method_types: HashMap<String, SrV3PmtConfig>,
+    #[serde(default)]
+    pub routing_dimensions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +56,8 @@ pub struct SrV3PmtConfig {
     pub enabled: bool,
     pub explore_and_exploit_enabled: Option<bool>,
     pub input_config: Option<SrV3InputConfigBlock>,
+    #[serde(default)]
+    pub sub_level_input_config: Option<Vec<SrV3SubLevelConfigEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +67,31 @@ pub struct SrV3InputConfigBlock {
     pub bucket_size: Option<i32>,
     pub hedging_percent: Option<f64>,
     pub volume_threshold: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SrV3SubLevelConfigEntry {
+    #[serde(default)]
+    pub payment_method_type: Option<String>,
+    #[serde(default)]
+    pub card_network: Option<String>,
+    #[serde(default)]
+    pub card_is_in: Option<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    pub latency_threshold: Option<i32>,
+    #[serde(default)]
+    pub bucket_size: Option<i32>,
+    #[serde(default)]
+    pub hedging_percent: Option<f64>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 // ── Cost-Aware Routing ──────────────────────────────────────────────────────
@@ -219,6 +248,16 @@ pub fn is_producer_isolation_enabled(routings: &RoutingsConfig) -> bool {
         .unwrap_or(false)
 }
 
+/// SR routing dimensions configured in ROUTINGS for this merchant.
+pub fn routing_dimensions(routings: &RoutingsConfig) -> Vec<String> {
+    routings
+        .strategies
+        .sr_v3
+        .routing_dimensions
+        .clone()
+        .unwrap_or_default()
+}
+
 /// Extract commitment-based routing config from ROUTINGS.
 pub fn resolve_cbr_config(routings: &RoutingsConfig) -> (Option<f64>, Option<f64>) {
     let cb = &routings.strategies.commitment_based;
@@ -263,9 +302,10 @@ pub fn to_sr_v3_input_config(
         if !pmt_cfg.enabled {
             continue;
         }
+        let pmt_upper = pmt.to_ascii_uppercase();
         if let Some(ref input) = pmt_cfg.input_config {
             sub_levels.push(SrV3SubLevelInputConfig {
-                paymentMethod: Some(pmt.to_ascii_uppercase()),
+                paymentMethod: Some(pmt_upper.clone()),
                 paymentMethodType: None,
                 cardNetwork: None,
                 cardIsIn: None,
@@ -280,6 +320,26 @@ pub fn to_sr_v3_input_config(
                 gatewayExtraScore: None,
                 source: None,
             });
+        }
+        if let Some(ref entries) = pmt_cfg.sub_level_input_config {
+            for entry in entries {
+                sub_levels.push(SrV3SubLevelInputConfig {
+                    paymentMethod: Some(pmt_upper.clone()),
+                    paymentMethodType: entry.payment_method_type.clone(),
+                    cardNetwork: entry.card_network.clone(),
+                    cardIsIn: entry.card_is_in.clone(),
+                    currency: entry.currency.clone(),
+                    country: entry.country.clone(),
+                    authType: entry.auth_type.clone(),
+                    latencyThreshold: entry.latency_threshold.map(|v| v as f64),
+                    bucketSize: entry.bucket_size,
+                    hedgingPercent: entry.hedging_percent,
+                    lowerResetFactor: None,
+                    upperResetFactor: None,
+                    gatewayExtraScore: None,
+                    source: entry.source.clone(),
+                });
+            }
         }
     }
 
@@ -677,6 +737,98 @@ mod tests {
     }
 
     #[test]
+    fn to_sr_v3_input_config_includes_sub_level_entries() {
+        use crate::decider::gatewaydecider::types::SrRoutingDimensions;
+        use crate::decider::gatewaydecider::utils::{get_sr_v3_bucket_size, get_sr_v3_hedging_percent};
+
+        let cfg: RoutingsConfig = serde_json::from_str(
+            r#"{
+                "srBasedRoutingEnabled": true,
+                "strategies": {
+                    "priorityLogic": { "paymentMethodTypes": {} },
+                    "srV3": {
+                        "paymentMethodTypes": {
+                            "CARD": {
+                                "rollout": 100,
+                                "enabled": true,
+                                "inputConfig": { "bucketSize": 300, "hedgingPercent": 15.0 },
+                                "subLevelInputConfig": [
+                                    {
+                                        "cardNetwork": "VISA",
+                                        "currency": "INR",
+                                        "bucketSize": 450,
+                                        "hedgingPercent": 8.0,
+                                        "source": "autopilot"
+                                    },
+                                    {
+                                        "cardNetwork": "MASTERCARD",
+                                        "currency": "INR",
+                                        "bucketSize": 200,
+                                        "hedgingPercent": 12.0,
+                                        "source": "autopilot"
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "costAware": { "paymentMethodTypes": {} },
+                    "commitmentBased": { "paymentMethodTypes": {} }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let sr_cfg = to_sr_v3_input_config(&cfg);
+        let subs = sr_cfg.subLevelInputConfig.as_ref().unwrap();
+        // 1 PMT-level (CARD) + 2 sub-level (VISA/INR, MC/INR)
+        assert_eq!(subs.len(), 3);
+
+        // Sub-level entry has paymentMethod inherited from the PMT key
+        let visa = subs
+            .iter()
+            .find(|s| s.cardNetwork.as_deref() == Some("VISA"))
+            .unwrap();
+        assert_eq!(visa.paymentMethod.as_deref(), Some("CARD"));
+        assert_eq!(visa.currency.as_deref(), Some("INR"));
+        assert_eq!(visa.bucketSize, Some(450));
+        assert_eq!(visa.hedgingPercent, Some(8.0));
+        assert_eq!(visa.source.as_deref(), Some("autopilot"));
+
+        // Scoring picks the more specific match
+        let dims_visa_inr = SrRoutingDimensions {
+            card_network: Some("VISA".to_string()),
+            card_isin: None,
+            currency: Some("INR".to_string()),
+            country: None,
+            auth_type: None,
+        };
+        let bucket = get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, true);
+        assert_eq!(bucket, Some(450));
+
+        let hedge = get_sr_v3_hedging_percent(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, true);
+        assert_eq!(hedge, Some(8.0));
+
+        // No matching sub-level → falls back to PMT-level entry
+        let dims_empty = SrRoutingDimensions {
+            card_network: None,
+            card_isin: None,
+            currency: None,
+            country: None,
+            auth_type: None,
+        };
+        let bucket_fallback = get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_empty, true);
+        assert_eq!(bucket_fallback, Some(300));
+    }
+
+    #[test]
+    fn sub_level_config_absent_parses_ok() {
+        // Existing ROUTINGS JSON without subLevelInputConfig still parses fine
+        let cfg = sample_config();
+        let card = &cfg.strategies.sr_v3.payment_method_types["CARD"];
+        assert!(card.sub_level_input_config.is_none());
+    }
+
+    #[test]
     fn explore_exploit_flags_from_routings() {
         let cfg = sample_config();
         // CARD has exploreAndExploitEnabled: true
@@ -884,6 +1036,168 @@ mod tests {
         .unwrap();
         let de_ap = cfg.autopilot.unwrap().to_autopilot_config();
         assert!(!de_ap.enabled);
+    }
+
+    #[test]
+    fn full_autopilot_routings_flow() {
+        use crate::decider::gatewaydecider::types::SrRoutingDimensions;
+        use crate::decider::gatewaydecider::utils::{
+            get_sr_v3_bucket_size, get_sr_v3_hedging_percent,
+        };
+
+        // Simulates a merchant with:
+        // - SR enabled for CARD, manual config: bucketSize 300, hedging 15%
+        // - Autopilot enabled with tuning params
+        // - routingDimensions: ["card_network", "currency"]
+        // - Autopilot has written sub-level entries for VISA/INR and MASTERCARD/INR
+        let cfg: RoutingsConfig = serde_json::from_str(
+            r#"{
+                "srBasedRoutingEnabled": true,
+                "strategies": {
+                    "priorityLogic": { "paymentMethodTypes": { "CARD": { "rollout": 20 } } },
+                    "srV3": {
+                        "routingDimensions": ["card_network", "currency"],
+                        "paymentMethodTypes": {
+                            "CARD": {
+                                "rollout": 80,
+                                "enabled": true,
+                                "exploreAndExploitEnabled": true,
+                                "inputConfig": {
+                                    "bucketSize": 300,
+                                    "hedgingPercent": 15.0,
+                                    "latencyThreshold": 500
+                                },
+                                "subLevelInputConfig": [
+                                    {
+                                        "cardNetwork": "VISA",
+                                        "currency": "INR",
+                                        "bucketSize": 450,
+                                        "hedgingPercent": 8.0,
+                                        "source": "autopilot"
+                                    },
+                                    {
+                                        "cardNetwork": "MASTERCARD",
+                                        "currency": "INR",
+                                        "bucketSize": 200,
+                                        "hedgingPercent": 12.0,
+                                        "source": "autopilot"
+                                    }
+                                ]
+                            },
+                            "UPI": {
+                                "rollout": 80,
+                                "enabled": true,
+                                "inputConfig": { "bucketSize": 150, "hedgingPercent": 5.0 }
+                            }
+                        }
+                    },
+                    "costAware": { "paymentMethodTypes": {} },
+                    "commitmentBased": { "paymentMethodTypes": {} }
+                },
+                "autopilot": {
+                    "enabled": true,
+                    "minBucketSize": 100,
+                    "maxBucketSize": 2000,
+                    "maxHedgingPercent": 30.0,
+                    "reactionHorizonSecs": 3600,
+                    "lookbackSecs": 3600,
+                    "minVolume": 100
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 1. Autopilot enrollment: reads from ROUTINGS autopilot block
+        let ap = cfg.autopilot.as_ref().unwrap();
+        assert!(ap.enabled);
+        let de_ap = ap.to_autopilot_config();
+        assert!(de_ap.validate().is_ok());
+        assert_eq!(de_ap.min_bucket_size, Some(100));
+        assert_eq!(de_ap.max_bucket_size, Some(2000));
+
+        // 2. Routing dimensions: reads from ROUTINGS
+        let dims = routing_dimensions(&cfg);
+        assert_eq!(dims, vec!["card_network", "currency"]);
+
+        // 3. Convert to SrV3InputConfig for the scoring pipeline
+        let sr_cfg = to_sr_v3_input_config(&cfg);
+        let subs = sr_cfg.subLevelInputConfig.as_ref().unwrap();
+        // CARD PMT-level + 2 autopilot sub-levels + UPI PMT-level = 4
+        assert_eq!(subs.len(), 4);
+
+        // 4. Scoring: CARD/VISA/INR txn → picks autopilot-tuned sub-level (450, 8%)
+        let dims_visa_inr = SrRoutingDimensions {
+            card_network: Some("VISA".to_string()),
+            card_isin: None,
+            currency: Some("INR".to_string()),
+            country: None,
+            auth_type: None,
+        };
+        assert_eq!(
+            get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, true),
+            Some(450)
+        );
+        assert_eq!(
+            get_sr_v3_hedging_percent(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, true),
+            Some(8.0)
+        );
+
+        // 5. Scoring: CARD/MASTERCARD/INR txn → picks other autopilot entry (200, 12%)
+        let dims_mc_inr = SrRoutingDimensions {
+            card_network: Some("MASTERCARD".to_string()),
+            card_isin: None,
+            currency: Some("INR".to_string()),
+            country: None,
+            auth_type: None,
+        };
+        assert_eq!(
+            get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_mc_inr, true),
+            Some(200)
+        );
+        assert_eq!(
+            get_sr_v3_hedging_percent(Some(sr_cfg.clone()), "CARD", "", &dims_mc_inr, true),
+            Some(12.0)
+        );
+
+        // 6. Scoring: CARD with unknown network → falls back to PMT-level (300, 15%)
+        let dims_unknown = SrRoutingDimensions {
+            card_network: Some("AMEX".to_string()),
+            card_isin: None,
+            currency: Some("USD".to_string()),
+            country: None,
+            auth_type: None,
+        };
+        assert_eq!(
+            get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_unknown, true),
+            Some(300)
+        );
+        assert_eq!(
+            get_sr_v3_hedging_percent(Some(sr_cfg.clone()), "CARD", "", &dims_unknown, true),
+            Some(15.0)
+        );
+
+        // 7. Scoring: UPI txn → uses UPI PMT-level config (150, 5%)
+        let dims_empty = SrRoutingDimensions {
+            card_network: None,
+            card_isin: None,
+            currency: None,
+            country: None,
+            auth_type: None,
+        };
+        assert_eq!(
+            get_sr_v3_bucket_size(Some(sr_cfg.clone()), "UPI", "", &dims_empty, true),
+            Some(150)
+        );
+
+        // 8. A/B manual arm: use_autopilot=false skips autopilot-sourced entries
+        assert_eq!(
+            get_sr_v3_bucket_size(Some(sr_cfg.clone()), "CARD", "", &dims_visa_inr, false),
+            Some(300) // falls back to PMT-level (not autopilot)
+        );
+
+        // 9. Explore-exploit flag
+        assert!(is_explore_exploit_enabled(&cfg, "CARD"));
+        assert!(!is_explore_exploit_enabled(&cfg, "UPI"));
     }
 
     #[test]
