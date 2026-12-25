@@ -1,25 +1,28 @@
-# Default values for decision-engine
 replicaCount: 1
 
+# Must exceed server.shutdown_drain_delay (5s) + server.shutdown_timeout (20s) + 5s feedback drain.
+terminationGracePeriodSeconds: 35
+
+# When enabled, the HPA owns the replica count and replicaCount is ignored.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 80
+
 image:
-  # Updated to include the registry URL
   repository: ghcr.io/juspay/decision-engine/postgres
   pullPolicy: Always
-  version: "v1.4"
+  # Also the git tag the Jobs and dashboard fetch, so it must be a released tag
+  version: "nightly-2026.12.09"
 
-# Configure these if your images are in a private registry
-imagePullSecrets:
-  # - name: regcred
+imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
 serviceAccount:
-  # Specifies whether a service account should be created
   create: true
-  # Annotations to add to the service account
   annotations: {}
-  # The name of the service account to use.
-  # If not set and create is true, a name is generated using the fullname template
   name: ""
 
 podAnnotations: {}
@@ -28,20 +31,35 @@ podSecurityContext: {}
   # fsGroup: 2000
 
 initContainers:
-  # Set to false to disable all init containers
   enabled: true
   busybox:
     repository: public.ecr.aws/docker/library/busybox
-    tag: "1.28"
+    tag: "1.37"
     pullPolicy: IfNotPresent
+  # The busybox wait containers only open TCP connections, so they run as nobody.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault
 
-securityContext: {}
-  # capabilities:
-  #   drop:
-  #   - ALL
-  # readOnlyRootFilesystem: true
-  # runAsNonRoot: true
-  # runAsUser: 1000
+# Applied to the decision-engine and groovy-runner containers, merged with each
+# component's own `securityContext` (which pins its UID). The kubelet refuses to
+# start either container as root. readOnlyRootFilesystem additionally needs an
+# emptyDir at /tmp (report uploads stream there).
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
 
 service:
   type: ClusterIP
@@ -49,10 +67,6 @@ service:
     - name: http
       port: 80
       targetPort: 8080
-      protocol: TCP
-    - name: metrics
-      port: 9090
-      targetPort: 9090
       protocol: TCP
 
 ingress:
@@ -71,13 +85,11 @@ ingress:
   #    hosts:
   #      - chart-example.local
 
-resources: {}
-  # limits:
-  #   cpu: 100m
-  #   memory: 128Mi
-  # requests:
-  #   cpu: 100m
-  #   memory: 128Mi
+# Requests are needed by the HPA to compute CPU/memory utilization. Limits are left to each environment.
+resources:
+  requests:
+    cpu: 400m
+    memory: 400Mi
 
 nodeSelector: {}
 
@@ -85,42 +97,49 @@ tolerations: []
 
 affinity: {}
 
-# Decision Engine configurations
+source:
+  repoUrl: https://github.com/juspay/decision-engine
+
 decisionEngine:
-  # Set to false to use PostgreSQL instead of MySQL
+  # Matches the image's USER; pinned here so older images that predate it also run unprivileged.
+  securityContext:
+    runAsUser: 10001
+    runAsGroup: 10001
   useMySQL: false
-  # Set to true to enable PostgreSQL support
   usePostgreSQL: true
-  # Set to true to enable Redis support
   useRedis: true
-  # Configuration for logging
   logging:
-    level: "DEBUG"
+    level: "INFO"
     format: "default"
-  # API server configurations
+  telemetry:
+    metricsEnabled: false
+    ignoreErrors: true
+    otelExporterOtlpEndpoint: "http://otel-collector:4317"
+    otelExporterOtlpTimeout: 10000
   server:
     host: "0.0.0.0"
     port: 8080
-  # Metrics server configurations
-  metrics:
-    host: "0.0.0.0"
-    port: 9090
-  # Rate limiting
+    # Boot fails on the shipped placeholder admin and JWT secrets unless this is true
+    allowPlaceholderSecrets: false
   rateLimit:
     requestCount: 1
     duration: 60
-  # Cache settings
   cache:
     tti: 7200
     maxCapacity: 5000
-  # Secrets management
   secrets:
     openRouterPrivateKey: ""
+    adminSecret: ""
+    jwtSecret: ""
+    existingSecret: ""
     secretsManager: "no_encryption"
     awsKms:
       keyId: "us-west-2"
       region: "abc"
-  # API client settings
+  hyperswitchService:
+    apiKey: ""
+    baseUrl: ""
+    tenantId: ""
   apiClient:
     clientIdleTimeout: 90
     poolMaxIdlePerHost: 10
@@ -135,6 +154,10 @@ analytics:
     brokers: "kafka:19092"
     apiTopic: "decision-engine.analytics.api.v1"
     domainTopic: "decision-engine.analytics.domain.v1"
+    topics:
+      create: false
+      partitions: 4
+      replicationFactor: 1
   clickhouse:
     host: "clickhouse"
     httpPort: 8123
@@ -151,10 +174,56 @@ analytics:
         repository: "clickhouse/clickhouse-server"
         tag: "26.1"
         pullPolicy: "IfNotPresent"
+      securityContext:
+        runAsUser: 101
+        runAsGroup: 101
 
-# MySQL configuration (used when decisionEngine.useMySQL is true)
+kafka:
+  enabled: false
+  image:
+    repository: apache/kafka
+    tag: "3.8.1"
+    pullPolicy: IfNotPresent
+  port: 9092
+  heapOpts: "-Xms512m -Xmx512m"
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+  resources: {}
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+  podSecurityContext:
+    fsGroup: 1000
+  nodeSelector: {}
+
+clickhouse:
+  enabled: false
+  image:
+    repository: clickhouse/clickhouse-server
+    tag: "26.1"
+    pullPolicy: IfNotPresent
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+  resources: {}
+  securityContext:
+    runAsUser: 101
+    runAsGroup: 101
+  podSecurityContext:
+    fsGroup: 101
+  nodeSelector: {}
+
 mysql:
   enabled: false
+  hostname: ""
+  port: 3306
+  image:
+    repository: bitnamilegacy/mysql
+    tag: 8.0.35-debian-11-r3
+  # The server logs in with auth.rootPassword, so a non-root username needs its password there too
   auth:
     rootPassword: "root"
     database: "jdb"
@@ -163,9 +232,14 @@ mysql:
       enabled: true
       size: 8Gi
 
-# PostgreSQL configuration (used when decisionEngine.usePostgreSQL is true)
 postgresql:
   enabled: true
+  hostname: ""
+  port: 5432
+  schema: ""
+  image:
+    repository: bitnamilegacy/postgresql
+    tag: 16.1.0-debian-11-r18
   auth:
     username: "db_user"
     password: "db_pass"
@@ -175,9 +249,13 @@ postgresql:
       enabled: true
       size: 8Gi
 
-# Redis configuration
 redis:
   enabled: true
+  hostname: ""
+  port: 6379
+  image:
+    repository: bitnamilegacy/redis
+    tag: 7.2.3-debian-11-r2
   auth:
     enabled: false
   master:
@@ -190,16 +268,35 @@ redis:
       enabled: true
       size: 8Gi
 
-# Groovy Runner configuration
 groovyRunner:
-  enabled: true
+  enabled: false
+  # The image's `groovy` user, which owns /home/groovy. The root filesystem is
+  # read-only; /tmp is an emptyDir.
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    readOnlyRootFilesystem: true
+  # Restricts the runner to traffic from the decision-engine pods and closes
+  # egress. Needs a CNI that enforces NetworkPolicy. If a service-mesh sidecar
+  # is injected into the runner, open its control-plane traffic in extraEgress.
+  networkPolicy:
+    enabled: true
+    extraIngress: []
+    extraEgress: []
+  # The runner evaluates scripts only for callers presenting this token, which
+  # the decision-engine pods send. With no existingSecret, the chart creates a
+  # Secret with a random token and keeps it across upgrades.
+  auth:
+    existingSecret: ""
+    existingSecretKey: "token"
   image:
     repository: "ghcr.io/juspay/decision-engine/groovy-runner"
-    version: "v1.4"
+    version: "nightly-2026.12.09"
     pullPolicy: "Always"
   service:
     port: 8085
   resources: {}
+  nodeSelector: {}
   healthcheck:
     enabled: true
     path: "/health"
@@ -211,43 +308,100 @@ groovyRunner:
     labels:
       component: groovy-runner
 
-# Database Migration Job
+dashboard:
+  enabled: true
+  replicaCount: 1
+  assets:
+    image:
+      repository: public.ecr.aws/docker/library/alpine
+      tag: "3.20"
+      pullPolicy: IfNotPresent
+    refs: tags
+    sourceRef: ""
+    sourceUrl: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+  nginx:
+    repository: nginxinc/nginx-unprivileged
+    tag: alpine
+    pullPolicy: IfNotPresent
+    securityContext:
+      runAsUser: 101
+      runAsGroup: 101
+  service:
+    type: ClusterIP
+    port: 80
+  containerPort: 8080
+  # -- Must match website/vite.config.ts
+  basePath: /decision-engine/
+  # -- Must match website/src/lib/api.ts
+  apiBasePath: /decision-engine/api
+  proxyReadTimeout: 60s
+  ingress:
+    enabled: true
+  resources: {}
+  nodeSelector: {}
+  metadata:
+    labels:
+      component: dashboard
+
 dbMigration:
   enabled: true
-  # PostgreSQL migrations
+  refs: tags
+  version: ""
   postgresql:
     enabled: true
+    securityContext:
+      runAsUser: 0
+      runAsGroup: 0
+      runAsNonRoot: false
+      capabilities:
+        drop:
+          - ALL
+        add:
+          - CHOWN
+          - DAC_OVERRIDE
+          - FOWNER
+          - SETUID
+          - SETGID
     image:
-      repository: "postgres"
-      tag: "latest"
+      registry: docker.io
+      repository: debian:trixie-slim
       pullPolicy: "IfNotPresent"
     migrations:
-      path: "/app/migrations_pg"
-  # MySQL migrations (not used with PostgreSQL)
+      path: "migrations_pg"
+    dieselInstaller: https://github.com/diesel-rs/diesel/releases/download/v2.4.1/diesel_cli-installer.sh
   mysql:
     enabled: false
+    # Ships the mysql client and curl, so nothing is installed at runtime.
     image:
+      repository: mysql
+      tag: "8.4"
       pullPolicy: IfNotPresent
+    # The image's `mysql` user.
+    securityContext:
+      runAsUser: 999
+      runAsGroup: 999
     scriptUrls:
       - https://raw.githubusercontent.com/juspay/decision-engine/431b1b2/migrations/00000000000000_diesel_initial_setup/up.sql
       - https://raw.githubusercontent.com/juspay/decision-engine/431b1b2/migrations/2025-04-23-103603_add_routing_algorithm_mapper_table/up.sql
       - https://raw.githubusercontent.com/juspay/decision-engine/431b1b2/migrations/2025-05-09-112540_add_metadata_to_routing_algorithm/up.sql
 
-# Routing Config Job
 routingConfig:
   enabled: false
   image:
-    repository: "python"
-    tag: "3.10-slim"
-    pullPolicy: "IfNotPresent"
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
   command: ["bash", "run_setup.sh"]
   configVolume:
-    enabled: true
-    # Path to mount routing config files
-    mountPath: "/app"
+    enabled: false
+    mountPath: /app
 
-# Additional environment variables to inject into the main container (map format for proper merging)
-# Supports both simple values and valueFrom references for secrets/configmaps
 extraEnvVars: {}
   # Simple value example:
   # MY_VAR: "my-value"
@@ -256,31 +410,21 @@ extraEnvVars: {}
   #   valueFrom:
   #     secretKeyRef:
   #       name: decision-engine-secrets
-  #       key: LOCKER__PG_DATABASE__PG_PASSWORD
-  # ConfigMap reference example:
-  # APP_CONFIG:
-  #   valueFrom:
-  #     configMapKeyRef:
-  #       name: app-config
-  #       key: config.json
+  #       key: DECISION_ENGINE__PG_DATABASE__PG_PASSWORD
 
-# Istio configuration (optional)
 istio:
   enabled: false
   virtualService:
     enabled: false
     hosts: []
     gateways: []
-    # HTTP routing rules - route destination will be automatically set to control center service
     http: []
     # Example configuration:
     # http:
-    #   - name: "control-center-routes"
+    #   - name: "decision-engine-routes"
     #     match:
     #       - uri:
     #           prefix: /
-    #     rewrite:
-    #       uri: "/dashboard"
     #     weight: 100
     #     timeout: 30s
     #     retries:

@@ -1,9 +1,5 @@
 use crate::decider::gatewaydecider::types::*;
 
-// use eulerhs::prelude::*;
-// use crate::decider::storage::utils::gatewaydecider::types::*;
-// use gatewaydecider::types::*;
-// use juspay::extra::secret::make_secret;
 use crate::decider::gatewaydecider::utils::{get_mgas, is_emandate_enabled, set_mgas};
 use crate::types::merchant as ETM;
 use crate::types::merchant::id::MerchantId;
@@ -88,16 +84,6 @@ fn filter_morpheus(
     mgas.into_iter()
         .filter(|mga| mga.gateway != "MORPHEUS")
         .collect()
-}
-
-pub fn is_only_one_paylater(
-    mgas: &Vec<ETM::merchant_gateway_account::MerchantGatewayAccount>,
-) -> bool {
-    match mgas.as_slice() {
-        [] => false,
-        [mga] => mga.gateway == "PAYLATER",
-        _ => false,
-    }
 }
 
 pub fn is_tpv_only_gateway(mga: &ETM::merchant_gateway_account::MerchantGatewayAccount) -> bool {

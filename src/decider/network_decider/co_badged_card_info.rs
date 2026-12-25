@@ -91,19 +91,6 @@ impl CoBadgedCardInfoList {
         Ok(has_same_issuer)
     }
 
-    pub fn is_local_transaction(
-        &self,
-        acquirer_country: &types::CountryAlpha2,
-    ) -> CustomResult<bool, error::ApiError> {
-        logger::debug!("Validating if the transaction is local or international");
-
-        let global_card = self.get_global_network_card()?;
-
-        let issuer_country = global_card.get_country_code()?;
-
-        Ok(*acquirer_country == issuer_country)
-    }
-
     pub fn extract_networks(&self) -> Vec<gatewaydecider::types::NETWORK> {
         self.0
             .iter()

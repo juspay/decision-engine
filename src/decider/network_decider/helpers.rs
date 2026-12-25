@@ -46,23 +46,13 @@ impl types::DebitRoutingConfig {
 }
 
 pub fn return_debit_routing_application_error() -> gateway_decider_types::ErrorResponse {
-    gateway_decider_types::ErrorResponse {
-        status: "Invalid Request".to_string(),
-        error_code: "invalid_request_error".to_string(),
-        error_message: "Can't find the co-badged card network".to_string(),
-        priority_logic_tag: None,
-        routing_approach: None,
-        filter_wise_gateways: None,
-        error_info: gateway_decider_types::UnifiedError {
-            code: "CO_BADGED_NETWORK_NOT_FOUND".to_string(),
-            user_message: "Co-badged card network not found to process the transaction request."
-                .to_string(),
-            developer_message:
-                "Co-badged card network not found to process the transaction request.".to_string(),
-        },
-        priority_logic_output: None,
-        is_dynamic_mga_enabled: false,
-    }
+    let message = "Co-badged card network not found to process the transaction request.";
+    gateway_decider_types::ErrorResponse::new(
+        "Invalid Request",
+        "invalid_request_error",
+        "Can't find the co-badged card network",
+        gateway_decider_types::UnifiedError::new("CO_BADGED_NETWORK_NOT_FOUND", message, message),
+    )
 }
 
 impl types::CoBadgedCardRequest {

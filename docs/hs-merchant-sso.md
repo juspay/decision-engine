@@ -208,8 +208,6 @@ A `token_type` claim distinguishes redirect sessions from normal login sessions.
 | `standard` | `/auth/login`, `/auth/signup` | Normal user session |
 | `hs_redirect` | `/auth/admin/merchant-token/exchange` | HS-originated merchant session |
 
-Tokens issued before this claim existed default to `standard`.
-
 **Lifetime:** `hs_redirect` tokens are **short-lived** — `user_auth.hs_redirect_jwt_expiry_seconds`,
 default 20 min — decoupled from the global `jwt_expiry_seconds` (24 h). HS can re-mint on demand,
 so the redirect session does not need a long life, and a short life caps the blast radius of any

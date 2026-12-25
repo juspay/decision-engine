@@ -1,10 +1,8 @@
 // Automatically converted from Haskell to Rust
 // Generated on 2025-03-23 10:19:40
 
-// Converted imports
-// use eulerhs::prelude::*;
-// use utils::config::service_configuration as SC;
 use crate::redis::types as SC;
+use crate::types::service_configuration::MerchantConfig;
 use serde::{Deserialize, Serialize};
 
 // Converted data types
@@ -98,7 +96,7 @@ pub struct SrV3InputConfig(pub String);
 
 impl SC::ServiceConfigKey for SrV3InputConfig {
     fn get_key(&self) -> String {
-        format!("SR_V3_INPUT_CONFIG_{}", self.0)
+        crate::types::service_configuration::SrV3Input::name(&self.0)
     }
 }
 
@@ -314,6 +312,9 @@ impl SC::ServiceConfigKey for GsmBasedScoringFilterEnabledMerchant {
     }
 }
 
+/// Feature flag: when on for a merchant, its latency thresholds affect scoring.
+pub const LATENCY_THRESHOLD_SCORING_FEATURE_FLAG: &str = "latency_threshold_scoring_enabled";
+
 // Original Haskell function: kvRedis
 pub fn kvRedis() -> String {
     "kv_redis".into()
@@ -379,10 +380,6 @@ pub const GATEWAY_SCORING_DATA: &str = "gateway_scoring_data_";
 // Original Haskell function: defaultMerchantArrMaxLength
 pub fn defaultMerchantArrMaxLength() -> i32 {
     40
-}
-
-pub fn default_update_gateway_score_lock_flag_ttl() -> i32 {
-    300
 }
 
 pub fn default_sr_v3_latency_threshold_in_secs() -> f64 {

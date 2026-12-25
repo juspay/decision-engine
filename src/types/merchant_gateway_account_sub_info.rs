@@ -1,27 +1,10 @@
-use crate::error::ApiError;
-// use db::eulermeshimpl::mesh_config;
-// use db::mesh::internal;
-// use control::category::compose;
-// use data::int::Int64;
-// use data::text::Text;
 use crate::app::get_tenant_app_state;
+use crate::error::ApiError;
+use crate::generics::Repository;
 use crate::storage::types::MerchantGatewayAccountSubInfo as DBMerchantGatewayAccountSubInfo;
 // use types::utils::dbconfig::get_euler_db_conf;
+use crate::storage::backend::schema::merchant_gateway_account_sub_info::dsl;
 use crate::types::merchant::merchant_gateway_account::{to_merchant_gw_acc_id, MerchantGwAccId};
-// use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, lift_either, lift_pure, mandated, parse_field, project};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
-// use ghc::generics::Generic;
-// use ghc::typelits::KnownSymbol;
-// use named::Named;
-// use prelude::hiding::id;
-// use sequelize::{Clause, Term};
-// use test::quickcheck::Arbitrary;
-#[cfg(feature = "mysql")]
-use crate::storage::schema::merchant_gateway_account_sub_info::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::merchant_gateway_account_sub_info::dsl;
-use diesel::associations::HasTable;
 use diesel::*;
 use serde::{Deserialize, Serialize};
 
@@ -95,11 +78,7 @@ pub async fn find_all_mgasi_by_maga_ids_db(
     let mga_id_values: Vec<i64> = mga_ids.iter().map(|id| id.merchantGwAccId).collect();
     let app_state = get_tenant_app_state().await;
     // Use Diesel's query builder to find all matching records
-    crate::generics::generic_find_all::<
-        <DBMerchantGatewayAccountSubInfo as HasTable>::Table,
-        _,
-        DBMerchantGatewayAccountSubInfo,
-    >(
+    DBMerchantGatewayAccountSubInfo::find_all(
         &app_state.db,
         dsl::merchant_gateway_account_id.eq_any(mga_id_values),
     )
@@ -120,24 +99,3 @@ pub async fn find_all_mgasi_by_maga_ids(
 }
 
 // #TOD Implement db calls
-
-// pub async fn find_all_mgasi_by_maga_ids_db(
-//     mga_ids: &[MerchantGwAccId],
-// ) -> Result<Vec<DB::MerchantGatewayAccountSubInfo>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::MerchantGatewayAccountSubInfoT>().await?;
-//     let mga_ids = mga_ids.iter().map(|id| id.merchant_gw_acc_id).collect::<Vec<_>>();
-//     find_all_rows(db_conf, mesh_config(), vec![Clause::Is(DB::merchant_gateway_account_id(), Term::In(mga_ids))]).await
-// }
-
-// pub async fn find_all_mgasi_by_maga_ids(
-//     mga_ids: &[MerchantGwAccId],
-// ) -> Result<Vec<MerchantGatewayAccountSubInfo>, MeshError> {
-//     let res = find_all_mgasi_by_maga_ids_db(mga_ids).await?;
-//     to_domain_all(
-//         res,
-//         parse_merchant_gateway_account_sub_info,
-//         "findAllMgasiByMagaIds",
-//         "parseMerchantGatewayAccountSubInfo",
-//     )
-//     .await
-// }

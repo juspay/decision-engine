@@ -167,6 +167,20 @@ impl AnalyticsRange {
     }
 }
 
+/// How a response names the window it covers: `custom` for an explicit start and end, otherwise
+/// the preset range (`15m`, `1h`, `12h`, `1d`, `1w`).
+pub fn range_label(start_ms: Option<i64>, end_ms: Option<i64>, range: &AnalyticsRange) -> String {
+    let label = match range {
+        _ if start_ms.is_some() && end_ms.is_some() => "custom",
+        AnalyticsRange::M15 => "15m",
+        AnalyticsRange::H1 => "1h",
+        AnalyticsRange::H12 => "12h",
+        AnalyticsRange::D1 => "1d",
+        AnalyticsRange::W1 => "1w",
+    };
+    label.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyticsKpi {
     pub label: String,
@@ -453,10 +467,12 @@ impl PaymentAuditScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaymentAuditRoutingKind {
+    /// Multi Objective: `/decide` and `/routing/hybrid`, the endpoint it replaces.
     MultiObjective,
+    /// `/decide-gateway` without debit routing.
+    AuthRate,
     RuleBased,
     DebitRouting,
-    Hybrid,
 }
 
 impl PaymentAuditRoutingKind {
@@ -465,10 +481,11 @@ impl PaymentAuditRoutingKind {
             .map(|value| value.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("multi_objective") => Some(Self::MultiObjective),
+            // `hybrid` named the view before `/decide` joined it.
+            Some("multi_objective" | "hybrid") => Some(Self::MultiObjective),
+            Some("auth_rate") => Some(Self::AuthRate),
             Some("rule_based") => Some(Self::RuleBased),
             Some("debit_routing") => Some(Self::DebitRouting),
-            Some("hybrid") => Some(Self::Hybrid),
             _ => None,
         }
     }
@@ -476,9 +493,9 @@ impl PaymentAuditRoutingKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MultiObjective => "multi_objective",
+            Self::AuthRate => "auth_rate",
             Self::RuleBased => "rule_based",
             Self::DebitRouting => "debit_routing",
-            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -543,6 +560,9 @@ impl PaymentAuditOutcome {
 /// updates, rule evaluations) stay in its summary.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PaymentAuditPaymentFilters {
+    /// Only payments whose latest routing decision differs from a reported update connector.
+    #[serde(default)]
+    pub connector_mismatch: bool,
     /// Payments with any of these outcomes; empty means unfiltered.
     pub outcome: Vec<PaymentAuditOutcome>,
     /// Each attribute matches a payment carrying any of its values; empty means unfiltered.
@@ -553,6 +573,116 @@ pub struct PaymentAuditPaymentFilters {
     pub auth_type: Vec<String>,
     pub min_amount: Option<f64>,
     pub max_amount: Option<f64>,
+    /// Routing keys and metadata keys, each matching a payment whose requests carried its value;
+    /// a payment must match all of them.
+    #[serde(default)]
+    pub fields: Vec<PaymentFieldFilter>,
+}
+
+/// A payment field the audit list narrows by, as it was sent on any routing request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentFieldFilter {
+    pub field: PaymentField,
+    /// The value, plus its configured routing name where requests carry one (an ISO country
+    /// code's country name). Matched ignoring case.
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum PaymentField {
+    /// A configured routing key, such as `card_bin` or `billing_country`.
+    RoutingKey(String),
+    /// A key of the request's metadata, sent as `metadata.<key>`.
+    Metadata(String),
+}
+
+impl PaymentFieldFilter {
+    const METADATA_PREFIX: &'static str = "metadata.";
+
+    /// The `payment_fields` param: a JSON object of field names to values, such as
+    /// `{"card_bin":"424242","metadata.segment":"premium"}`. A field is a routing key the
+    /// configuration defines (other than a numeric one: amounts filter by `min_amount` /
+    /// `max_amount`) or `metadata.<key>`.
+    pub fn parse_all(
+        raw: Option<&str>,
+        keys: &std::collections::BTreeMap<String, crate::euclid::types::KeyConfig>,
+    ) -> Result<Vec<Self>, &'static str> {
+        let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)
+            .map_err(|_| "payment_fields must be a JSON object of field names to values")?;
+        fields
+            .into_iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    serde_json::Value::String(text) => text.trim().to_string(),
+                    serde_json::Value::Number(number) => number.to_string(),
+                    _ => return Err("payment_fields values must be text"),
+                };
+                if value.is_empty() {
+                    return Err("payment_fields values must not be empty");
+                }
+                Self::parse(&name, value, keys)
+            })
+            .collect()
+    }
+
+    fn parse(
+        name: &str,
+        value: String,
+        keys: &std::collections::BTreeMap<String, crate::euclid::types::KeyConfig>,
+    ) -> Result<Self, &'static str> {
+        use crate::euclid::types::KeyDataType;
+
+        if let Some(key) = name.strip_prefix(Self::METADATA_PREFIX) {
+            let valid = !key.is_empty()
+                && key.len() <= 64
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if !valid {
+                return Err(
+                    "payment_fields metadata keys must be letters, digits, '_', '-' or '.'",
+                );
+            }
+            return Ok(Self {
+                field: PaymentField::Metadata(key.to_string()),
+                values: vec![value],
+            });
+        }
+        match keys.get(name).map(|config| &config.data_type) {
+            None | Some(KeyDataType::Udf) => {
+                Err("payment_fields names a field that is not a routing key or metadata.<key>")
+            }
+            Some(KeyDataType::Integer) => {
+                Err("payment_fields cannot filter numeric fields; use min_amount and max_amount")
+            }
+            // No payment carries a list key, so a filter on one would always be empty.
+            Some(KeyDataType::StrValueArray) => Err(
+                "payment_fields cannot filter list fields; filter the single-value field instead",
+            ),
+            Some(_) => {
+                let country_name = matches!(
+                    name,
+                    "billing_country" | "business_country" | "issuer_country"
+                )
+                .then(|| {
+                    crate::types::country::routing_names::routing_country_name(
+                        &value.to_ascii_uppercase(),
+                    )
+                })
+                .flatten();
+                let mut values = vec![value];
+                values.extend(country_name.map(str::to_string));
+                Ok(Self {
+                    field: PaymentField::RoutingKey(name.to_string()),
+                    values,
+                })
+            }
+        }
+    }
 }
 
 impl PaymentAuditPaymentFilters {
@@ -565,17 +695,6 @@ impl PaymentAuditPaymentFilters {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .collect()
-    }
-
-    /// Whether any filter reads a payment attribute the pre-aggregated summaries don't carry.
-    pub fn reads_payment_attributes(&self) -> bool {
-        !self.currency.is_empty()
-            || !self.payment_method.is_empty()
-            || !self.payment_method_type.is_empty()
-            || !self.card_network.is_empty()
-            || !self.auth_type.is_empty()
-            || self.min_amount.is_some()
-            || self.max_amount.is_some()
     }
 }
 
@@ -761,7 +880,7 @@ pub struct PaymentAuditFilterOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentAuditExperiment {
     pub experiment_id: String,
-    /// `control` or `variant`.
+    /// `control`, or the id of the variant (`variant` for single-variant experiments).
     pub arm: String,
     /// The endpoint that routed it under the experiment: `hybrid_routing`, `decide_gateway` or
     /// `evaluate`.
@@ -815,8 +934,33 @@ pub enum ExperimentVerdict {
     VariantWins,
     /// Variant is statistically significantly worse than control.
     VariantLoses,
-    /// Variant auth rate dropped beyond the guardrail threshold — merchant should pause.
+    /// Completed-payment auth rate dropped beyond the query's guardrail threshold, even if the
+    /// significance sample target has not been reached. Reporting a breach here warns earlier
+    /// than the live stop, which waits for a tenth of the target to resolve.
     GuardrailBreached,
+}
+
+/// One variant's results and how it compares with control.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExperimentVariantComparison {
+    /// The variant's id and metrics (`metrics.arm` is the id).
+    pub metrics: ExperimentArmMetrics,
+    /// Auth rate delta in percentage points (variant - control); 0 until both arms have a
+    /// resolved payment. Context metric — the verdict comes from the EV z-test.
+    pub delta_pp: f64,
+    /// Two-tailed p-value of the EV z-test against control on the per-transaction value
+    /// distribution. For auth-only comparisons (saved ≡ 0 on both arms) this is exactly the
+    /// (unpooled) two-proportion auth z-test. Compared with `significance_level`, not 0.05.
+    pub p_value: Option<f64>,
+    /// Confidence interval on the tested delta at `1 − significance_level`. Units match what the
+    /// UI displays: bps of EV delta for cost experiments, auth percentage points for auth-only
+    /// ones.
+    pub confidence_interval: Option<(f64, f64)>,
+    pub verdict: ExperimentVerdict,
+    /// EV delta in bps of ticket (variant − control), valued at `evaluation_margin`. The verdict
+    /// metric when at least one arm of the experiment ran multi-objective; `None` for auth-only
+    /// experiments, which are judged on the auth z-test instead.
+    pub net_delta_bps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,26 +968,30 @@ pub struct ExperimentResultsResponse {
     pub experiment_id: String,
     pub merchant_id: String,
     pub control: ExperimentArmMetrics,
+    /// Every variant compared with control, in the experiment's order.
+    pub variants: Vec<ExperimentVariantComparison>,
+    /// Per-comparison significance level: 0.05 divided by the number of variants compared
+    /// (Bonferroni) — every requested variant and every variant that recorded payments — so the
+    /// chance of any false "wins"/"loses" across all variants stays at 5%.
+    pub significance_level: f64,
+    /// The first variant's metrics. Kept for single-variant clients; read `variants`.
     pub variant: ExperimentArmMetrics,
-    /// Auth rate delta in percentage points (variant - control). Context metric — the verdict
-    /// comes from the EV z-test.
+    /// The first variant's `delta_pp`. Kept for single-variant clients; read `variants`.
     pub delta_pp: f64,
-    /// Two-tailed p-value of the EV z-test on the per-transaction value distribution. For
-    /// auth-only experiments (saved ≡ 0 on both arms) this is exactly the (unpooled)
-    /// two-proportion auth z-test.
+    /// The first variant's `p_value`. Kept for single-variant clients; read `variants`.
     pub p_value: Option<f64>,
-    /// 95% CI on the tested delta. Units match what the UI displays: bps of EV delta for cost
-    /// experiments, auth percentage points for auth-only experiments.
+    /// The first variant's `confidence_interval`. Kept for single-variant clients; read
+    /// `variants`.
     pub confidence_interval: Option<(f64, f64)>,
+    /// The first variant's `verdict`. Kept for single-variant clients; read `variants`.
     pub verdict: ExperimentVerdict,
-    /// Min sample size from experiment config; used to show progress.
+    /// Min sample size from experiment config; used to show progress. Each comparison needs this
+    /// many resolved payments across control and that variant.
     pub min_sample_size: u32,
-    /// EV delta in bps of ticket (variant − control), valued at `evaluation_margin`. The verdict
-    /// metric when at least one arm ran multi-objective; `None` for auth-only experiments
-    /// (no cost data on either arm), which are judged on the auth z-test instead.
+    /// The first variant's `net_delta_bps`. Kept for single-variant clients; read `variants`.
     pub net_delta_bps: Option<f64>,
     /// The common business margin (fraction of ticket, net of baseline processing fees) used to
-    /// value both arms' EV.
+    /// value every arm's EV.
     pub evaluation_margin: f64,
 }
 
@@ -860,6 +1008,10 @@ pub struct ExperimentResultsQuery {
     /// Restricts results to one endpoint. An experiment applies different layers per endpoint,
     /// so arms are only comparable within one. `None` reads every endpoint together.
     pub endpoint: Option<crate::euclid::types::ExperimentEndpoint>,
+    /// The variants to report, in order. Every one of them, and every variant that recorded
+    /// payments, counts toward the Bonferroni correction, including those with nothing recorded
+    /// yet. Empty reports the variants named by the recorded payments.
+    pub variant_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -903,7 +1055,7 @@ pub const MAX_ROUTING_EVENTS_LIMIT: usize = 200;
 
 /// `event_stage` marker written on the domain-event rows the SR auto-calibrator emits,
 /// and the filter the routing-events detector reads them back by. Single source of truth
-/// shared by the emit path (`record_autopilot_calibration`) and the query path.
+/// shared by the emit path (`DomainAnalyticsEvent::autopilot_calibration`) and the query path.
 pub const AUTOPILOT_CALIBRATION_STAGE: &str = "autopilot_calibration";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1100,6 +1252,24 @@ mod tests {
     };
 
     #[test]
+    fn a_window_is_labelled_custom_or_by_its_preset() {
+        use super::{range_label, AnalyticsRange};
+        for (range, label) in [
+            (AnalyticsRange::M15, "15m"),
+            (AnalyticsRange::H1, "1h"),
+            (AnalyticsRange::H12, "12h"),
+            (AnalyticsRange::D1, "1d"),
+            (AnalyticsRange::W1, "1w"),
+        ] {
+            assert_eq!(range_label(None, None, &range), label);
+            // Only one end given is still the preset.
+            assert_eq!(range_label(Some(1), None, &range), label);
+            assert_eq!(range_label(None, Some(2), &range), label);
+            assert_eq!(range_label(Some(1), Some(2), &range), "custom");
+        }
+    }
+
+    #[test]
     fn normalise_page_defaults_and_bounds() {
         assert_eq!(normalise_page(None), MIN_ANALYTICS_PAGE);
         assert_eq!(normalise_page(Some(0)), MIN_ANALYTICS_PAGE);
@@ -1185,12 +1355,99 @@ mod payment_audit_filter_tests {
         );
     }
 
+    fn routing_keys() -> std::collections::BTreeMap<String, crate::euclid::types::KeyConfig> {
+        serde_json::from_value(serde_json::json!({
+            "card_bin": {"type": "str_value"},
+            "card_bins": {"type": "str_value_array"},
+            "billing_country": {"type": "enum", "values": "India, UnitedStatesOfAmerica"},
+            "amount": {"type": "integer"},
+            "metadata": {"type": "udf"},
+        }))
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn payment_fields_name_routing_keys_or_metadata_keys() {
+        use super::{PaymentField, PaymentFieldFilter};
+        let parsed = PaymentFieldFilter::parse_all(
+            Some(
+                r#"{"card_bin": " 424242 ", "billing_country": "us", "metadata.segment": "premium"}"#,
+            ),
+            &routing_keys(),
+        );
+        assert_eq!(
+            parsed,
+            Ok(vec![
+                PaymentFieldFilter {
+                    field: PaymentField::RoutingKey("card_bin".into()),
+                    values: vec!["424242".into()],
+                },
+                PaymentFieldFilter {
+                    field: PaymentField::RoutingKey("billing_country".into()),
+                    // The ISO code, and the country name rule parameters carry.
+                    values: vec!["us".into(), "UnitedStatesOfAmerica".into()],
+                },
+                PaymentFieldFilter {
+                    field: PaymentField::Metadata("segment".into()),
+                    values: vec!["premium".into()],
+                },
+            ])
+        );
+        assert_eq!(
+            PaymentFieldFilter::parse_all(None, &routing_keys()),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            PaymentFieldFilter::parse_all(Some(" "), &routing_keys()),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn payment_fields_cannot_filter_a_list_field() {
+        use super::PaymentFieldFilter;
+        // No payment carries a list key, so such a filter would always match nothing.
+        let error =
+            PaymentFieldFilter::parse_all(Some(r#"{"card_bins": "424242"}"#), &routing_keys())
+                .expect_err("a list field is not filterable");
+        assert!(
+            error.contains("filter the single-value field instead"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn payment_fields_reject_what_they_cannot_match() {
+        use super::PaymentFieldFilter;
+        for raw in [
+            "card_bin=424242",
+            r#"["card_bin"]"#,
+            r#"{"card_bni": "424242"}"#,
+            r#"{"amount": "100"}"#,
+            r#"{"metadata": "x"}"#,
+            r#"{"metadata.": "x"}"#,
+            r#"{"metadata.a'b": "x"}"#,
+            r#"{"card_bin": ""}"#,
+            r#"{"card_bin": {"value": "424242"}}"#,
+        ] {
+            assert!(
+                PaymentFieldFilter::parse_all(Some(raw), &routing_keys()).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
     #[test]
     fn routing_kind_parses_the_dashboard_filter_values_and_ignores_the_rest() {
         assert_eq!(
             PaymentAuditRoutingKind::from_query(Some("multi_objective")),
             Some(PaymentAuditRoutingKind::MultiObjective)
         );
+        assert_eq!(
+            PaymentAuditRoutingKind::from_query(Some("auth_rate")),
+            Some(PaymentAuditRoutingKind::AuthRate)
+        );
+        assert_eq!(PaymentAuditRoutingKind::from_query(Some("decide")), None);
         assert_eq!(
             PaymentAuditRoutingKind::from_query(Some("RULE_BASED")),
             Some(PaymentAuditRoutingKind::RuleBased)
@@ -1201,12 +1458,15 @@ mod payment_audit_filter_tests {
         );
         assert_eq!(
             PaymentAuditRoutingKind::from_query(Some("hybrid")),
-            Some(PaymentAuditRoutingKind::Hybrid)
+            Some(PaymentAuditRoutingKind::MultiObjective)
         );
         assert_eq!(PaymentAuditRoutingKind::from_query(Some("")), None);
         assert_eq!(PaymentAuditRoutingKind::from_query(Some("tabs")), None);
         assert_eq!(PaymentAuditRoutingKind::from_query(None), None);
-        assert_eq!(PaymentAuditRoutingKind::Hybrid.as_str(), "hybrid");
+        assert_eq!(
+            PaymentAuditRoutingKind::MultiObjective.as_str(),
+            "multi_objective"
+        );
     }
 
     #[test]
@@ -1420,6 +1680,8 @@ pub struct CommitmentWindowTotals {
     pub steered_volume: f64,
     pub ceded_payments: u64,
     pub ceded_volume: f64,
+    /// Payments on which this PSP was behind but not steered to, by the gate that held it back.
+    pub blocked: std::collections::HashMap<String, u64>,
 }
 
 /// What the pacing dashboard reads from analytics, gathered in one pass.

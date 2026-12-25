@@ -29,7 +29,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .expect("Failed to fetch raw application secrets");
 
-    open_router::redis::mem_cache::init(global_config.mem_cache.clone());
+    open_router::redis::mem_cache::init(
+        global_config.mem_cache.clone(),
+        global_config.cache_config.service_config_ttl,
+    );
 
     log_startup_configuration(&global_config);
 
@@ -41,13 +44,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // routing path and the controller's own port see the same plan and the same counters.
     let volume_commitment_admin_secret = global_config.admin_secret.secret.peek().clone();
     let volume_commitment_deps = std::sync::Arc::new(
-        volume_commitment::build_deps(
+        volume_commitment::Deps::build(
             &global_config.volume_commitment,
             &global_config.analytics.clickhouse,
         )
         .await,
     );
-    volume_commitment::init_deps(volume_commitment_deps.clone());
+    volume_commitment::Deps::install(volume_commitment_deps.clone());
 
     // Run the servers concurrently using tokio::spawn
     let main_server_handle = tokio::spawn(async move {
@@ -76,16 +79,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn log_startup_configuration(global_config: &open_router::config::GlobalConfig) {
     logger::info!("Decision engine started [{:?}]", global_config);
 
+    // Reachable only with allow_placeholder_secrets on, since validate() rejects both otherwise.
     if global_config.admin_secret.is_default() {
         logger::warn!(
-            "SECURITY WARNING: admin_secret is set to the default value. \
-             Set `admin_secret.secret` in your config to a strong secret before exposing this server."
+            "SECURITY WARNING: admin_secret is the built-in placeholder and \
+             `server.allow_placeholder_secrets` is on."
         );
     }
-    if global_config.user_auth.jwt_secret.peek() == "change_me_in_production_use_32chars!!" {
+    if global_config.user_auth.is_default_jwt_secret() {
         logger::warn!(
-            "SECURITY WARNING: user_auth.jwt_secret is set to the default value. \
-             Set it to a strong random secret in production."
+            "SECURITY WARNING: user_auth.jwt_secret is the built-in placeholder and \
+             `server.allow_placeholder_secrets` is on."
         );
     }
 

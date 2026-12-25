@@ -12,13 +12,10 @@
 //! `sync` then writes ancestry forward (onto each scope) and rebuilds the reverse indexes. It
 //! is idempotent — re-running with an unchanged tree reports zero changes.
 
-use axum::http::HeaderMap;
-use axum::Json;
-use masking::PeekInterface;
+use crate::custom_extractors::Json;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-use crate::app::APP_STATE;
 use crate::error;
 use crate::logger;
 use crate::types::merchant::hierarchy::{
@@ -31,7 +28,7 @@ use crate::utils::date_time;
 // Request — mirrors the HS tree, so it uses HS's own field names
 // ---------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HierarchyRequest {
     pub orgs: Vec<OrgNode>,
 
@@ -53,7 +50,7 @@ fn default_report_stranded() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OrgNode {
     pub org_id: String,
     pub org_name: Option<String>,
@@ -61,7 +58,7 @@ pub struct OrgNode {
     pub merchants: Vec<MerchantNode>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MerchantNode {
     /// The HS **merchant account** ID — ancestry, never a routing scope.
     pub merchant_id: String,
@@ -70,7 +67,7 @@ pub struct MerchantNode {
     pub profiles: Vec<ProfileNode>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProfileNode {
     /// The HS profile ID — this *is* the DE routing scope.
     pub profile_id: String,
@@ -137,34 +134,12 @@ pub struct ReconcileResponse {
 // Handlers
 // ---------------------------------------------------------------------------------------
 
-fn verify_admin_secret(
-    headers: &HeaderMap,
-) -> Result<(), error::ContainerError<error::MerchantAccountConfigurationError>> {
-    let global_config = APP_STATE
-        .get()
-        .map(|state| state.global_config.clone())
-        .ok_or(error::MerchantAccountConfigurationError::StorageError)?;
-
-    let provided = headers
-        .get("x-admin-secret")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-
-    if provided != global_config.admin_secret.secret.peek().as_str() {
-        return Err(error::MerchantAccountConfigurationError::Unauthorized.into());
-    }
-    Ok(())
-}
-
 /// Read-only classification of every existing scope against the submitted tree. Writes nothing.
 #[axum::debug_handler]
 pub async fn reconcile_hierarchy(
-    headers: HeaderMap,
     Json(payload): Json<HierarchyRequest>,
 ) -> Result<Json<ReconcileResponse>, error::ContainerError<error::MerchantAccountConfigurationError>>
 {
-    verify_admin_secret(&headers)?;
-
     let index = TreeIndex::build(&payload);
 
     let accounts = MA::load_all_merchant_accounts()
@@ -236,10 +211,18 @@ pub async fn reconcile_hierarchy(
 /// Upserts a scope per profile, writes ancestry forward, and rebuilds the reverse indexes.
 #[axum::debug_handler]
 pub async fn sync_hierarchy(
-    headers: HeaderMap,
     Json(payload): Json<HierarchyRequest>,
 ) -> Result<Json<SyncResponse>, error::ContainerError<error::MerchantAccountConfigurationError>> {
-    verify_admin_secret(&headers)?;
+    // Check every id before writing any, so a bad id never leaves a half-synced tree
+    let all_ids_valid = payload
+        .orgs
+        .iter()
+        .flat_map(|org| &org.merchants)
+        .flat_map(|merchant| &merchant.profiles)
+        .all(|profile| crate::types::merchant::id::is_valid_merchant_id(&profile.profile_id));
+    if !all_ids_valid {
+        return Err(error::MerchantAccountConfigurationError::InvalidMerchantId.into());
+    }
 
     let index = TreeIndex::build(&payload);
     let synced_at = synced_at_stamp();
@@ -270,6 +253,8 @@ pub async fn sync_hierarchy(
                         MA::insert_merchant_account(MA::MerchantAccountCreateRequest {
                             merchant_id: profile.profile_id.clone(),
                             gateway_success_rate_based_decider_input: None,
+                            // Hyperswitch scopes are placed by their ancestry, never by a parent.
+                            parent_merchant_id: None,
                         })
                         .await
                         .map_err(|_| {
@@ -499,6 +484,9 @@ fn merge_ids<'a>(existing: &mut Vec<String>, incoming: impl Iterator<Item = &'a 
         }
     }
 }
+
+// These requests name no payment.
+crate::impl_api_event_payload!(HierarchyRequest);
 
 #[cfg(test)]
 mod tests {

@@ -67,7 +67,7 @@ export AUTH_HEADER="Authorization: Bearer <jwt_token>"
 # Sandbox-only routing header
 export FEATURE_HEADER="x-feature: decision-engine"
 
-# Required on analytics routes, /health/diagnostics, and /gateway-score/reset only.
+# Required on analytics routes and /gateway-score/reset only.
 # "public" is the only tenant the shipped config files define.
 export TENANT_HEADER="x-tenant-id: public"
 ```
@@ -86,7 +86,6 @@ curl "$BASE_URL/analytics/overview?range=1d" \
 | Access class | Routes | Required headers |
 | --- | --- | --- |
 | Public health | `GET /health`, `GET /health/ready` | None |
-| Public health (tenant-scoped) | `GET /health/diagnostics` | `TENANT_HEADER` — no auth |
 | Public auth entry | `POST /auth/signup`, `POST /auth/login` | None |
 | Admin bootstrap | `POST /merchant-account/create` | Admin secret configured for the deployment |
 | Protected APIs | API keys, merchant reads/deletes, routing, rule config, decisions, score updates, config | `Authorization: Bearer <jwt_token>` or `x-api-key: <api_key>` |
@@ -101,7 +100,7 @@ curl "$BASE_URL/analytics/overview?range=1d" \
 
 <CardGroup cols={2}>
   <Card title="Health & Status" icon="heart-pulse" href="https://github.com/juspay/decision-engine/blob/main/docs/api-refs/health-check.mdx">
-    Liveness, readiness, and dependency diagnostics.
+    Liveness and readiness.
   </Card>
   <Card title="Authentication & Onboarding" icon="key" href="https://github.com/juspay/decision-engine/blob/main/docs/api-refs/auth-and-onboarding.mdx">
     Sign up, log in, switch merchants, and manage API keys.

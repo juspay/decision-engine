@@ -1,5 +1,6 @@
 use super::arms;
 use super::config::{self, AbTestConfig};
+use super::guardrail;
 use super::outcome::{CostOutcome, ExperimentAssignment};
 use crate::analytics::{serialize_details, AnalyticsFlowContext, ApiFlow, FlowType};
 use crate::decider::gatewaydecider::types::DomainDeciderRequestForApiCallV2;
@@ -21,8 +22,9 @@ pub enum AbTestIntercept {
 
 /// Emit a routing-time `RoutingEvaluateAbTest` event: the decision the experiment results
 /// attribute to the arm (arm, endpoint, layers, gateway, cost and amount). The payment's outcome
-/// is joined to it later from the score updates reported for the same payment.
-pub fn emit_routing_event(
+/// is joined to it later from the score updates reported for the same payment. The payment is
+/// recorded for the guardrail before this returns, so its feedback finds it however soon it comes.
+pub async fn emit_routing_event(
     payment_id: &str,
     merchant_id: &str,
     assignment: &ExperimentAssignment,
@@ -31,6 +33,13 @@ pub fn emit_routing_event(
     cost: &CostOutcome,
     amount: Option<f64>,
 ) {
+    guardrail::record_routed(
+        merchant_id,
+        &assignment.experiment_id,
+        &assignment.side,
+        payment_id,
+    )
+    .await;
     let variant_arm = assignment.side.as_str();
     let arm_label = match (&projection.rule_algorithm_id, &projection.sr) {
         (Some(rule), Some(_)) => format!("{rule}+sr_routing"),
@@ -52,18 +61,18 @@ pub fn emit_routing_event(
         "amount": amount,
     }));
 
-    crate::analytics::DomainAnalyticsEvent::record_rule_evaluation_preview(
-        AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, FlowType::RoutingEvaluateAbTest),
-        Some(merchant_id.to_string()),
-        Some(payment_id.to_string()),
-        gateway.map(str::to_string),
-        Some(format!("ab_test_{variant_arm}_{arm_label}")),
-        Some("ab_test_decision".to_string()),
+    crate::analytics::DomainAnalyticsEvent {
+        merchant_id: Some(merchant_id.to_string()),
+        payment_id: Some(payment_id.to_string()),
+        gateway: gateway.map(str::to_string),
+        rule_name: Some(format!("ab_test_{variant_arm}_{arm_label}")),
+        status: Some("ab_test_decision".to_string()),
         details,
-        None,
-        None,
-        None,
-    );
+        ..crate::analytics::DomainAnalyticsEvent::rule_evaluation_preview(
+            AnalyticsFlowContext::new(ApiFlow::RuleBasedRouting, FlowType::RoutingEvaluateAbTest),
+        )
+    }
+    .emit();
 }
 
 /// Whether the arm served on `/routing/hybrid` for this payment has an SR layer, when an active

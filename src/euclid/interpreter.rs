@@ -84,6 +84,9 @@ impl InterpreterBackend {
                 (MetadataVariant(m1), NotEqual, MetadataVariant(m2)) => Ok(m1 != m2),
                 (StrValue(s1), Equal, StrValue(s2)) => Ok(s1 == s2),
                 (StrValue(s1), NotEqual, StrValue(s2)) => Ok(s1 != s2),
+                // A list key's values ride the enum_variant_array wire type; the payment supplies one.
+                (StrValue(s), Equal, EnumVariantArray(svec)) => Ok(svec.iter().any(|v| s == v)),
+                (StrValue(s), NotEqual, EnumVariantArray(svec)) => Ok(svec.iter().all(|v| s != v)),
                 (val, Equal, GlobalRef(name)) => Ok(globals
                     .get(name)
                     .map(|set| set.contains(val))

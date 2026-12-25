@@ -1,20 +1,22 @@
-use crate::app::APP_STATE;
-use crate::metrics::{API_LATENCY_HISTOGRAM, API_REQUEST_COUNTER, API_REQUEST_TOTAL_COUNTER};
+use crate::auth::AuthorizedMerchant;
+use crate::custom_extractors::Json;
+use crate::custom_extractors::{MerchantFromPath, ScopedJson};
 use crate::redis::types::{FeatureConf, MerchantFeature as FeatureMerchant};
 use crate::types::merchant as ETM;
 use crate::types::service_configuration;
 use crate::{error, logger};
-use axum::{extract::Path, http::HeaderMap, Json};
+use axum::extract::Path;
 use error_stack::ResultExt;
-use masking::PeekInterface;
+use masking::Secret;
 use serde::{Deserialize, Serialize};
+use strum::IntoEnumIterator;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MerchantAccountCreateResponse {
     pub message: String,
     pub merchant_id: String,
     pub gateway_success_rate_based_decider_input: Option<String>,
-    pub api_key: Option<String>,
+    pub api_key: Option<Secret<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,13 +36,9 @@ pub struct DebitRoutingResponse {
     pub debit_routing_enabled: bool,
 }
 
-fn debit_routing_config_name(merchant_id: &str) -> String {
-    format!("DEBIT_ROUTING_ENABLED_{}", merchant_id)
-}
-
 /// All merchant-level feature flags that can be toggled from the dashboard.
 /// Adding a new feature here is the only change needed on the backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::EnumIter)]
 #[serde(rename_all = "kebab-case")]
 pub enum KnownFeature {
     GsmScoringFilter,
@@ -54,38 +52,11 @@ pub enum KnownFeature {
     SrRouting,
     /// Outcomes of hybrid payments decided by their rule output also update SR scores.
     SrScoresFromRuleRouting,
+    /// The merchant's latency thresholds affect scoring; off, latency never does.
+    LatencyThreshold,
 }
 
 impl KnownFeature {
-    fn all() -> &'static [Self] {
-        &[
-            Self::GsmScoringFilter,
-            Self::ExploreExploitSrv3,
-            Self::AbTestRealPayments,
-            Self::CostSavings,
-            Self::Elimination,
-            Self::Autopilot,
-            Self::VolumeContracts,
-            Self::SrRouting,
-            Self::SrScoresFromRuleRouting,
-        ]
-    }
-
-    fn from_slug(s: &str) -> Option<Self> {
-        match s {
-            "gsm-scoring-filter" => Some(Self::GsmScoringFilter),
-            "explore-exploit-srv3" => Some(Self::ExploreExploitSrv3),
-            "ab-test-real-payments" => Some(Self::AbTestRealPayments),
-            "cost-savings" => Some(Self::CostSavings),
-            "elimination" => Some(Self::Elimination),
-            "autopilot" => Some(Self::Autopilot),
-            "volume-contracts" => Some(Self::VolumeContracts),
-            "sr-routing" => Some(Self::SrRouting),
-            "sr-scores-from-rule-routing" => Some(Self::SrScoresFromRuleRouting),
-            _ => None,
-        }
-    }
-
     /// The service_configuration key that holds the FeatureConf for this feature.
     /// This is the single source of truth — no per-merchant keys are used.
     fn feature_conf_key(&self) -> &'static str {
@@ -100,9 +71,12 @@ impl KnownFeature {
             Self::VolumeContracts => {
                 crate::decider::gatewaydecider::volume_commitment::FEATURE_FLAG
             }
-            Self::SrRouting => crate::routes::hybrid_routing::SR_ROUTING_FEATURE_FLAG,
+            Self::SrRouting => crate::routes::decide::evaluation::SR_ROUTING_FEATURE_FLAG,
             Self::SrScoresFromRuleRouting => {
-                crate::routes::hybrid_routing::SR_SCORES_FROM_RULE_ROUTING_FEATURE_FLAG
+                crate::routes::decide::evaluation::SR_SCORES_FROM_RULE_ROUTING_FEATURE_FLAG
+            }
+            Self::LatencyThreshold => {
+                crate::feedback::constants::LATENCY_THRESHOLD_SCORING_FEATURE_FLAG
             }
         }
     }
@@ -166,7 +140,22 @@ impl KnownFeature {
                 .map_err(|e| error_stack::report!(e))?;
             let Some(existing) = existing else {
                 let serialized = with_merchant(None, merchant_id, enabled)?;
-                return service_configuration::insert_config(key, Some(serialized)).await;
+                match service_configuration::insert_config(key.clone(), Some(serialized)).await {
+                    Ok(()) => return Ok(()),
+                    // The name is unique: when another instance created the row first, this
+                    // insert is refused and the next attempt merges into the row it created.
+                    Err(error) => {
+                        let created = service_configuration::find_config_by_name(key.clone())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if !created {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                }
             };
 
             let serialized = with_merchant(existing.value.as_deref(), merchant_id, enabled)?;
@@ -185,6 +174,33 @@ impl KnownFeature {
             "{key} kept changing; gave up after {FEATURE_CONF_UPDATE_ATTEMPTS} attempts"
         ))
     }
+}
+
+/// Sets `enabled` in the merchant's autopilot row, keeping its bounds, and takes the merchant off the
+/// legacy flag, which the row now overrides. An unparsable row is refused, not overwritten.
+async fn set_autopilot_enabled(
+    merchant: &AuthorizedMerchant,
+    enabled: bool,
+) -> error_stack::Result<(), crate::generics::MeshError> {
+    use service_configuration::Autopilot;
+    let mut conf = service_configuration::get::<Autopilot>(merchant)
+        .await
+        .change_context(crate::generics::MeshError::Others)?
+        .unwrap_or_default();
+    conf.enabled = enabled;
+    service_configuration::upsert::<Autopilot>(merchant, &conf)
+        .await
+        .change_context(crate::generics::MeshError::Others)?;
+    remove_from_legacy_autopilot_flag(merchant.as_str()).await
+}
+
+/// Takes the merchant off the shared `autopilot_enabled` flag, once its own row decides instead.
+pub(crate) async fn remove_from_legacy_autopilot_flag(
+    merchant_id: &str,
+) -> error_stack::Result<(), crate::generics::MeshError> {
+    KnownFeature::Autopilot
+        .update_conf(merchant_id, false)
+        .await
 }
 
 /// How many times a feature toggle is redone after losing a race with another instance's toggle.
@@ -244,17 +260,12 @@ pub struct UpdateFeatureRequest {
 
 #[axum::debug_handler]
 pub async fn get_debit_routing(
-    Path(merchant_id): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<
     Json<DebitRoutingResponse>,
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["merchant_debit_routing_get"])
-        .inc();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["merchant_debit_routing_get"])
-        .start_timer();
+    let merchant_id = merchant.as_str().to_string();
 
     logger::debug!(
         "Received request to get debit routing flag for merchant {}",
@@ -262,17 +273,28 @@ pub async fn get_debit_routing(
     );
 
     let response = async {
-        ETM::merchant_account::load_merchant_by_merchant_id(merchant_id.clone())
+        ETM::merchant_account::load_authorized(&merchant)
             .await
             .ok_or(error::MerchantAccountConfigurationError::MerchantNotFound)?;
 
-        let config_name = debit_routing_config_name(&merchant_id);
-        let debit_routing_enabled = service_configuration::find_config_by_name(config_name)
-            .await
-            .change_context(error::MerchantAccountConfigurationError::StorageError)?
-            .and_then(|config| config.value)
-            .and_then(|value| value.parse::<bool>().ok())
-            .unwrap_or(false);
+        // Unset, or a value that is not `true`/`false`, reads as off.
+        let debit_routing_enabled = match service_configuration::get::<
+            service_configuration::DebitRoutingEnabled,
+        >(&merchant)
+        .await
+        {
+            Ok(enabled) => enabled.unwrap_or(false),
+            Err(error)
+                if *error.current_context() == service_configuration::ConfigError::Invalid =>
+            {
+                false
+            }
+            Err(error) => {
+                return Err(error
+                    .change_context(error::MerchantAccountConfigurationError::StorageError)
+                    .into())
+            }
+        };
 
         Ok(Json(DebitRoutingResponse {
             merchant_id,
@@ -281,126 +303,89 @@ pub async fn get_debit_routing(
     }
     .await;
 
-    match &response {
-        Ok(_) => API_REQUEST_COUNTER
-            .with_label_values(&["merchant_debit_routing_get", "success"])
-            .inc(),
-        Err(_) => API_REQUEST_COUNTER
-            .with_label_values(&["merchant_debit_routing_get", "failure"])
-            .inc(),
-    }
-
-    timer.observe_duration();
     response
 }
 
 #[axum::debug_handler]
 pub async fn get_merchant_config(
-    Path(merchant_id): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<
     Json<ETM::merchant_account::MerchantAccountResponse>,
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
-    // Record total request count and start timer
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["merchant_account_get"])
-        .inc();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["merchant_account_get"])
-        .start_timer();
+    let merchant_id = merchant.as_str().to_string();
 
     logger::debug!(
         "Received request to get merchant account configuration for ID: {}",
         merchant_id
     );
 
-    let result = ETM::merchant_account::load_merchant_by_merchant_id(merchant_id)
+    let result = ETM::merchant_account::load_authorized(&merchant)
         .await
         .ok_or(error::MerchantAccountConfigurationError::MerchantNotFound);
 
-    let response = match result {
-        Ok(merchant_account) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_account_get", "success"])
-                .inc();
-            Ok(Json(merchant_account.into()))
-        }
-        Err(e) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_account_get", "failure"])
-                .inc();
-            Err(e.into())
-        }
-    };
-
-    timer.observe_duration();
-    response
+    result
+        .map(|merchant_account| Json(merchant_account.into()))
+        .map_err(Into::into)
 }
 
 #[axum::debug_handler]
 pub async fn create_merchant_config(
-    headers: HeaderMap,
-    Json(payload): Json<ETM::merchant_account::MerchantAccountCreateRequest>,
+    ScopedJson {
+        merchant, payload, ..
+    }: ScopedJson<ETM::merchant_account::MerchantAccountCreateRequest>,
 ) -> Result<
     Json<MerchantAccountCreateResponse>,
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
-    let global_config = APP_STATE
-        .get()
-        .map(|s| s.global_config.clone())
-        .ok_or(error::MerchantAccountConfigurationError::StorageError)?;
-
-    let provided = headers
-        .get("x-admin-secret")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if provided != global_config.admin_secret.secret.peek().as_str() {
-        return Err(error::MerchantAccountConfigurationError::Unauthorized.into());
-    }
-    // Record total request count and start timer
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["merchant_account_create"])
-        .inc();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["merchant_account_create"])
-        .start_timer();
-
     logger::debug!(
         "Received request to create merchant account configuration: {:?}",
         payload
     );
 
     let merchant_id = payload.merchant_id.clone();
+    if !crate::types::merchant::id::is_valid_merchant_id(&merchant_id) {
+        return Err(error::MerchantAccountConfigurationError::InvalidMerchantId.into());
+    }
     let gateway_success_rate_based_decider_input =
         payload.gateway_success_rate_based_decider_input.clone();
 
-    let merchant_account =
-        ETM::merchant_account::load_merchant_by_merchant_id(payload.merchant_id.clone()).await;
-
-    if merchant_account.is_some() {
-        API_REQUEST_COUNTER
-            .with_label_values(&["merchant_account_create", "failure"])
-            .inc();
-        timer.observe_duration();
+    if ETM::merchant_account::load_authorized(&merchant)
+        .await
+        .is_some()
+    {
         return Err(error::MerchantAccountConfigurationError::MerchantAlreadyExists.into());
+    }
+
+    // A sub-merchant goes under an existing Decision Engine merchant, one level deep: never under
+    // another sub-merchant, and never under a Hyperswitch account, whose tree Hyperswitch owns.
+    let is_sub_merchant = payload.parent_merchant_id.is_some();
+    if let Some(parent_id) = &payload.parent_merchant_id {
+        let valid_parent = ETM::merchant_account::load_merchant_by_merchant_id(parent_id.clone())
+            .await
+            .is_some_and(|parent| {
+                parent.parentMerchantId.is_none() && ETM::hierarchy::of_account(&parent).is_none()
+            });
+        if !valid_parent {
+            return Err(error::MerchantAccountConfigurationError::InvalidSubMerchantParent.into());
+        }
     }
 
     let result = ETM::merchant_account::insert_merchant_account(payload)
         .await
         .change_context(error::MerchantAccountConfigurationError::MerchantInsertionFailed);
 
-    let response = match result {
+    match result {
         Ok(_) => {
             logger::debug!("Merchant account configuration created successfully");
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_account_create", "success"])
-                .inc();
-            let api_key = crate::routes::api_key::insert_api_key_for_merchant(
-                &merchant_id,
-                Some("Default API key".to_string()),
-            )
-            .await;
+            // A sub-merchant is reached by its merchant's keys, so it gets none of its own.
+            let api_key = if is_sub_merchant {
+                None
+            } else {
+                crate::routes::api_key::mint_api_key(&merchant, Some("Default API key".to_string()))
+                    .await
+                    .map(|created| created.api_key)
+            };
             Ok(Json(MerchantAccountCreateResponse {
                 message: "Merchant account created successfully".to_string(),
                 merchant_id,
@@ -408,32 +393,19 @@ pub async fn create_merchant_config(
                 api_key,
             }))
         }
-        Err(e) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_account_create", "failure"])
-                .inc();
-            Err(e.into())
-        }
-    };
-
-    timer.observe_duration();
-    response
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[axum::debug_handler]
 pub async fn update_debit_routing(
-    Path(merchant_id): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
     Json(payload): Json<DebitRoutingRequest>,
 ) -> Result<
     Json<DebitRoutingResponse>,
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["merchant_debit_routing_update"])
-        .inc();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["merchant_debit_routing_update"])
-        .start_timer();
+    let merchant_id = merchant.as_str().to_string();
 
     logger::debug!(
         "Received request to update debit routing for merchant {}: enabled={}",
@@ -441,171 +413,113 @@ pub async fn update_debit_routing(
         payload.enabled
     );
 
-    // Verify merchant exists
-    ETM::merchant_account::load_merchant_by_merchant_id(merchant_id.clone())
+    ETM::merchant_account::load_authorized(&merchant)
         .await
         .ok_or(error::MerchantAccountConfigurationError::MerchantNotFound)?;
 
-    let config_name = debit_routing_config_name(&merchant_id);
-    let config_value = payload.enabled.to_string();
+    let result = service_configuration::upsert::<service_configuration::DebitRoutingEnabled>(
+        &merchant,
+        &payload.enabled,
+    )
+    .await
+    .change_context(error::MerchantAccountConfigurationError::StorageError);
 
-    // Check if config already exists
-    let existing_config = service_configuration::find_config_by_name(config_name.clone())
-        .await
-        .change_context(error::MerchantAccountConfigurationError::StorageError)?;
-
-    let result = if existing_config.is_some() {
-        // Update existing config
-        service_configuration::update_config(config_name, Some(config_value))
-            .await
-            .change_context(error::MerchantAccountConfigurationError::StorageError)
-    } else {
-        // Insert new config
-        service_configuration::insert_config(config_name, Some(config_value))
-            .await
-            .change_context(error::MerchantAccountConfigurationError::StorageError)
-    };
-
-    let response = match result {
-        Ok(_) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_debit_routing_update", "success"])
-                .inc();
-            Ok(Json(DebitRoutingResponse {
+    result
+        .map(|_| {
+            Json(DebitRoutingResponse {
                 merchant_id: merchant_id.clone(),
                 debit_routing_enabled: payload.enabled,
-            }))
-        }
-        Err(e) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_debit_routing_update", "failure"])
-                .inc();
-            Err(e.into())
-        }
-    };
+            })
+        })
+        .map_err(Into::into)
+}
 
-    timer.observe_duration();
-    response
+/// Every known feature and whether it is on for the merchant, as the dashboard lists them.
+async fn features_of(merchant: &AuthorizedMerchant) -> MerchantFeaturesResponse {
+    let mut features = Vec::new();
+    for feature in KnownFeature::iter() {
+        // A merchant's own autopilot row wins over the shared flag.
+        let own_autopilot = match feature {
+            KnownFeature::Autopilot => {
+                service_configuration::get::<service_configuration::Autopilot>(merchant)
+                    .await
+                    .map_err(|err| {
+                        logger::warn!(
+                            "reading autopilot config for {} failed, showing the legacy flag: {:?}",
+                            merchant.as_str(),
+                            err
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|conf| conf.enabled)
+            }
+            _ => None,
+        };
+        let enabled = match own_autopilot {
+            Some(enabled) => enabled,
+            None => feature.read_effective(merchant.as_str()).await,
+        };
+        features.push(MerchantFeatureEntry { feature, enabled });
+    }
+    MerchantFeaturesResponse {
+        merchant_id: merchant.as_str().to_string(),
+        features,
+    }
+}
+
+/// Feature flags are kept by merchant id whether or not the merchant exists, so an admin caller
+/// naming a merchant that was never created is told so rather than flagging a ghost.
+async fn ensure_merchant_exists(
+    merchant: &AuthorizedMerchant,
+) -> Result<(), error::ContainerError<error::MerchantAccountConfigurationError>> {
+    ETM::merchant_account::load_authorized(merchant)
+        .await
+        .map(|_| ())
+        .ok_or_else(|| error::MerchantAccountConfigurationError::MerchantNotFound.into())
 }
 
 #[axum::debug_handler]
 pub async fn get_merchant_features(
-    Path(merchant_id): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<
     Json<MerchantFeaturesResponse>,
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["merchant_features_get"])
-        .inc();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["merchant_features_get"])
-        .start_timer();
-
-    let response = async {
-        ETM::merchant_account::load_merchant_by_merchant_id(merchant_id.clone())
-            .await
-            .ok_or(error::MerchantAccountConfigurationError::MerchantNotFound)?;
-
-        let mut features = Vec::new();
-        for feature in KnownFeature::all() {
-            let enabled = feature.read_effective(&merchant_id).await;
-            features.push(MerchantFeatureEntry {
-                feature: feature.clone(),
-                enabled,
-            });
-        }
-
-        Ok(Json(MerchantFeaturesResponse {
-            merchant_id,
-            features,
-        }))
-    }
-    .await;
-
-    match &response {
-        Ok(_) => API_REQUEST_COUNTER
-            .with_label_values(&["merchant_features_get", "success"])
-            .inc(),
-        Err(_) => API_REQUEST_COUNTER
-            .with_label_values(&["merchant_features_get", "failure"])
-            .inc(),
-    }
-
-    timer.observe_duration();
-    response
+    ensure_merchant_exists(&merchant).await?;
+    Ok(Json(features_of(&merchant).await))
 }
 
 #[axum::debug_handler]
 pub async fn update_merchant_feature(
-    Path((merchant_id, feature_slug)): Path<(String, String)>,
+    MerchantFromPath(merchant): MerchantFromPath,
+    Path((_, feature)): Path<(String, KnownFeature)>,
     Json(payload): Json<UpdateFeatureRequest>,
 ) -> Result<
     Json<MerchantFeaturesResponse>,
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["merchant_feature_update"])
-        .inc();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["merchant_feature_update"])
-        .start_timer();
-
-    let feature = KnownFeature::from_slug(&feature_slug)
-        .ok_or(error::MerchantAccountConfigurationError::InvalidConfiguration)?;
-
-    ETM::merchant_account::load_merchant_by_merchant_id(merchant_id.clone())
-        .await
-        .ok_or(error::MerchantAccountConfigurationError::MerchantNotFound)?;
-
-    let result = feature
-        .update_conf(&merchant_id, payload.enabled)
-        .await
-        .change_context(error::MerchantAccountConfigurationError::StorageError);
-
-    let response = match result {
-        Ok(_) => {
-            let mut features = Vec::new();
-            for f in KnownFeature::all() {
-                features.push(MerchantFeatureEntry {
-                    feature: f.clone(),
-                    enabled: f.read_effective(&merchant_id).await,
-                });
-            }
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_feature_update", "success"])
-                .inc();
-            Ok(Json(MerchantFeaturesResponse {
-                merchant_id,
-                features,
-            }))
+    ensure_merchant_exists(&merchant).await?;
+    match feature {
+        KnownFeature::Autopilot => set_autopilot_enabled(&merchant, payload.enabled).await,
+        _ => {
+            feature
+                .update_conf(merchant.as_str(), payload.enabled)
+                .await
         }
-        Err(e) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_feature_update", "failure"])
-                .inc();
-            Err(e.into())
-        }
-    };
-
-    timer.observe_duration();
-    response
+    }
+    .change_context(error::MerchantAccountConfigurationError::StorageError)?;
+    Ok(Json(features_of(&merchant).await))
 }
 
 #[axum::debug_handler]
 pub async fn delete_merchant_config(
-    Path(merchant_id): Path<String>,
+    MerchantFromPath(merchant): MerchantFromPath,
 ) -> Result<
     Json<MerchantAccountDeleteResponse>,
     error::ContainerError<error::MerchantAccountConfigurationError>,
 > {
-    // Record total request count and start timer
-    API_REQUEST_TOTAL_COUNTER
-        .with_label_values(&["merchant_account_delete"])
-        .inc();
-    let timer = API_LATENCY_HISTOGRAM
-        .with_label_values(&["merchant_account_delete"])
-        .start_timer();
+    let merchant_id = merchant.as_str().to_string();
 
     logger::debug!(
         "Received request to delete merchant account configuration for ID: {}",
@@ -616,27 +530,18 @@ pub async fn delete_merchant_config(
         .await
         .change_context(error::MerchantAccountConfigurationError::MerchantDeletionFailed);
 
-    let response = match result {
-        Ok(_) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_account_delete", "success"])
-                .inc();
-            Ok(Json(MerchantAccountDeleteResponse {
+    result
+        .map(|_| {
+            Json(MerchantAccountDeleteResponse {
                 message: "Merchant account deleted successfully".to_string(),
                 merchant_id,
-            }))
-        }
-        Err(e) => {
-            API_REQUEST_COUNTER
-                .with_label_values(&["merchant_account_delete", "failure"])
-                .inc();
-            Err(e.into())
-        }
-    };
-
-    timer.observe_duration();
-    response
+            })
+        })
+        .map_err(Into::into)
 }
+
+// These requests name no payment.
+crate::impl_api_event_payload!(DebitRoutingRequest, UpdateFeatureRequest);
 
 #[cfg(test)]
 mod tests {

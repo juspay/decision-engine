@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import useSWR from 'swr'
 import { Link, useNavigationType, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, RefreshCw, Search as SearchIcon, SlidersHorizontal } from 'lucide-react'
@@ -14,7 +14,7 @@ import {
 } from '../../types/api'
 import { Button } from '../ui/Button'
 import { Badge } from '../ui/Badge'
-import { SearchableMultiSelect } from '../ui/SearchableMultiSelect'
+import { SearchableSelect } from '../ui/SearchableSelect'
 import { Spinner } from '../ui/Spinner'
 import { ErrorMessage } from '../ui/ErrorMessage'
 import { Card as GlassCard, InsetPanel } from '../ui/Card'
@@ -31,6 +31,7 @@ import {
 
 import { PageHeading } from '../ui/PageHeading'
 import { useMerchantStore } from '../../store/merchantStore'
+import { PaymentFieldFilter, parsePaymentFields, serializePaymentFields } from '../../features/audit/paymentFields'
 import {
   eventPhase as auditEventPhase,
   flowTypeValue,
@@ -100,12 +101,9 @@ function attributeLabel(field: PaymentAttributeField, value: string, labels: Rec
     .map((word, index) => (index === 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word))
     .join(' ')
 }
-const ROUTE_OPTIONS = [
-  { value: 'decide_gateway', label: 'Decide Gateway' },
-  { value: 'update_gateway_score', label: 'Update Gateway' },
-  { value: 'routing_evaluate', label: 'Rule Evaluate' },
-  { value: 'routing_hybrid', label: 'Hybrid Routing' },
-]
+const ROUTE_OPTIONS = ['decide', 'decide_gateway', 'update_gateway_score', 'routing_evaluate', 'routing_hybrid'].map(
+  (value) => ({ value, label: routeLabel(value) }),
+)
 const INSPECTOR_TABS = ['summary', 'input', 'response', 'raw'] as const
 const INSPECTOR_TAB_LABELS: Record<(typeof INSPECTOR_TABS)[number], string> = {
   summary: 'Summary',
@@ -162,10 +160,10 @@ function parsePageSize(searchParams: URLSearchParams): number {
  */
 const ROUTING_KIND_OPTIONS = [
   { value: '', label: 'Any routing type' },
-  { value: 'multi_objective', label: 'Multi-objective' },
+  { value: 'multi_objective', label: 'Multi Objective' },
+  { value: 'auth_rate', label: 'Auth Rate' },
   { value: 'rule_based', label: 'Rule based / Volume based' },
   { value: 'debit_routing', label: 'Debit routing' },
-  { value: 'hybrid', label: 'Hybrid' },
 ]
 
 type AuditFilters = {
@@ -184,6 +182,9 @@ type AuditFilters = {
   authType: string
   minAmount: string
   maxAmount: string
+  connectorMismatch: string
+  /** `payment_fields`: a JSON object of routing keys or `metadata.<key>` names to values. */
+  paymentFields: string
 }
 
 type InspectorTab = (typeof INSPECTOR_TABS)[number]
@@ -204,6 +205,8 @@ const EMPTY_FILTERS: AuditFilters = {
   authType: '',
   minAmount: '',
   maxAmount: '',
+  connectorMismatch: '',
+  paymentFields: '',
 }
 
 function normalizeAuditFilters(filters: AuditFilters): AuditFilters {
@@ -226,6 +229,8 @@ function normalizeAuditFilters(filters: AuditFilters): AuditFilters {
     authType: filters.authType.trim(),
     minAmount: filters.minAmount.trim(),
     maxAmount: filters.maxAmount.trim(),
+    connectorMismatch: filters.connectorMismatch === 'true' ? 'true' : '',
+    paymentFields: serializePaymentFields(parsePaymentFields(filters.paymentFields)),
   }
 }
 
@@ -243,6 +248,8 @@ function paymentFilterParams(filters: AuditFilters): Record<string, string | und
     auth_type: filters.authType || undefined,
     min_amount: filters.minAmount || undefined,
     max_amount: filters.maxAmount || undefined,
+    connector_mismatch: filters.connectorMismatch || undefined,
+    payment_fields: filters.paymentFields || undefined,
   }
 }
 
@@ -292,11 +299,13 @@ function buildAuditUrl(
 
 function parseRoutingKind(searchParams: URLSearchParams): string {
   const explicit = searchParams.get('routing_kind') || ''
+  // `hybrid` named the view before /decide joined it.
+  if (explicit === 'hybrid') return 'multi_objective'
   if (ROUTING_KIND_OPTIONS.some((option) => option.value && option.value === explicit)) return explicit
   const legacyMode = searchParams.get('mode')
   if (legacyMode === 'rule_based' || legacyMode === 'debit_routing') return legacyMode
   if (searchParams.get('routing_approach') === DEBIT_ROUTING_APPROACH) return 'debit_routing'
-  if (searchParams.get('exclude_routing_approach') === DEBIT_ROUTING_APPROACH) return 'multi_objective'
+  if (searchParams.get('exclude_routing_approach') === DEBIT_ROUTING_APPROACH) return 'auth_rate'
   return ''
 }
 
@@ -328,6 +337,8 @@ function parseFilters(searchParams: URLSearchParams): AuditFilters {
     authType: searchParams.get('auth_type') || '',
     minAmount: searchParams.get('min_amount') || '',
     maxAmount: searchParams.get('max_amount') || '',
+    connectorMismatch: searchParams.get('connector_mismatch') || '',
+    paymentFields: searchParams.get('payment_fields') || '',
   })
 }
 
@@ -684,12 +695,14 @@ function buildInspectorModel(event: PaymentAuditEvent | null) {
 
   const details = isRecord(event.details_json) ? event.details_json : {}
   const explicitResponse =
+    details.api_response ??
     details.response ??
     details.response_payload ??
     details.result ??
     details.output ??
     null
   const requestPayload =
+    details.api_request ??
     details.request ??
     details.request_payload ??
     details.input ??
@@ -761,6 +774,17 @@ function buildInspectorModel(event: PaymentAuditEvent | null) {
       details_json: event.details_json,
     },
   }
+}
+
+/** The element that scrolls `element`: the app shell's scroller, or the document. */
+function scrollContainerOf(element: HTMLElement): HTMLElement {
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    const { overflowY } = getComputedStyle(node)
+    if ((overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight) {
+      return node
+    }
+  }
+  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement
 }
 
 export function PaymentAuditPage() {
@@ -958,10 +982,10 @@ export function PaymentAuditPage() {
   const content = {
     title: 'Decision Audit',
     description:
-      'Search by payment or request, then inspect every step the payment went through — rule evaluations, gateway decisions, score updates, debit routing, and errors — with the exact payload captured at each step.',
+      'Search by payment or request, then inspect every step the payment went through — rule evaluations, connector decisions, score updates, debit routing, and errors — with the exact payload captured at each step.',
     merchantPrompt: 'Audit data follows your signed-in merchant account.',
     searchTitle: 'Search Decision Trail',
-    searchDescription: 'Use payment or request IDs when you have them. Routing type, gateway, status, route, and error code narrow results quickly.',
+    searchDescription: 'Use payment or request IDs when you have them. Routing type, connector, status, route, and error code narrow results quickly.',
     matchingLabel: 'Matches',
     matchingDescription: 'Scan the current result set and pick a payment to open its full event trail.',
     summaryLabel: 'Selected Payment Timeline',
@@ -1105,14 +1129,38 @@ export function PaymentAuditPage() {
     )
   }
 
-  function selectSummary(lookupKey: string, eventCount?: number) {
+  function selectSummary(lookupKey: string, eventCount?: number, row?: HTMLElement) {
     setSelectedKey(lookupKey)
     setSelectedEventId(null)
     // Single-event payments have nothing to choose in the trail — keep the results
     // list visible and let the right panel populate directly from the auto-selected event.
-    if (eventCount !== 1) setTrailFocused(true)
+    if (eventCount !== 1) {
+      if (row) {
+        const container = scrollContainerOf(row)
+        resultsScroll.current = { container, top: container.scrollTop }
+      }
+      setTrailFocused(true)
+    }
     syncSearch(range, page, appliedFilters, lookupKey, customWindow)
   }
+
+  // Back from a payment's trail, the list opens where it was left rather than at its top: at the
+  // saved offset, or (after a browser back or a shared link) with the selected payment in view.
+  const resultsList = useRef<HTMLDivElement>(null)
+  const resultsScroll = useRef<{ container: HTMLElement; top: number } | null>(null)
+  useLayoutEffect(() => {
+    if (trailFocused) return
+    const saved = resultsScroll.current
+    resultsScroll.current = null
+    if (saved?.container.isConnected) {
+      saved.container.scrollTop = saved.top
+      return
+    }
+    const selectedRow = resultsList.current?.querySelector<HTMLElement>('[aria-current="true"]')
+    if (selectedRow && selectedRow !== resultsList.current?.firstElementChild) {
+      selectedRow.scrollIntoView({ block: 'center' })
+    }
+  }, [trailFocused])
 
   function returnToResults() {
     setTrailFocused(false)
@@ -1200,19 +1248,21 @@ export function PaymentAuditPage() {
         </div>
 
         <div className="flex-1">
-          <SearchableMultiSelect
+          <SearchableSelect
+            multiple
             values={filters.gateway.split(',').filter(Boolean)}
             options={gatewayOptions.map((gateway) => ({ value: gateway, label: gateway }))}
             onChange={(values) => updateFilter('gateway', values.join(','))}
             onClose={applyIfChanged}
-            placeholder="Any gateway"
+            placeholder="Any connector"
             triggerClassName={fieldClassName(!!filters.gateway)}
             compact
           />
         </div>
 
         <div className="flex-1">
-          <SearchableMultiSelect
+          <SearchableSelect
+            multiple
             values={filters.status.split(',').filter(Boolean)}
             options={OUTCOME_OPTIONS}
             onChange={(values) => updateFilter('status', values.join(','))}
@@ -1236,7 +1286,8 @@ export function PaymentAuditPage() {
         </div>
         {showAdvancedFilters ? (
           <div className="grid w-full basis-full grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-            <SearchableMultiSelect
+            <SearchableSelect
+              multiple
               values={filters.route.split(',').filter(Boolean)}
               options={ROUTE_OPTIONS}
               onChange={(values) => updateFilter('route', values.join(','))}
@@ -1245,7 +1296,8 @@ export function PaymentAuditPage() {
               triggerClassName={fieldClassName(!!filters.route)}
               compact
             />
-            <SearchableMultiSelect
+            <SearchableSelect
+              multiple
               values={filters.errorCode.split(',').filter(Boolean)}
               options={errorCodeOptions.map((code) => ({ value: code, label: code }))}
               onChange={(values) => updateFilter('errorCode', values.join(','))}
@@ -1269,7 +1321,8 @@ export function PaymentAuditPage() {
                 .filter((value) => !options.some((o) => o.value === value))
                 .map((value) => ({ value, label: attributeLabel(field, value, labels) }))
               return (
-                <SearchableMultiSelect
+                <SearchableSelect
+                  multiple
                   key={field}
                   values={selected}
                   options={[...unlisted, ...options]}
@@ -1302,6 +1355,23 @@ export function PaymentAuditPage() {
               onBlur={applyIfChanged}
               placeholder="Max amount"
               aria-label="Max amount"
+            />
+            <label
+              className={`${fieldClassName(filters.connectorMismatch === 'true')} flex cursor-pointer items-center gap-2`}
+              title="Only payments whose latest Multi Objective or Auth Rate decision differs from a reported update connector."
+            >
+              <input
+                type="checkbox"
+                checked={filters.connectorMismatch === 'true'}
+                onChange={(event) => applyDropdownFilter('connectorMismatch', event.target.checked ? 'true' : '')}
+                className="h-4 w-4 shrink-0 rounded border-slate-300 accent-brand-600"
+              />
+              Connector mismatches only
+            </label>
+            <PaymentFieldFilter
+              value={filters.paymentFields}
+              onApply={(next) => applyDropdownFilter('paymentFields', next)}
+              fieldClassName={fieldClassName}
             />
           </div>
         ) : null}
@@ -1376,7 +1446,7 @@ export function PaymentAuditPage() {
                   : `0 of ${totalMatches.toLocaleString()}`}
               </span>
             </div>
-            <div className="min-h-0 flex-1 divide-y divide-slate-100 overflow-y-auto border-t border-slate-100 dark:divide-[#1b2029] dark:border-[#1b2029]">
+            <div ref={resultsList} className="min-h-0 flex-1 divide-y divide-slate-100 overflow-y-auto border-t border-slate-100 dark:divide-[#1b2029] dark:border-[#1b2029]">
               {resultRows.length > 0 ? resultRows.map((row) => {
                 const isSelected = selectedSummary?.lookup_key === row.lookup_key
                 const gatewayPath = connectorPath(row)
@@ -1384,7 +1454,8 @@ export function PaymentAuditPage() {
                 <button
                   key={row.lookup_key}
                   type="button"
-                  onClick={() => selectSummary(row.lookup_key, row.event_count)}
+                  aria-current={isSelected ? 'true' : undefined}
+                  onClick={(event) => selectSummary(row.lookup_key, row.event_count, event.currentTarget)}
                   className={`relative w-full px-5 py-3 text-left transition-colors ${
                     isSelected
                       ? 'bg-brand-50/70 dark:bg-[#161b24]'
@@ -1579,7 +1650,7 @@ export function PaymentAuditPage() {
 
                 {/* Outcome is not repeated here — the badge above it already carries the status. */}
                 <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-                  <HeadlineFact label="Gateway" value={selectedEvent.gateway || 'Unknown'} />
+                  <HeadlineFact label="Connector" value={selectedEvent.gateway || 'Unknown'} />
                   <HeadlineFact label="Stage" value={stageLabel(selectedEvent)} />
                   <HeadlineFact label="Time" value={formatDateTime(selectedEvent.created_at_ms)} />
                 </div>

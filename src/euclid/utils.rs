@@ -8,7 +8,6 @@ use crate::error::ContainerError;
 use crate::euclid::types::{FieldValidationRules, KeyConfig, RoutingRule, TomlConfig};
 use rand::distributions::WeightedIndex;
 use rand::prelude::*;
-use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -53,6 +52,12 @@ impl ValidationResult {
     }
 }
 
+/// Most values one list-key condition may carry.
+pub const MAX_LIST_VALUES: usize = 10_000;
+
+/// Most invalid elements of a list named individually before the rest are summarised.
+const MAX_REPORTED_LIST_ERRORS: usize = 10;
+
 pub fn generate_random_id(prefix: &str) -> String {
     let uuid = Uuid::new_v4();
     format!("{}_{}", prefix, uuid)
@@ -70,20 +75,6 @@ pub fn parse_enum_values(key_config: &KeyConfig) -> Vec<String> {
     }
 }
 
-/// Helper function to get all enum keys and their possible values from TomlConfig
-pub fn get_all_enum_definitions(config: &TomlConfig) -> HashMap<String, Vec<String>> {
-    let mut result = HashMap::new();
-    for (key, key_config) in &config.keys.keys {
-        if key_config.data_type == KeyDataType::Enum {
-            let values = parse_enum_values(key_config);
-            if !values.is_empty() {
-                result.insert(key.clone(), values);
-            }
-        }
-    }
-    result
-}
-
 /// Helper function to check if a value is valid for a given enum key
 pub fn is_valid_enum_value(config: &TomlConfig, key: &str, value: &str) -> bool {
     if let Some(key_config) = config.keys.keys.get(key) {
@@ -95,29 +86,14 @@ pub fn is_valid_enum_value(config: &TomlConfig, key: &str, value: &str) -> bool 
     false
 }
 
-/// Helper function to get all defined keys by their data types
-pub fn get_keys_by_type(config: &TomlConfig) -> HashMap<String, Vec<String>> {
-    let mut result = HashMap::new();
-    result.insert("enum".to_string(), Vec::new());
-    result.insert("integer".to_string(), Vec::new());
-    result.insert("udf".to_string(), Vec::new());
-    result.insert("str_value".to_string(), Vec::new());
-    for (key, key_config) in &config.keys.keys {
-        let type_str = key_config.data_type.as_str().to_string();
-        if let Some(keys) = result.get_mut(&type_str) {
-            keys.push(key.clone());
-        }
-    }
-    result
-}
-
 /// Coerces condition values to the representation their key's configured data type expects.
 ///
 /// Hyperswitch's rule migration serializes numeric-looking literals as `number` values even for
 /// keys this service declares as `str_value` (`card_bin`, `extended_card_bin`), so those rules
 /// would be rejected by [`validate_routing_rule`] and — if stored as-is — could never match at
-/// evaluation time, since the interpreter only compares `str_value` against `str_value`. Any
-/// length/regex constraints on the key still apply to the coerced string during validation.
+/// evaluation time, since the interpreter only compares `str_value` against `str_value`. The same
+/// goes for a `number_array` on a list key. Any length/regex constraints on the key still apply to
+/// the coerced strings during validation.
 pub fn normalize_rule_value_types(algorithm: &mut StaticRoutingAlgorithm, config: &TomlConfig) {
     let StaticRoutingAlgorithm::Advanced(program) = algorithm else {
         return;
@@ -141,17 +117,19 @@ fn normalize_statement_value_types(statement: &mut IfStatement, config: &TomlCon
 }
 
 fn normalize_condition_value_type(condition: &mut Comparison, config: &TomlConfig) {
-    let is_str_value_key = config
-        .keys
-        .keys
-        .get(&condition.lhs)
-        .is_some_and(|key_config| key_config.data_type == KeyDataType::StrValue);
-    if !is_str_value_key {
+    let Some(key_config) = config.keys.keys.get(&condition.lhs) else {
         return;
-    }
+    };
 
-    if let ValueType::Number(number) = &condition.value {
-        condition.value = ValueType::StrValue(number.to_string());
+    match (&key_config.data_type, &condition.value) {
+        (KeyDataType::StrValue, ValueType::Number(number)) => {
+            condition.value = ValueType::StrValue(number.to_string());
+        }
+        (KeyDataType::StrValueArray, ValueType::NumberArray(numbers)) => {
+            condition.value =
+                ValueType::EnumVariantArray(numbers.iter().map(u64::to_string).collect());
+        }
+        _ => {}
     }
 }
 
@@ -204,14 +182,15 @@ pub fn validate_routing_rule(
             }
         }
         StaticRoutingAlgorithm::VolumeContract(contract_config) => {
-            // `test_minutes` cycles are a deployment-level permission, and `deps()` is where the
+            // `test_minutes` cycles are a deployment-level permission, and `Deps::get()` is where the
             // volume-commitment config is already reachable without threading it through every
             // caller. Absent deps — the feature never started — is the closed answer.
-            let allow_test_cycles = crate::decider::gatewaydecider::volume_commitment::deps()
-                .is_some_and(|deps| deps.config.allow_test_cycles);
+            let test_day_secs = crate::decider::gatewaydecider::volume_commitment::Deps::get()
+                .filter(|deps| deps.config.allow_test_cycles)
+                .map(|deps| deps.config.test_day_secs());
             let validation_errors = crate::euclid::volume_contract::validate_volume_contract_config(
                 contract_config,
-                allow_test_cycles,
+                test_day_secs,
             );
             if validation_errors.is_empty() {
                 Ok(ValidationResult::success())
@@ -308,6 +287,17 @@ fn validate_condition(
         ) => {}
         (KeyDataType::Enum, ComparisonType::Equal | ComparisonType::NotEqual) => {}
         (KeyDataType::Enum, _) => {
+            errors.push(ValidationErrorDetails::new(
+                &condition.lhs,
+                "invalid_comparison",
+                format!(
+                    "Invalid comparison type '{}': expected Equal or NotEqual, got {:?}",
+                    condition.lhs, condition.comparison
+                ),
+            ));
+        }
+        (KeyDataType::StrValueArray, ComparisonType::Equal | ComparisonType::NotEqual) => {}
+        (KeyDataType::StrValueArray, _) => {
             errors.push(ValidationErrorDetails::new(
                 &condition.lhs,
                 "invalid_comparison",
@@ -487,6 +477,59 @@ fn validate_condition(
                             &condition.lhs,
                             "length_invalid",
                             e,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // A list key's values ride the enum_variant_array wire type; see KeyDataType::StrValueArray.
+        (KeyDataType::StrValueArray, ValueType::EnumVariantArray(values)) => {
+            if values.is_empty() {
+                errors.push(ValidationErrorDetails::new(
+                    &condition.lhs,
+                    "empty_list",
+                    format!("Invalid key '{}': list must not be empty", condition.lhs),
+                ));
+            } else if values.len() > MAX_LIST_VALUES {
+                errors.push(ValidationErrorDetails::new(
+                    &condition.lhs,
+                    "list_too_long",
+                    format!(
+                        "Invalid key '{}': {} values exceeds the maximum of {}",
+                        condition.lhs,
+                        values.len(),
+                        MAX_LIST_VALUES
+                    ),
+                ));
+            }
+
+            if key_config.has_validation_constraints() {
+                if let Ok(rules) = key_config.build_validation_rules() {
+                    let mut invalid = 0usize;
+                    for (index, value) in values.iter().enumerate() {
+                        let Err(e) = validate_string_value(&condition.lhs, value, &rules) else {
+                            continue;
+                        };
+                        invalid += 1;
+                        // A long upload can fail by the hundred; name a few and count the rest.
+                        if invalid <= MAX_REPORTED_LIST_ERRORS {
+                            errors.push(ValidationErrorDetails::new(
+                                &condition.lhs,
+                                "length_invalid",
+                                format!("Element {}: {}", index + 1, e),
+                            ));
+                        }
+                    }
+                    if invalid > MAX_REPORTED_LIST_ERRORS {
+                        errors.push(ValidationErrorDetails::new(
+                            &condition.lhs,
+                            "length_invalid",
+                            format!(
+                                "and {} further invalid values for key '{}'",
+                                invalid - MAX_REPORTED_LIST_ERRORS,
+                                condition.lhs
+                            ),
                         ));
                     }
                 }
@@ -690,6 +733,14 @@ mod tests {
                 ..key_config(KeyDataType::StrValue)
             },
         );
+        keys.insert(
+            "card_bins".to_string(),
+            KeyConfig {
+                exact_length: Some(6),
+                regex: Some("^[0-9]{6}$".to_string()),
+                ..key_config(KeyDataType::StrValueArray)
+            },
+        );
         keys.insert("amount".to_string(), key_config(KeyDataType::Integer));
         TomlConfig {
             keys: KeysConfig { keys },
@@ -812,6 +863,149 @@ mod tests {
         assert_eq!(
             program.rules[0].statements[0].condition[0].value,
             ValueType::StrValue("411111".to_string())
+        );
+    }
+
+    /// A rule with one `card_bins` condition, for the validator to read.
+    fn list_rule(comparison: &str, value: serde_json::Value) -> RoutingRule {
+        serde_json::from_value(json!({
+            "name": "bin list rule",
+            "created_by": "merchant_1",
+            "algorithm": {
+                "type": "advanced",
+                "data": {
+                    "globals": {},
+                    "default_selection": {
+                        "priority": [{"gateway_name": "stripe", "gateway_id": null}]
+                    },
+                    "metadata": null,
+                    "rules": [{
+                        "name": "rule_1",
+                        "routing_type": "priority",
+                        "output": {"priority": [{"gateway_name": "adyen", "gateway_id": null}]},
+                        "statements": [{
+                            "condition": [{
+                                "lhs": "card_bins",
+                                "comparison": comparison,
+                                "value": value,
+                                "metadata": {}
+                            }],
+                            "nested": null
+                        }]
+                    }]
+                }
+            }
+        }))
+        .expect("list rule payload should deserialize")
+    }
+
+    fn bin_list(count: usize) -> serde_json::Value {
+        let values: Vec<String> = (0..count).map(|index| format!("{index:06}")).collect();
+        json!({"type": "enum_variant_array", "value": values})
+    }
+
+    #[test]
+    fn a_list_condition_accepts_membership_comparisons() {
+        let config = Some(routing_config());
+        for comparison in ["equal", "not_equal"] {
+            let rule = list_rule(comparison, bin_list(3));
+            let result = validate_routing_rule(&rule, &config).expect("validation should run");
+            assert!(result.is_valid, "{comparison}: {:?}", result.errors);
+        }
+    }
+
+    #[test]
+    fn a_list_condition_rejects_ordering_comparisons() {
+        let rule = list_rule("greater_than", bin_list(3));
+        let result =
+            validate_routing_rule(&rule, &Some(routing_config())).expect("validation should run");
+        assert!(!result.is_valid);
+        assert!(result
+            .to_error_message()
+            .contains("expected Equal or NotEqual"));
+    }
+
+    #[test]
+    fn an_empty_list_is_rejected() {
+        let rule = list_rule("equal", bin_list(0));
+        let result =
+            validate_routing_rule(&rule, &Some(routing_config())).expect("validation should run");
+        assert!(!result.is_valid);
+        assert!(result.to_error_message().contains("must not be empty"));
+    }
+
+    #[test]
+    fn a_list_within_the_cap_is_accepted() {
+        let rule = list_rule("equal", bin_list(MAX_LIST_VALUES));
+        let result =
+            validate_routing_rule(&rule, &Some(routing_config())).expect("validation should run");
+        assert!(result.is_valid, "unexpected errors: {:?}", result.errors);
+    }
+
+    #[test]
+    fn a_list_beyond_the_cap_is_rejected() {
+        let rule = list_rule("equal", bin_list(MAX_LIST_VALUES + 1));
+        let result =
+            validate_routing_rule(&rule, &Some(routing_config())).expect("validation should run");
+        assert!(!result.is_valid);
+        assert!(result
+            .to_error_message()
+            .contains(&format!("exceeds the maximum of {MAX_LIST_VALUES}")));
+    }
+
+    #[test]
+    fn an_invalid_element_is_reported_with_its_position() {
+        let rule = list_rule(
+            "equal",
+            json!({"type": "enum_variant_array", "value": ["424242", "4242", "555555"]}),
+        );
+        let result =
+            validate_routing_rule(&rule, &Some(routing_config())).expect("validation should run");
+        assert!(!result.is_valid);
+        let message = result.to_error_message();
+        assert!(message.contains("Element 2"), "{message}");
+        assert!(message.contains("expected 6 characters"), "{message}");
+    }
+
+    #[test]
+    fn a_long_run_of_invalid_elements_is_summarised() {
+        // A bad export can fail by the hundred; the error payload must not grow with it.
+        let values: Vec<String> = (0..50).map(|index| format!("{index:03}")).collect();
+        let rule = list_rule(
+            "equal",
+            json!({"type": "enum_variant_array", "value": values}),
+        );
+        let result =
+            validate_routing_rule(&rule, &Some(routing_config())).expect("validation should run");
+        assert!(!result.is_valid);
+        let named = result
+            .errors
+            .iter()
+            .filter(|error| error.message.starts_with("Element "))
+            .count();
+        assert_eq!(named, MAX_REPORTED_LIST_ERRORS);
+        assert!(result.to_error_message().contains(&format!(
+            "and {} further invalid values",
+            50 - MAX_REPORTED_LIST_ERRORS
+        )));
+    }
+
+    #[test]
+    fn a_number_array_is_coerced_to_strings_for_a_list_key() {
+        // Hyperswitch's migration sends numeric BINs; a list key takes them the same way.
+        let mut rule = list_rule(
+            "equal",
+            json!({"type": "number_array", "value": [411111, 424242]}),
+        );
+
+        normalize_rule_value_types(&mut rule.algorithm, &routing_config());
+
+        let StaticRoutingAlgorithm::Advanced(program) = &rule.algorithm else {
+            panic!("expected advanced algorithm");
+        };
+        assert_eq!(
+            program.rules[0].statements[0].condition[0].value,
+            ValueType::EnumVariantArray(vec!["411111".to_string(), "424242".to_string()])
         );
     }
 }

@@ -1,5 +1,7 @@
 pub mod access;
 pub mod context;
+pub mod scope;
+pub mod two_factor;
 
 use error_stack::{Report, ResultExt};
 use josekit::jws::JwsHeader;
@@ -9,8 +11,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub use context::{AuthContext, AuthKind};
+pub use scope::{
+    authorize, authorize_merchant_id, key_holder, session_merchant, AuthorizedMerchant,
+    MerchantScopeViolation, MerchantScoped,
+};
 
 const KEY_PREFIX: &str = "DE_";
+
+/// The header service callers present the deployment's admin secret in.
+pub const ADMIN_SECRET_HEADER: &str = "x-admin-secret";
+
+/// Set on a request that presented the deployment's admin secret: by `authenticate` on a merchant
+/// route's admin lane, and by `require_admin_secret` on every admin route. A handler that treats
+/// the admin caller differently reads this rather than the header.
+#[derive(Debug, Clone, Copy)]
+pub struct AdminCaller;
+
+/// Whether `headers` carry the deployment's admin secret. An unset secret matches nothing. Compared in
+/// constant time, so the time to reject a guess does not reveal how much of it was right.
+pub fn presents_admin_secret(headers: &axum::http::HeaderMap, expected: &str) -> bool {
+    !expected.is_empty()
+        && headers.get(ADMIN_SECRET_HEADER).is_some_and(|value| {
+            ring::constant_time::verify_slices_are_equal(value.as_bytes(), expected.as_bytes())
+                .is_ok()
+        })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -28,6 +53,8 @@ pub enum AuthError {
     TokenExpired,
     #[error("JWT token is missing required claim: {0}")]
     MissingClaim(&'static str),
+    #[error("JWT token has an invalid claim: {0}")]
+    InvalidClaim(&'static str),
     #[error("Failed to hash password")]
     PasswordHashError,
     #[error("Failed to verify password hash")]
@@ -43,7 +70,7 @@ pub struct JwtClaims {
     pub email: String,
     pub merchant_id: String,
     pub role: String,
-    pub token_type: String,
+    pub token_type: TokenType,
     pub jti: String,
     pub exp: u64,
     pub iat: u64,
@@ -83,7 +110,7 @@ impl JwtClaims {
     pub fn permissions(&self, require_explicit_permissions: bool) -> Vec<Permission> {
         match &self.perms {
             Some(held) => held.clone(),
-            None if require_explicit_permissions && self.token_type == TOKEN_TYPE_HS_REDIRECT => {
+            None if require_explicit_permissions && self.token_type == TokenType::HsRedirect => {
                 Vec::new()
             }
             None => KNOWN_PERMISSIONS.to_vec(),
@@ -153,19 +180,54 @@ impl<'de> serde::Deserialize<'de> for Permission {
     }
 }
 
-pub const TOKEN_TYPE_STANDARD: &str = "standard";
-pub const TOKEN_TYPE_HS_REDIRECT: &str = "hs_redirect";
-/// A platform super-admin viewing another merchant's dashboard. Carries the real admin's identity
-/// (`user_id`/`email`) with `merchant_id` pointing at the target, so actions stay attributable. It
-/// is a cross-merchant session, not a full account session — identity/account operations reject it.
-pub const TOKEN_TYPE_SUPER_ADMIN_VIEW: &str = "super_admin_view";
+/// What kind of session a token carries.
+///
+/// A closed set, so a value this build does not know fails verification instead of being read as
+/// one of these, and every check on it is an exhaustive match that a new variant must answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenType {
+    /// A user signed in to Decision Engine itself
+    Standard,
+    /// A session handed over from Hyperswitch
+    HsRedirect,
+    /// A platform super-admin viewing another merchant's dashboard. Carries the real admin's
+    /// identity (`user_id`/`email`) with `merchant_id` pointing at the target, so actions stay
+    /// attributable. It is a cross-merchant session, not a full account session, and
+    /// identity/account operations reject it.
+    SuperAdminView,
+}
+
+impl TokenType {
+    /// The claim value on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::HsRedirect => "hs_redirect",
+            Self::SuperAdminView => "super_admin_view",
+        }
+    }
+
+    /// The type a claim value names, or `None` for one this build does not issue.
+    pub fn from_claim(value: &str) -> Option<Self> {
+        [Self::Standard, Self::HsRedirect, Self::SuperAdminView]
+            .into_iter()
+            .find(|token_type| token_type.as_str() == value)
+    }
+}
+
+impl std::fmt::Display for TokenType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 pub fn generate_jwt(
     user_id: &str,
     email: &str,
     merchant_id: &str,
     role: &str,
-    token_type: &str,
+    token_type: TokenType,
     secret: &str,
     expiry_seconds: u64,
 ) -> Result<String, Report<AuthError>> {
@@ -192,7 +254,7 @@ pub fn generate_scoped_jwt(
     email: &str,
     merchant_id: &str,
     role: &str,
-    token_type: &str,
+    token_type: TokenType,
     grant: Option<&crate::types::merchant::hierarchy::ScopeGrant>,
     perms: Option<&[Permission]>,
     secret: &str,
@@ -228,7 +290,7 @@ pub fn generate_scoped_jwt(
     payload
         .set_claim(
             "token_type",
-            Some(serde_json::Value::String(token_type.to_string())),
+            Some(serde_json::Value::String(token_type.as_str().to_string())),
         )
         .change_context(AuthError::JwtClaimError)?;
     payload
@@ -318,12 +380,15 @@ pub fn verify_jwt(token: &str, secret: &str) -> Result<JwtClaims, Report<AuthErr
         .claim("iat")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| Report::new(AuthError::MissingClaim("iat")))?;
-    // Fall back to "standard" so existing tokens issued before this field was added remain valid.
-    let token_type = payload
-        .claim("token_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or(TOKEN_TYPE_STANDARD)
-        .to_string();
+    // Required, and only a value this build issues. A token without one is never read as a
+    // standard session, and an unknown one is never read as some other type
+    let token_type = match payload.claim("token_type") {
+        None => return Err(Report::new(AuthError::MissingClaim("token_type"))),
+        Some(value) => value
+            .as_str()
+            .and_then(TokenType::from_claim)
+            .ok_or_else(|| Report::new(AuthError::InvalidClaim("token_type")))?,
+    };
     // An unreadable grant reads as absent, which callers treat as covering `merchant_id` alone —
     // the narrowest access, and the same as a token minted before grants existed.
     let grant = payload
@@ -358,6 +423,18 @@ pub fn verify_password(password: &str, hash: &str) -> Result<bool, Report<AuthEr
     bcrypt::verify(password, hash).change_context(AuthError::PasswordVerifyError)
 }
 
+/// Spends what [`verify_password`] spends on a real hash, for a login whose email matches no
+/// user, so response time does not show whether the account exists.
+pub fn verify_password_for_unknown_user(password: &str) {
+    static UNMATCHABLE_HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    // Hashed from a random value at first use, so no password can be known to match it.
+    let hash =
+        UNMATCHABLE_HASH.get_or_init(|| hash_password(&Uuid::new_v4().simple().to_string()).ok());
+    if let Some(hash) = hash {
+        let _ = bcrypt::verify(password, hash);
+    }
+}
+
 pub fn validate_password_strength(password: &str) -> Result<(), Report<AuthError>> {
     if password.chars().count() < 10 {
         return Err(Report::new(AuthError::WeakPassword)
@@ -385,6 +462,9 @@ pub fn generate_api_key() -> String {
     format!("{}{}", KEY_PREFIX, hex::encode(combined))
 }
 
+/// Looked up by `key_hash.eq(..)` on an indexed column, so the digest must be deterministic and
+/// Argon2 or bcrypt cannot be used. Two UUIDv4s of entropy put brute force out of reach anyway.
+/// A peppered HMAC is the only upgrade that keeps the lookup, as defence-in-depth.
 pub fn hash_api_key(key: &str) -> String {
     let digest = digest::digest(&digest::SHA256, key.as_bytes());
     hex::encode(digest.as_ref())
@@ -398,6 +478,38 @@ pub fn extract_key_prefix(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_admin_secret_header_presents_the_admin_secret() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("secret"));
+        headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
+        assert!(!presents_admin_secret(&headers, "secret"));
+        headers.insert(ADMIN_SECRET_HEADER, HeaderValue::from_static("wrong"));
+        assert!(!presents_admin_secret(&headers, "secret"));
+        headers.insert(ADMIN_SECRET_HEADER, HeaderValue::from_static("secret"));
+        assert!(presents_admin_secret(&headers, "secret"));
+    }
+
+    #[test]
+    fn only_the_whole_secret_matches() {
+        use axum::http::{HeaderMap, HeaderValue};
+        for guess in ["secre", "secrets", "secreT", " secret", ""] {
+            let mut headers = HeaderMap::new();
+            headers.insert(ADMIN_SECRET_HEADER, HeaderValue::from_static(guess));
+            assert!(!presents_admin_secret(&headers, "secret"), "{guess:?}");
+        }
+    }
+
+    #[test]
+    fn an_unset_admin_secret_matches_nothing() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        assert!(!presents_admin_secret(&headers, ""));
+        headers.insert(ADMIN_SECRET_HEADER, HeaderValue::from_static(""));
+        assert!(!presents_admin_secret(&headers, ""));
+    }
 
     use crate::types::merchant::hierarchy::{GrantLevel, ScopeGrant};
 
@@ -414,7 +526,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             None,
             Some(&perms),
             TEST_SECRET,
@@ -438,7 +550,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             None,
             Some(&perms),
             TEST_SECRET,
@@ -461,7 +573,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             None,
             None,
             TEST_SECRET,
@@ -484,7 +596,7 @@ mod tests {
         // The flag is about Hyperswitch callers. A dashboard user signing in to Decision Engine
         // itself has no Hyperswitch in the picture, so turning it on must not lock them out —
         // which is what would happen if these tokens were minted without a list.
-        for token_type in [TOKEN_TYPE_STANDARD, TOKEN_TYPE_SUPER_ADMIN_VIEW] {
+        for token_type in [TokenType::Standard, TokenType::SuperAdminView] {
             let token = generate_jwt(
                 "user_1",
                 "a@b.com",
@@ -518,7 +630,7 @@ mod tests {
             email: "a@b.com".to_string(),
             merchant_id: "merc_1".to_string(),
             role: "admin".to_string(),
-            token_type: TOKEN_TYPE_STANDARD.to_string(),
+            token_type: TokenType::Standard,
             jti: "jti".to_string(),
             exp: 0,
             iat: 0,
@@ -552,7 +664,7 @@ mod tests {
             "",
             "pro_1",
             "admin",
-            TOKEN_TYPE_HS_REDIRECT,
+            TokenType::HsRedirect,
             Some(&grant),
             None,
             TEST_SECRET,
@@ -572,7 +684,7 @@ mod tests {
             "a@b.com",
             "merc_1",
             "admin",
-            TOKEN_TYPE_STANDARD,
+            TokenType::Standard,
             TEST_SECRET,
             60,
         )
@@ -593,7 +705,7 @@ mod tests {
             ("email", ""),
             ("merchant_id", "pro_1"),
             ("role", "admin"),
-            ("token_type", TOKEN_TYPE_HS_REDIRECT),
+            ("token_type", TokenType::HsRedirect.as_str()),
             ("jti", "some-jti"),
         ] {
             payload
