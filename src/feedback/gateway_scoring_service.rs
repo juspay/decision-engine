@@ -1554,13 +1554,20 @@ mod tests {
             false,
             Some("processor_decline_unauthorized"),
         );
-        assert_eq!(gsm_scoring_category(&info), GsmScoringCategory::IssuerDecline);
+        assert_eq!(
+            gsm_scoring_category(&info),
+            GsmScoringCategory::IssuerDecline
+        );
         assert!(is_gateway_healthy_failure(&info));
     }
 
     #[test]
     fn explicit_client_and_merchant_categories_skip_penalty() {
-        for category in ["client_error", "issue_with_payment_method", "merchant_error"] {
+        for category in [
+            "client_error",
+            "issue_with_payment_method",
+            "merchant_error",
+        ] {
             assert!(is_gateway_healthy_failure(&gsm_info_with_category(
                 Some("Technical issue with PSP"),
                 false,
