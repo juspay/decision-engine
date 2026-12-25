@@ -192,6 +192,12 @@ pub enum Currency {
     XXX,
     ZMW,
     ZWL,
+    // Codes hyperswitch sends that this list missed: RON, and the redenominated MRU/SLE/STN/VES.
+    MRU,
+    RON,
+    SLE,
+    STN,
+    VES,
 }
 
 impl Currency {
@@ -374,6 +380,11 @@ impl Currency {
             Self::XXX => "XXX",
             Self::ZMW => "ZMW",
             Self::ZWL => "ZWL",
+            Self::MRU => "MRU",
+            Self::RON => "RON",
+            Self::SLE => "SLE",
+            Self::STN => "STN",
+            Self::VES => "VES",
         }
     }
 
@@ -557,7 +568,33 @@ impl Currency {
             "XXX" => Ok(Self::XXX),
             "ZMW" => Ok(Self::ZMW),
             "ZWL" => Ok(Self::ZWL),
+            "MRU" => Ok(Self::MRU),
+            "RON" => Ok(Self::RON),
+            "SLE" => Ok(Self::SLE),
+            "STN" => Ok(Self::STN),
+            "VES" => Ok(Self::VES),
             _ => Err(ApiError::ParsingError("Invalid Currency")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Currency;
+
+    /// A currency a routing rule may name must also parse on the decide path; the two lists drifted.
+    #[test]
+    fn every_routing_currency_parses() {
+        let document: toml::Value = toml::from_str(include_str!("../../config/development.toml"))
+            .expect("development.toml parses");
+        let values = document["routing_config"]["keys"]["currency"]["values"]
+            .as_str()
+            .expect("the currency key lists its values");
+        for code in values.split(',').map(str::trim) {
+            assert!(
+                Currency::text_to_curr(code).is_ok(),
+                "`{code}` is a routing value but not a `Currency` variant"
+            );
         }
     }
 }

@@ -1,17 +1,7 @@
 use crate::app::get_tenant_app_state;
+use crate::generics::Repository;
+use crate::storage::backend::schema::emi_bank_code::dsl;
 use crate::storage::types::EmiBankCode as DBEmiBankCode;
-use time::PrimitiveDateTime;
-// use db::storageprelude::LocalTime;
-// use eulerhs::language::MonadFlow;
-// use eulerhs::extra::combinators::to_domain_all;
-// use types::utils::dbconfig::get_euler_db_conf;
-// use db::eulermeshimpl::mesh_config;
-// use sequelize::{Clause, Term, Where};
-#[cfg(feature = "mysql")]
-use crate::storage::schema::emi_bank_code::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::emi_bank_code::dsl;
-use diesel::associations::HasTable;
 use diesel::*;
 use serde::{Deserialize, Serialize};
 use std::clone::Clone;
@@ -20,6 +10,7 @@ use std::fmt::Debug;
 use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
+use time::PrimitiveDateTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbcPId {
@@ -56,12 +47,7 @@ impl From<DBEmiBankCode> for EmiBankCode {
 pub async fn findEmiBankCodeByEMIBank(bank_name: &str) -> Vec<DBEmiBankCode> {
     // Try to find the EMI bank codes using diesel
     let app_state = get_tenant_app_state().await;
-    match crate::generics::generic_find_all::<<DBEmiBankCode as HasTable>::Table, _, _>(
-        &app_state.db,
-        dsl::emi_bank.eq(bank_name.to_owned()),
-    )
-    .await
-    {
+    match DBEmiBankCode::find_all(&app_state.db, dsl::emi_bank.eq(bank_name.to_owned())).await {
         Ok(db_results) => db_results
             .into_iter()
             .map(|db_emi_bank_code: DBEmiBankCode| db_emi_bank_code)
@@ -71,23 +57,3 @@ pub async fn findEmiBankCodeByEMIBank(bank_name: &str) -> Vec<DBEmiBankCode> {
 }
 
 // #TOD implement db calls --done
-
-// pub async fn findEmiBankCodeDB(
-//     where_clause: Where<DB::EmiBankCodeT>,
-// ) -> Result<Vec<DB::EmiBankCode>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::EmiBankCodeT>().await?;
-//     find_all_rows(db_conf, mesh_config(), where_clause).await
-// }
-
-// pub async fn findEmiBankCodeByEMIBank(
-//     bank_name: String,
-// ) -> Result<Vec<EmiBankCode>, MeshError> {
-//     let where_clause = vec![Clause::Is(DB::emiBank, Term::Eq(bank_name))];
-//     let either_emi_bank_code = findEmiBankCodeDB(where_clause).await;
-//     to_domain_all(
-//         either_emi_bank_code,
-//         parseEmiBankCode,
-//         "findEmiBankCodeByEMIBank",
-//         "parseEmiBankCode",
-//     )
-// }

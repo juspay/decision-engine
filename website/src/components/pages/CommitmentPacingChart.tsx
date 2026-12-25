@@ -16,7 +16,7 @@ import { CommitmentConnectorSeries } from '../../types/api'
 import { NEUTRAL_INK, SECS_PER_DAY, bucketsPerDay, formatAchieved, formatMoney, formatMoneyExact, isTestCycle, pctOfGoal } from './volumeCommitmentChartBits'
 
 /** Where a PSP stands against its promise, as the chart marks it. */
-export type PacingStatus = 'met' | 'steering' | 'on_pace' | 'eliminated' | 'missed' | 'pending'
+export type PacingStatus = 'met' | 'steering' | 'priced_out' | 'on_pace' | 'eliminated' | 'missed' | 'expired' | 'pending'
 
 const DROP_COLOR = '#dc2626'
 const STEER_COLOR = '#d97706'
@@ -1122,6 +1122,8 @@ export function CommitmentContractCards({
             ? { text: 'Met', cls: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300' }
             : status === 'steering'
               ? { text: 'Steering', cls: 'bg-amber-500/10 text-amber-600 dark:text-amber-300' }
+              : status === 'priced_out'
+                ? { text: 'Reward too small', cls: 'bg-slate-500/10 text-slate-600 dark:text-slate-300' }
               : status === 'eliminated'
                 ? { text: 'Eliminated', cls: 'bg-red-500/10 text-red-600 dark:text-red-300' }
                 : status === 'missed'

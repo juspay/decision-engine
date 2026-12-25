@@ -1,4 +1,5 @@
 use crate::error::ApiError;
+use crate::generics::Repository;
 use serde::{Deserialize, Serialize};
 use time::PrimitiveDateTime;
 // use db::eulermeshimpl::meshConfig;
@@ -11,24 +12,13 @@ use std::string::String;
 use std::vec::Vec;
 // use std::time::{LocalTime, UTCTime};
 use crate::types::merchant::id::{to_optional_merchant_id, MerchantId};
-// use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, liftEither, parseField, project, toUTC};
-// use eulerhs::extra::combinators::toDomainAll;
-// use eulerhs::language::MonadFlow;
-// use named::{self, Named};
-// use prelude::hiding::{id};
-// use sequelize::{Clause, Term};
-// use test::quickcheck::Arbitrary;
 use crate::types::txn_details::types::TxnObjectType;
 // use data::text::encoding::encodeUtf8;
 use crate::types::card::card_type::CardType;
 // use eulerhs::extra::aeson::aesonOmitNothingFields;
 use crate::storage::types::GatewayOutage as DBGatewayOutage;
 
-#[cfg(feature = "mysql")]
-use crate::storage::schema::gateway_outage::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::gateway_outage::dsl;
-use diesel::associations::HasTable;
+use crate::storage::backend::schema::gateway_outage::dsl;
 use diesel::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,7 +119,7 @@ pub async fn getPotentialGwOutagesDB(
 ) -> Result<Vec<DBGatewayOutage>, crate::generics::MeshError> {
     // Query gateway outages that are currently active
     let app_state = get_tenant_app_state().await;
-    crate::generics::generic_find_all::<<DBGatewayOutage as HasTable>::Table, _, DBGatewayOutage>(
+    DBGatewayOutage::find_all(
         &app_state.db,
         dsl::start_time
             .lt(time_now)
@@ -151,32 +141,3 @@ pub async fn getPotentialGwOutages(time_now: PrimitiveDateTime) -> Vec<GatewayOu
 }
 
 // #TOD Implement DB Calls
-
-// pub fn getPotentialGwOutagesDB<M: MonadFlow>(
-//     time_now: LocalTime,
-// ) -> Result<Vec<DB::GatewayOutage>, MeshError> {
-//     let db_conf = getEulerDbConf::<DB::GatewayOutageT>();
-//     findAllRows(
-//         db_conf,
-//         meshConfig,
-//         vec![
-//             Clause::And(vec![
-//                 Clause::Is(DB::startTime, Term::LessThan(time_now)),
-//                 Clause::Is(DB::endTime, Term::GreaterThan(time_now)),
-//                 Clause::Is(DB::gateway, Term::Not(Term::Eq(None))),
-//             ]),
-//         ],
-//     )
-// }
-
-// pub fn getPotentialGwOutages<M: MonadFlow>(
-//     time_now: LocalTime,
-// ) -> Vec<GatewayOutage> {
-//     let res = getPotentialGwOutagesDB(time_now);
-//     toDomainAll(
-//         res,
-//         GatewayOutage::parseGatewayOutage,
-//         Named::new("getPotentialGwOutages"),
-//         Named::new("parseGatewayOutage"),
-//     )
-// }

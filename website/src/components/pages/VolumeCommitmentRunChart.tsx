@@ -12,6 +12,7 @@ import {
   pacingWindows,
 } from './CommitmentPacingChart'
 import { VolumeContractFeatureNotice } from './VolumeContractFeatureNotice'
+import { contractRunPlan } from '../../lib/contractRunPlan'
 import type { BlockedCommitment, SteerBlock } from '../../types/api'
 import {
   SECS_PER_DAY,
@@ -23,27 +24,23 @@ import {
   pctOfGoal,
   toMajorUnits,
   isTestCycle as isTestCycleOf,
+  EXPIRED_HINT,
 } from './volumeCommitmentChartBits'
 
 /**
  * What a run has to be given to drive traffic at the contract: the PSPs the document names, so
- * every payment is one the commitments can compete for, and the ticket each payment carries.
- *
- * No pace. This used to carry one too, derived from the contract's declared daily volume, which
- * made a contract run at a rate no other simulation on this page runs at — one payment a second
- * where the rest go as fast as the backend answers. The contract's own figures are calibrated to
- * the ordinary rate instead, so a contract demo and a routing demo push traffic the same way and
- * only the promises differ.
- *
- * The ticket stays, because rate and ticket are not interchangeable here: how fast payments go is
- * this page's business, but how much each one is worth is what every target on this card is
- * measured in.
+ * every payment is one the commitments can compete for, and the rate × ticket that delivers the
+ * declared daily volume (`contractRunPlan`).
  */
 export type ContractRunPreset = {
   gateways: string[]
   /** Major units per payment, or null when the contract declares no daily volume to derive it
-   *  from — the page then keeps whatever amount it was already set to. */
+   *  from — the page then keeps whatever amount and rate it was already set to. */
   ticket: number | null
+  /** Payments per second the run is throttled to. */
+  rate: number | null
+  /** Payments that fill a test cycle; null on a calendar cycle. */
+  totalPayments: number | null
 }
 
 /** What this card counted for one PSP over the run. */
@@ -151,23 +148,21 @@ function isDenial(gate: SteerBlock): gate is DenialGate {
   return gate !== 'ALREADY_CHOSEN'
 }
 
+/** The gate that denied a commitment most often, with how many payments it denied. */
+export function topDenial(
+  blocked: Partial<Record<SteerBlock, number>> | undefined,
+): [DenialGate, number] | undefined {
+  return Object.entries(blocked ?? {})
+    .filter((entry): entry is [DenialGate, number] => isDenial(entry[0] as SteerBlock))
+    .sort((a, b) => b[1] - a[1])[0]
+}
+
 /**
  * Tighter than the default polls while someone is watching a run; a test cycle is only minutes,
  * and its series is bucketed by the second, so the poll is what decides how often those points
  * actually reach the chart.
  */
 const RUN_POLL_MS = 2_000
-
-/**
- * Payments a second the simulator sustains once a run is going, which is what turns the contract's
- * declared daily volume into a per-payment ticket.
- *
- * A constant rather than the TPS control, because the run is not throttled to it: payments go as
- * fast as the backend answers, and TPS only sizes the batch. Held a little under the ~24/s
- * measured so a slower machine sends slightly larger tickets and still delivers the declared rate,
- * which is the same margin the shipped sample targets are chosen with.
- */
-const SIMULATOR_PAYMENTS_PER_SEC = 20
 
 /**
  * A steer rate at or above this takes every payment its PSP is allowed to take, so nothing is left
@@ -216,10 +211,22 @@ function StatusBadge({ row }: { row: Row }) {
       ) : (
         <Badge variant="orange">Steering · {(row.steerRate * 100).toFixed(0)}% of eligible</Badge>
       )
+    case 'priced_out':
+      return (
+        <span title={`Each steer would give up more approval than the reward pays for: ${row.noSteerReason}.`}>
+          <Badge variant="gray">Reward too small to steer</Badge>
+        </span>
+      )
     case 'on_pace':
       return <Badge variant="green">On pace</Badge>
     case 'missed':
       return <Badge variant="gray">Missed</Badge>
+    case 'expired':
+      return (
+        <span title={EXPIRED_HINT}>
+          <Badge variant="gray">Expired</Badge>
+        </span>
+      )
     default:
       return <Badge variant="gray">Pending forecast</Badge>
   }
@@ -295,7 +302,8 @@ export function VolumeCommitmentRunChart({
     runCycleStart.current && liveCycleStart && liveCycleStart !== runCycleStart.current,
   )
   // Before the first run there is nothing kept, so the contract's current standing is what shows.
-  if ((isSimulating || !kept.current) && !rolled) {
+  // `?.pacing`: a payload with nothing loaded yet is not one to keep, or a cold page freezes empty.
+  if ((isSimulating || !kept.current?.pacing) && !rolled) {
     runCycleStart.current = liveCycleStart
     kept.current = live
   }
@@ -421,6 +429,12 @@ export function VolumeCommitmentRunChart({
         dropped?.achieved ??
         seriesFor?.points.reduce((s, p) => s + p.total, 0) ??
         0
+      // The gate that denied this commitment most often. One reason, not a tally: the row is a
+      // line of text, and the dominant gate is the one that explains the zero.
+      const denial = steered === 0 ? topDenial(counted?.blocked) : undefined
+      const noSteerReason = denial ? (GATE_REASONS[denial[0]] ?? GATE_REASONS.UNKNOWN)(denial[1]) : undefined
+      // Every steer would cost more approval than the reward pays for, so it is not really steering.
+      const pricedOut = denial?.[0] === 'OUTSIDE_TOLERANCE'
       const status: PacingStatus = goal > 0 && achieved >= goal
         ? 'met'
         : cycleOver
@@ -429,19 +443,13 @@ export function VolumeCommitmentRunChart({
             ? 'eliminated'
             : live
               ? live.steering
-                ? 'steering'
+                ? pricedOut
+                  ? 'priced_out'
+                  : 'steering'
                 : 'on_pace'
-              : 'pending'
-      // The gate that denied this commitment most often. One reason, not a tally: the row is a
-      // line of text, and the dominant gate is the one that explains the zero.
-      let noSteerReason: string | undefined
-      if (steered === 0) {
-        const top = Object.entries(counted?.blocked ?? {})
-          .filter((entry): entry is [DenialGate, number] => isDenial(entry[0] as SteerBlock))
-          .sort((a, b) => b[1] - a[1])[0]
-        if (top) noSteerReason = GATE_REASONS[top[0]]?.(top[1]) ?? GATE_REASONS.UNKNOWN(top[1])
-      }
-
+              : view.pacing?.expired
+                ? 'expired'
+                : 'pending'
       // Who, if anyone, is soaking up every payment this one is waiting for.
       const blockedBy =
         live?.steering
@@ -469,7 +477,7 @@ export function VolumeCommitmentRunChart({
         blockedBy,
       }
     })
-  }, [pacing.data, connectors, tally, colorFor, cycleOver])
+  }, [pacing.data, view.pacing?.expired, connectors, tally, colorFor, cycleOver])
 
   const statusFor = useCallback(
     (name: string): PacingStatus => rows.find((r) => r.name === name)?.status ?? 'pending',
@@ -543,23 +551,26 @@ export function VolumeCommitmentRunChart({
   // amount rewritten underneath it.
   //
   // `expectedDailyTraffic` is a rate — so much value per contract day — and it is the figure every
-  // goal on this card is sized against. Divided by the payments a contract day actually carries,
-  // it gives the ticket that makes the declaration true. A run sending anything else races
-  // promises priced for a different amount of money: at the shipped sample's $200k a contract day
-  // the ticket is $1,000, so the page's own $10-$100 range would deliver a small fraction of the
-  // cycle the targets assume and every commitment would read as unreachable from day 0.
+  // goal on this card is sized against; rate × ticket is set to deliver it.
   const contractDaySecs = view.pacing?.daySecs ?? SECS_PER_DAY
   const declaredDaily = view.pacing?.expectedDailyTraffic ?? 0
-  const paymentsPerContractDay = Math.max(1, SIMULATOR_PAYMENTS_PER_SEC * contractDaySecs)
-  const ticket =
-    declaredDaily > 0
-      ? Math.max(
-          0.01,
-          Math.round((toMajorUnits(declaredDaily, currency) / paymentsPerContractDay) * 100) / 100,
-        )
-      : null
-  const preset = useRef<ContractRunPreset>({ gateways: [], ticket: null })
-  preset.current = { gateways: rows.map((r) => r.name), ticket }
+  // A test cycle is restarted for the run, so the run lasts the whole cycle.
+  const runSecs = isTestCycleOf(contractDaySecs)
+    ? (view.pacing?.daysTotal ?? 0) * contractDaySecs
+    : null
+  const plan = contractRunPlan(toMajorUnits(declaredDaily, currency), contractDaySecs, runSecs)
+  const preset = useRef<ContractRunPreset>({
+    gateways: [],
+    ticket: null,
+    rate: null,
+    totalPayments: null,
+  })
+  preset.current = {
+    gateways: rows.map((r) => r.name),
+    ticket: plan?.ticket ?? null,
+    rate: plan?.rate ?? null,
+    totalPayments: plan?.totalPayments ?? null,
+  }
   const onLoadRef = useRef(onLoad)
   onLoadRef.current = onLoad
   const appliedCycle = useRef<string | null>(null)

@@ -1,25 +1,12 @@
-use serde::{Deserialize, Serialize};
-// use db::eulermeshimpl::meshConfig;
-// use db::mesh::internal;
-// use control::category;
 use crate::app::get_tenant_app_state;
 use crate::error::ApiError;
+use crate::generics::Repository;
 use crate::storage::types::GatewayBankEmiSupportV2 as DBGatewayBankEmiSupportV2;
+use serde::{Deserialize, Serialize};
 use std::string::String;
 use std::vec::Vec;
-// use types::utils::dbconfig::getEulerDbConf;
-// use juspay::extra::parsing::{Parsed, Step, liftPure, mandated, nonNegative, parseField, project};
-// use eulerhs::extra::combinators::toDomainAll;
-// use eulerhs::language::MonadFlow;
-// use named::*;
-// use sequelize::{Clause, Term};
-// use test::quickcheck::Arbitrary;
 
-#[cfg(feature = "mysql")]
-use crate::storage::schema::gateway_bank_emi_support_v2::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::gateway_bank_emi_support_v2::dsl;
-use diesel::associations::HasTable;
+use crate::storage::backend::schema::gateway_bank_emi_support_v2::dsl;
 use diesel::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,11 +55,7 @@ pub async fn get_gateway_bank_emi_support_v2_db(
     let app_state = get_tenant_app_state().await;
 
     // Use Diesel's query builder with multiple conditions
-    crate::generics::generic_find_all::<
-        <DBGatewayBankEmiSupportV2 as HasTable>::Table,
-        _,
-        DBGatewayBankEmiSupportV2,
-    >(
+    DBGatewayBankEmiSupportV2::find_all(
         &app_state.db,
         dsl::juspay_bank_code_id
             .eq(jbc_id)
@@ -103,44 +86,3 @@ pub async fn get_gateway_bank_emi_support_v2(
 }
 
 // #TOD implement db calls
-
-// pub async fn getGatewayBankEmiSupportV2DB(
-//     jbc_id: i64,
-//     gws: Vec<Gateway>,
-//     scp: String,
-//     ct: String,
-//     ten: i32,
-// ) -> Result<Vec<db::storage::types::gatewaybankemisupportv2::GatewayBankEmiSupportV2>, MeshError> {
-//     let db_conf = getEulerDbConf::<db::storage::types::gatewaybankemisupportv2::GatewayBankEmiSupportV2T>().await?;
-//     let t_gws: Vec<String> = gws.into_iter().map(gateway_to_text).collect();
-//     findAllRows(
-//         db_conf,
-//         meshConfig,
-//         vec![Clause::And(vec![
-//             Clause::Is("juspayBankCodeId", Term::Eq(jbc_id)),
-//             Clause::Is("gateway", Term::In(t_gws)),
-//             Clause::Is("scope", Term::Eq(scp)),
-//             Clause::Is("cardType", Term::Eq(ct)),
-//             Clause::Is("tenure", Term::Eq(ten)),
-//         ])],
-//     )
-//     .await
-// }
-
-// pub async fn getGatewayBankEmiSupportV2(
-//     jbc_id: i64,
-//     gws: Vec<Gateway>,
-//     scp: String,
-//     ct: String,
-//     ten: i32,
-// ) -> Result<Vec<GatewayBankEmiSupportV2>, MeshError> {
-//     let res = getGatewayBankEmiSupportV2DB(jbc_id, gws, scp, ct, ten).await?;
-//     toDomainAll(
-//         res,
-//         parseGatewayBankEmiSupportV2,
-//         named::named! {
-//             function_name: "getGatewayBankEmiSupportV2",
-//             parser_name: "parseGatewayBankEmiSupportV2",
-//         },
-//     )
-// }

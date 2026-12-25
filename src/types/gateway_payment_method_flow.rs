@@ -1,4 +1,5 @@
 use crate::app::get_tenant_app_state;
+use crate::generics::Repository;
 use crate::types::country::country_iso::CountryISO;
 use crate::types::payment::payment_method::{to_payment_method_id, PaymentMethodId};
 use crate::types::payment_flow::*;
@@ -10,27 +11,13 @@ use std::vec::Vec;
 // use types::payment::payment_method::to_payment_method_id;
 // use types::utils::dbconfig::get_euler_db_conf;
 use crate::storage::types::{BitBool, GatewayPaymentMethodFlow as DBGatewayPaymentMethodFlow};
-// use db::common::types::paymentflows as PFTypes;
-// use gpf::GatewayPaymentFlowId;
-// use gpf::to_gateway_payment_flow_id;
-// use juspay_extra::parsing::{Parsed, Step, around, non_empty_text, parse_field, project, to_utc};
-// use juspay_extra::non_empty_text::NonEmptyText;
-// use juspay_extra::non_empty_text::newtype_net_prism;
 use crate::types::bank_code::{to_bank_code_id, BankCodeId};
 
 use super::country::country_iso::country_iso_to_text;
 use super::gateway_payment_flow::GatewayPaymentFlowId;
 use super::payment_flow::PaymentFlow;
+use crate::storage::backend::schema::gateway_payment_method_flow::dsl;
 use crate::types::gateway_payment_flow::to_gateway_payment_flow_id;
-// use eulerhs::language::MonadFlow;
-// use db::mesh::internal::{MeshError, find_all_rows};
-// use eulerhs::extra::combinators::to_domain_all;
-// use db::eulermeshimpl::mesh_config;
-#[cfg(feature = "mysql")]
-use crate::storage::schema::gateway_payment_method_flow::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::gateway_payment_method_flow::dsl;
-use diesel::associations::HasTable;
 use diesel::*;
 
 // #TODO type for nonempty text
@@ -146,11 +133,7 @@ pub async fn find_all_gpmf_by_gateway_payment_flow_payment_method_db(
     let pf_id_text = payment_flows_to_text(&pf_id);
 
     // Use Diesel's query builder with multiple conditions
-    crate::generics::generic_find_all::<
-        <DBGatewayPaymentMethodFlow as HasTable>::Table,
-        _,
-        DBGatewayPaymentMethodFlow,
-    >(
+    DBGatewayPaymentMethodFlow::find_all(
         &app_state.db,
         dsl::gateway
             .eq_any(gw_ls)
@@ -180,44 +163,6 @@ pub async fn find_all_gpmf_by_gateway_payment_flow_payment_method(
 
 // #TOD implement db calls (only 1st & 2nd function required)
 
-// pub async fn find_all_gpmf_by_gateway_payment_flow_payment_method_db(
-//     gw: Vec<Gateway>,
-//     pm_id: PaymentMethodId,
-//     pf_id: PFTypes::PaymentFlow,
-// ) -> Result<Vec<DB::GatewayPaymentMethodFlow>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::GatewayPaymentMethodFlowT>().await?;
-//     let gw_ls = gw.iter().map(|g| gateway_to_text(g)).collect::<Vec<_>>();
-//     let pm_id_text = pm_id.un_payment_method_id();
-//     let pf_id_text = review(GPF::payment_flow_text(), pf_id);
-
-//     find_all_rows(
-//         db_conf,
-//         mesh_config(),
-//         vec![And(vec![
-//             Is(DB::gateway(), In(gw_ls)),
-//             Is(DB::paymentMethodId(), Eq(Some(pm_id_text))),
-//             Is(DB::paymentFlowId(), Eq(pf_id_text)),
-//             Is(DB::disabled(), Eq(false)),
-//         ])],
-//     )
-//     .await
-// }
-
-// pub async fn find_all_gpmf_by_gateway_payment_flow_payment_method(
-//     gw: Vec<Gateway>,
-//     pm_id: PaymentMethodId,
-//     pf_id: PFTypes::PaymentFlow,
-// ) -> Vec<GatewayPaymentMethodFlow> {
-//     let db_res = find_all_gpmf_by_gateway_payment_flow_payment_method_db(gw, pm_id, pf_id).await?;
-//     to_domain_all(
-//         db_res,
-//         parse_gateway_payment_method_flow,
-//         "findGPMFByGatewayPaymentFlowPaymentMethod",
-//         "parseGatewayPaymentMethodFlow",
-//     )
-//     .await
-// }
-
 pub async fn find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid_db(
     country_code: CountryISO,
     gw_ls: Vec<String>,
@@ -234,11 +179,7 @@ pub async fn find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid_db(
     let pmt_text = pmt;
 
     // Use Diesel's query builder with multiple conditions
-    crate::generics::generic_find_all::<
-        <DBGatewayPaymentMethodFlow as HasTable>::Table,
-        _,
-        DBGatewayPaymentMethodFlow,
-    >(
+    DBGatewayPaymentMethodFlow::find_all(
         &app_state.db,
         dsl::gateway
             .eq_any(gw_ls)
@@ -249,25 +190,4 @@ pub async fn find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid_db(
             .and(dsl::payment_method_type.eq(Some(pmt_text))),
     )
     .await
-}
-
-pub async fn find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid(
-    country_code: CountryISO,
-    gw: Vec<String>,
-    pf_id: PaymentFlow,
-    pmt: String,
-    jbc_id: BankCodeId,
-) -> Vec<GatewayPaymentMethodFlowF> {
-    // Call the DB function and handle the results
-    match find_all_gpmf_by_country_code_gw_pf_id_pmt_jbcid_db(country_code, gw, pf_id, pmt, jbc_id)
-        .await
-    {
-        Ok(db_results) => db_results
-            .into_iter()
-            .filter_map(|db_record: DBGatewayPaymentMethodFlow| {
-                GatewayPaymentMethodFlowF::try_from(db_record).ok()
-            })
-            .collect(),
-        Err(_) => Vec::new(), // Silently handle any errors by returning empty vec
-    }
 }

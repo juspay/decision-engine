@@ -15,28 +15,41 @@ const OVER_HOUR_MS: i64 = HOUR_MS + 1;
 const OVER_TWELVE_HOURS_MS: i64 = TWELVE_HOURS_MS + 1;
 const OVER_DAY_MS: i64 = DAY_MS + 1;
 
-pub fn effective_window_bounds(query: &AnalyticsQuery) -> (i64, i64) {
+/// The `(start_ms, end_ms)` a query covers: its own start and end when they form a valid window,
+/// otherwise the `range` ending at `end_ms`. The end is never past now, and the window never longer
+/// than `max_window_ms`.
+pub fn window_bounds(
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    range: &AnalyticsRange,
+    max_window_ms: i64,
+) -> (i64, i64) {
     let now = now_ms();
-    let end_ms = query.end_ms.unwrap_or(now).min(now);
-    let min_start_ms = end_ms.saturating_sub(MAX_ANALYTICS_LOOKBACK_MS);
-    let start_ms = query
-        .start_ms
+    let end_ms = end_ms.unwrap_or(now).min(now);
+    let min_start_ms = end_ms.saturating_sub(max_window_ms);
+    let start_ms = start_ms
         .filter(|start_ms| *start_ms >= 0 && *start_ms < end_ms)
-        .unwrap_or_else(|| end_ms.saturating_sub(query.range.window_ms()))
+        .unwrap_or_else(|| end_ms.saturating_sub(range.window_ms()))
         .max(min_start_ms);
     (start_ms, end_ms)
 }
 
+pub fn effective_window_bounds(query: &AnalyticsQuery) -> (i64, i64) {
+    window_bounds(
+        query.start_ms,
+        query.end_ms,
+        &query.range,
+        MAX_ANALYTICS_LOOKBACK_MS,
+    )
+}
+
 pub fn effective_payment_audit_window_bounds(query: &PaymentAuditQuery) -> (i64, i64) {
-    let now = now_ms();
-    let end_ms = query.end_ms.unwrap_or(now).min(now);
-    let min_start_ms = end_ms.saturating_sub(MAX_ANALYTICS_LOOKBACK_MS);
-    let start_ms = query
-        .start_ms
-        .filter(|start_ms| *start_ms >= 0 && *start_ms < end_ms)
-        .unwrap_or_else(|| end_ms.saturating_sub(query.range.window_ms()))
-        .max(min_start_ms);
-    (start_ms, end_ms)
+    window_bounds(
+        query.start_ms,
+        query.end_ms,
+        &query.range,
+        MAX_ANALYTICS_LOOKBACK_MS,
+    )
 }
 
 fn bucket_start_expr(query: &AnalyticsQuery, start_ms: i64, end_ms: i64) -> &'static str {
@@ -102,7 +115,10 @@ pub fn payment_audit_summary_bucket_bounds(query: &PaymentAuditQuery) -> (i64, i
 mod tests {
     use crate::analytics::models::{AnalyticsQuery, AnalyticsRange, AnalyticsRoutingKind};
 
-    use super::{effective_window_bounds, query_bucket_select_expr, DAY_MS, HOUR_MS, MINUTE_MS};
+    use super::{
+        effective_window_bounds, query_bucket_select_expr, window_bounds, DAY_MS, HOUR_MS,
+        MINUTE_MS,
+    };
 
     fn query() -> AnalyticsQuery {
         AnalyticsQuery {
@@ -130,6 +146,37 @@ mod tests {
         query.start_ms = Some(100);
         query.end_ms = Some(200);
         assert_eq!(effective_window_bounds(&query), (100, 200));
+    }
+
+    #[test]
+    fn a_window_falls_back_to_the_range_and_is_capped() {
+        let range = AnalyticsRange::H1;
+        // A valid custom window is kept.
+        assert_eq!(
+            window_bounds(Some(100), Some(200), &range, DAY_MS),
+            (100, 200)
+        );
+        // A start at or after the end, or negative, falls back to the range before the end.
+        let end = 10 * DAY_MS;
+        for start in [Some(end), Some(end + 1), Some(-1), None] {
+            assert_eq!(
+                window_bounds(start, Some(end), &range, DAY_MS),
+                (end - HOUR_MS, end),
+                "{start:?}"
+            );
+        }
+        // No window is longer than the cap.
+        assert_eq!(
+            window_bounds(Some(0), Some(end), &range, DAY_MS),
+            (end - DAY_MS, end)
+        );
+        assert_eq!(
+            window_bounds(None, Some(end), &AnalyticsRange::W1, DAY_MS),
+            (end - DAY_MS, end)
+        );
+        // The end is never in the future.
+        let (_, capped_end) = window_bounds(None, Some(i64::MAX), &range, DAY_MS);
+        assert!(capped_end <= crate::analytics::service::now_ms());
     }
 
     #[test]

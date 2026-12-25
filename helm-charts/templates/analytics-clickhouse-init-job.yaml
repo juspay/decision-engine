@@ -1,4 +1,4 @@
-{{- if .Values.analytics.clickhouse.bootstrap.enabled -}}
+{{- if and .Values.analytics.enabled (or .Values.clickhouse.enabled .Values.analytics.clickhouse.bootstrap.enabled) -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -17,6 +17,7 @@ spec:
       labels:
         {{- include "decision-engine.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: analytics-clickhouse
+        sidecar.istio.io/inject: "false"
     spec:
       restartPolicy: OnFailure
       {{- with .Values.imagePullSecrets }}
@@ -31,37 +32,70 @@ spec:
         - name: wait-for-clickhouse
           image: "{{ .Values.initContainers.busybox.repository }}:{{ .Values.initContainers.busybox.tag }}"
           imagePullPolicy: {{ .Values.initContainers.busybox.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.initContainers.securityContext | nindent 12 }}
           command:
             - sh
             - -c
-            - until nc -z {{ .Values.analytics.clickhouse.host }} {{ .Values.analytics.clickhouse.nativePort }}; do echo waiting for clickhouse; sleep 2; done;
+            - until nc -z {{ include "decision-engine.clickhouseHost" . }} {{ .Values.analytics.clickhouse.nativePort }}; do echo waiting for clickhouse; sleep 2; done;
       {{- end }}
       containers:
         - name: analytics-clickhouse-init
           image: "{{ .Values.analytics.clickhouse.bootstrap.image.repository }}:{{ .Values.analytics.clickhouse.bootstrap.image.tag }}"
           imagePullPolicy: {{ .Values.analytics.clickhouse.bootstrap.image.pullPolicy }}
-          command:
-            - /bin/sh
-            - -c
-            - |
-              find /analytics-clickhouse -name '*.sql' -print0 \
-                | sort -z \
-                | xargs -0 -I{} clickhouse-client \
-                    --host {{ .Values.analytics.clickhouse.host }} \
-                    --port {{ .Values.analytics.clickhouse.nativePort }} \
-                    --user {{ .Values.analytics.clickhouse.user }} \
-                    --password {{ .Values.analytics.clickhouse.password }} \
-                    --multiquery \
-                    --queries-file {}
+          securityContext:
+            {{- include "decision-engine.containerSecurityContext" (dict "global" .Values.securityContext "component" .Values.analytics.clickhouse.bootstrap.securityContext) | nindent 12 }}
+          workingDir: /work
+          command: ['/bin/sh', '-c']
+          #language=sh
+          args:
+            - |-
+              set -eu
+              # The scripts docker-compose runs, at the server's tag
+              wget -q -T 60 -O decision-engine.tar.gz "$SOURCE_URL"
+              tar -xzf decision-engine.tar.gz --strip-components=1 --wildcards '*/clickhouse/scripts/*'
+              clickhouse-client --host "$CLICKHOUSE_HOST" --port "$CLICKHOUSE_PORT" \
+                --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" \
+                --query "CREATE DATABASE IF NOT EXISTS \`$CLICKHOUSE_DATABASE\`"
+              for script in $(ls clickhouse/scripts/*.sh | sort); do
+                echo "Running $script"
+                sh "$script"
+              done
+              echo "ClickHouse analytics schema is in place"
+          env:
+            - name: SOURCE_URL
+              value: {{ include "decision-engine.migrationSourceUrl" . | quote }}
+            - name: CLICKHOUSE_HOST
+              value: {{ include "decision-engine.clickhouseHost" . | quote }}
+            - name: CLICKHOUSE_PORT
+              value: {{ .Values.analytics.clickhouse.nativePort | quote }}
+            - name: CLICKHOUSE_DATABASE
+              value: {{ .Values.analytics.clickhouse.database | quote }}
+            - name: CLICKHOUSE_USER
+              value: {{ .Values.analytics.clickhouse.user | quote }}
+            - name: CLICKHOUSE_PASSWORD
+              value: {{ .Values.analytics.clickhouse.password | quote }}
+            # Brokers as ClickHouse reaches them
+            - name: ANALYTICS_KAFKA_BROKERS
+              value: {{ include "decision-engine.clickhouseKafkaBrokers" . | quote }}
+            - name: ANALYTICS_KAFKA_API_TOPIC
+              value: {{ .Values.analytics.kafka.apiTopic | quote }}
+            - name: ANALYTICS_KAFKA_DOMAIN_TOPIC
+              value: {{ .Values.analytics.kafka.domainTopic | quote }}
+            - name: ANALYTICS_KAFKA_API_GROUP
+              value: {{ .Values.analytics.clickhouse.apiConsumerGroup | quote }}
+            - name: ANALYTICS_KAFKA_DOMAIN_GROUP
+              value: {{ .Values.analytics.clickhouse.domainConsumerGroup | quote }}
           volumeMounts:
-            - name: analytics-clickhouse-scripts
-              mountPath: /analytics-clickhouse
-          resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
       volumes:
-        - name: analytics-clickhouse-scripts
-          configMap:
-            name: {{ include "decision-engine.analyticsClickhouseConfigName" . }}
+        - name: work
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

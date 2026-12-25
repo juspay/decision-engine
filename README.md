@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust"/>
+<img src="https://img.shields.io/badge/Rust-1.94.1%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust"/>
 <img src="https://img.shields.io/badge/License-AGPL%20v3-blue?style=for-the-badge" alt="License"/>
 <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"/>
 <img src="https://img.shields.io/github/v/release/juspay/decision-engine?include_prereleases&style=for-the-badge&label=Release&color=brightgreen" alt="Release"/>
@@ -72,8 +72,10 @@ API is ready at `http://localhost:8080`. That's it.
 For API + dashboard + docs together:
 
 ```bash
-docker compose --profile dashboard-postgres-ghcr up -d
+docker compose --profile dashboard-postgres-ghcr up -d --build
 ```
+
+Dashboard profiles build the frontend from source inside Docker. Rerun with `--build` after frontend changes; no host Node.js installation or prebuilt `website/dist` is required.
 
 Open:
 
@@ -112,7 +114,7 @@ secure cluster (e.g. CockroachDB Cloud), set `pg_sslmode` (and `pg_ssl_root_cert
 
 ### From Source
 
-Prerequisites: Rust 1.85+, MySQL or PostgreSQL, Redis, [`just`](https://just.systems)
+Prerequisites: Rust 1.94.1+, MySQL or PostgreSQL, Redis, [`just`](https://just.systems)
 
 ```bash
 git clone https://github.com/juspay/decision-engine.git
@@ -166,7 +168,7 @@ curl http://localhost:8080/health
 | [Multi-Objective Routing](docs/api-refs/decide-gateway-multi-objective.mdx) | Cost-aware post-step that re-ranks gateways on expected value |
 | [Configuration Guide](docs/configuration.md) | All config options explained |
 | [Deep Dive Blog](https://juspay.io/blog/juspay-orchestrator-and-merchant-controlled-routing-engine) | How the routing logic works |
-| [Performance Benchmarks](docs/benchmarks.mdx) | Throughput and latency of the `/decide-gateway` endpoint under sustained load |
+| [Performance Benchmarks](docs/benchmarks.mdx) | Latency and throughput of the routing endpoints under sustained load |
 
 ---
 

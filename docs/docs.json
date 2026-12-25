@@ -25,9 +25,11 @@
               "dashboard-guide"
             ]
           },
+          "sub-merchants",
           "api-reference",
           "analytics",
           "payment-audit",
+          "payment-methods",
           "clickhouse-analytics",
           "benchmarks"
         ]
@@ -36,8 +38,7 @@
         "group": "OpenAPI: Health",
         "pages": [
           "api-reference/endpoint/healthCheck",
-          "api-reference/endpoint/healthReady",
-          "api-reference/endpoint/healthDiagnostics"
+          "api-reference/endpoint/healthReady"
         ]
       },
       {
@@ -71,7 +72,8 @@
           "api-reference/endpoint/listRoutingRules",
           "api-reference/endpoint/getActiveRoutingRule",
           "api-reference/endpoint/evaluateRoutingRule",
-          "api-reference/endpoint/hybridRouting"
+          "api-reference/endpoint/hybridRouting",
+          "api-reference/endpoint/decide"
         ]
       },
       {

@@ -5,7 +5,7 @@ use time::{OffsetDateTime, PrimitiveDateTime};
 // use chrono::NaiveDateTime;
 // use data::text::Text;
 // use juspay::extra::nonemptytext::NonEmptyText;
-use crate::types::txn_details::types::{deserialize_optional_primitive_datetime, TxnDetailId};
+use crate::types::txn_details::types::TxnDetailId;
 use serde::{de, ser};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -57,7 +57,7 @@ pub struct TxnOfferDetail {
     #[serde(rename = "internalMetadata")]
     pub internalMetadata: Option<String>,
     #[serde(rename = "partitionKey")]
-    #[serde(deserialize_with = "deserialize_optional_primitive_datetime")]
+    #[serde(deserialize_with = "crate::utils::date_time::deserialize_optional_datetime")]
     pub partitionKey: Option<PrimitiveDateTime>,
 }
 

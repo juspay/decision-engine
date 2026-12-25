@@ -1,22 +1,12 @@
-use super::runner::get_gateway_priority;
-use super::types::UnifiedError;
-use crate::redis::feature::{RedisCompressionConfigCombined, RedisDataStruct};
-use axum::response::IntoResponse;
-use serde_json::json;
-use serde_json::Value as AValue;
-use std::collections::HashMap;
-use std::option::Option;
-use std::string::String;
-use std::vec::Vec;
-// use eulerhs::prelude::*;
-// use eulerhs::language as L;
-// use eulerhs::framework as Framework;
-// use gatewaydecider::flow::*;
+use super::flow_new::{
+    add_preferred_gateways_to_priority_list, filter_functional_gateways_with_enforcement,
+    get_gateway_to_mga_id_map_f, handle_enforced_gateway,
+};
 use super::gw_filter as GF;
 use super::gw_scoring as GS;
-use super::runner::handle_fallback_logic;
+use super::runner::get_gateway_priority;
 use super::types as T;
-use super::types::PriorityLogicFailure;
+use super::types::UnifiedError;
 use super::utils as Utils;
 use super::utils::is_card_transaction;
 use super::utils::is_emandate_transaction;
@@ -24,9 +14,17 @@ use super::utils::is_mandate_transaction;
 use super::utils::is_tpv_mandate_transaction;
 use super::utils::is_tpv_transaction;
 use crate::decider::storage::utils::txn_card_info::is_google_pay_txn;
+use crate::redis::feature::{RedisCompressionConfigCombined, RedisDataStruct};
 use crate::types::card::card_type::card_type_to_text;
 use crate::types::card::card_type::CardType;
 use crate::types::card::txn_card_info::AuthType;
+use axum::response::IntoResponse;
+use masking::PeekInterface;
+use serde_json::json;
+use std::collections::HashMap;
+use std::option::Option;
+use std::string::String;
+use std::vec::Vec;
 // use crate::types::card::txn_card_info::TxnCardInfo;
 use crate::types::card::vault_provider::VaultProvider;
 // use optics_core::{preview, review};
@@ -36,90 +34,8 @@ use crate::logger;
 use crate::types::card::txn_card_info::TxnCardInfo;
 use crate::types::gateway_card_info::ValidationType;
 use crate::types::merchant as ETM;
-use crate::types::merchant::merchant_gateway_account::MerchantGatewayAccount;
-use crate::types::payment::payment_method_type_const::*;
+use crate::types::payment_instrument::PaymentMethod;
 use crate::types::txn_details::types as ETTD;
-// use utils::errors::predefined_errors as Errs;
-// use juspay::extra::parsing::{Parsed, parse};
-// use juspay::extra::secret::{SecretContext, makeSecret};
-// use juspay::extra::json as JSON;
-// use juspay::extra::non_empty_text as NE;
-
-// pub fn deciderFullPayloadEndpoint(
-//     headers: Framework::Headers,
-//     session_id: String,
-//     request: T::ApiDeciderFullRequest,
-// ) -> impl L::MonadFlow<Framework::Response> {
-//     L::setLoggerContext("x-request-id", getSessionId(&headers, &session_id));
-//     let response = deciderFullPayloadEndpointParser(request.captures);
-//     match response {
-//         Ok(gw) => Framework::json(gw),
-//         Err(err) => Framework::jsonWithCode(400, err),
-//     }
-// }
-
-// fn getSessionId(headers: &Framework::Headers, session_id: &String) -> String {
-//     match Framework::getHeaderValue("x-request-id", headers) {
-//         Some(id) => id,
-//         None => session_id.clone(),
-//     }
-// }
-
-// pub fn deciderFullPayloadEndpointParser(
-//     request: T::ApiDeciderRequest,
-// ) -> impl L::MonadFlow<Result<T::DecidedGateway, T::ErrorResponse>> {
-//     let parsed_request = V::parseApiDeciderRequest(request);
-//     match parsed_request {
-//         Parsed::Result(req) => {
-//             let merchant_acc = match ETM::loadMerchantByMerchantId(req.orderReference.merchantId) {
-//                 Some(acc) => acc,
-//                 None => {
-// logger::error!(
-//     tag = "getMaccByMerchantId",
-//     "Merchant account for id: {}",
-//     req.orderReference.merchantId
-// );
-//                     L::throwException(Errs::internalError(
-//                         Some("merchant account with the given merchant id not found."),
-//                         Some("merchant account with the given merchant id not found."),
-//                         None,
-//                     ));
-//                 }
-//             };
-//             L::setLoggerContext("merchant_id", Utils::getMId(req.orderReference.merchantId));
-//             if let Some(tenant_id) = merchant_acc.tenantAccountId {
-//                 L::setLoggerContext("tenant_id", tenant_id);
-//             }
-//             L::setLoggerContext("txn_uuid", req.txnDetail.txnUuid);
-//             L::setLoggerContext("order_id", req.orderReference.orderId.unOrderId);
-//             L::setLoggerContext("txn_creation_time", req.txnDetail.dateCreated.to_string());
-//             let resolve_bin = match Utils::fetchExtendedCardBin(req.txnCardInfo) {
-//                 Some(card_bin) => Some(card_bin),
-//                 None => match req.txnCardInfo.cardIsin {
-//                     Some(c_isin) => {
-//                         let res_bin = Utils::getCardBinFromTokenBin(6, c_isin);
-//                         Some(res_bin)
-//                     }
-//                     None => req.txnCardInfo.cardIsin,
-//                 },
-//             };
-// logger::debug!(
-//     tag = "resolveBin of txnCardInfo",
-//     "{:?}",
-//     resolve_bin.clone()
-// );
-//             let request = T::transformRequest(req, merchant_acc, resolve_bin);
-// logger::debug!(
-//     tag = "enforced gateway list",
-//     "{}",
-//     request.enforceGatewayList.to_string()
-// );
-//             let decider_response = deciderFullPayloadHSFunction(request);
-//             decider_response
-//         }
-//         Parsed::Failed(err) => T::handleLeftCase(err.to_string()),
-//     }
-// }
 
 pub trait ResponseDecider {
     type DecidedGateway: IntoResponse;
@@ -130,6 +46,34 @@ pub async fn decider_full_payload_hs_function(
     dreq: T::DomainDeciderRequest,
     redis_compression_config: Option<RedisCompressionConfigCombined>,
 ) -> Result<(T::DecidedGateway, Vec<(String, Vec<String>)>), T::ErrorResponse> {
+    // The merchant account drives decider behaviour (e.g. whether priority logic
+    // scripts run), so it is loaded from storage rather than taken from the
+    // request body.
+    let merchant_account = match ETM::merchant_account::load_merchant_by_merchant_id(
+        dreq.txnDetail.merchantId.0.clone(),
+    )
+    .await
+    {
+        Some(account) => account,
+        None => {
+            logger::error!(
+                tag = "loadMerchantByMerchantId",
+                action = "loadMerchantByMerchantId",
+                "Merchant account not found for id: {:?}",
+                dreq.txnDetail.merchantId
+            );
+            Err(T::ErrorResponse::new(
+                "400",
+                "DATA_NOT_FOUND",
+                "Merchant not found",
+                T::UnifiedError::new(
+                    "MERCHANT_NOT_FOUND",
+                    "Merchant not found",
+                    "Merchant not found",
+                ),
+            ))?
+        }
+    };
     let merchant_prefs = match ETM::merchant_iframe_preferences::getMerchantIPrefsByMId(
         dreq.txnDetail.merchantId.0.clone(),
     )
@@ -143,23 +87,16 @@ pub async fn decider_full_payload_hs_function(
                 "Merchant iframe preferences not found for id: {:?}",
                 dreq.txnDetail.merchantId
             );
-            Err(T::ErrorResponse {
-                status: "400".to_string(),
-                error_code: "DATA_NOT_FOUND".to_string(),
-                error_message: "merchant iframe preferences not found".to_string(),
-                priority_logic_tag: None,
-                routing_approach: None,
-                filter_wise_gateways: None,
-                error_info: UnifiedError {
-                    code: "MERCHANT_IFRAME_PREFERENCES_NOT_FOUND".to_string(),
-                    user_message:
-                        "merchant iframe preferences not found with the given merchant id"
-                            .to_string(),
-                    developer_message: "merchant iframe preferences not found".to_string(),
-                },
-                priority_logic_output: None,
-                is_dynamic_mga_enabled: false,
-            })?
+            Err(T::ErrorResponse::new(
+                "400",
+                "DATA_NOT_FOUND",
+                "merchant iframe preferences not found",
+                T::UnifiedError::new(
+                    "MERCHANT_IFRAME_PREFERENCES_NOT_FOUND",
+                    "merchant iframe preferences not found with the given merchant id",
+                    "merchant iframe preferences not found",
+                ),
+            ))?
         }
     };
     let enforced_gateway_filter = handle_enforced_gateway(dreq.enforceGatewayList);
@@ -184,14 +121,15 @@ pub async fn decider_full_payload_hs_function(
         "{:?}",
         resolve_bin.clone()
     );
-    let m_vault_provider = Utils::get_vault_provider(dreq.cardToken.as_deref());
+    let m_vault_provider =
+        Utils::get_vault_provider(dreq.cardToken.as_ref().map(|token| token.peek().as_str()));
     let update_txn_card_info = TxnCardInfo {
         card_isin: resolve_bin,
         ..dreq.txnCardInfo
     };
 
     let decider_params = T::DeciderParams {
-        dpMerchantAccount: dreq.merchantAccount,
+        dpMerchantAccount: merchant_account,
         dpOrder: dreq.orderReference,
         dpTxnDetail: dreq.txnDetail,
         dpTxnOfferDetails: dreq.txnOfferDetails,
@@ -210,113 +148,6 @@ pub async fn decider_full_payload_hs_function(
     };
     run_decider_flow(decider_params, true).await
 }
-
-fn handle_enforced_gateway(gateway_list: Option<Vec<String>>) -> Option<Vec<String>> {
-    match gateway_list {
-        None => None,
-        Some(list) if list.is_empty() => None,
-        list => list,
-    }
-}
-
-// pub async fn getSupportedGws(
-//     dreq: T::DomainDeciderRequest,
-// ) -> impl L::MonadFlow<Result<(Vec<Gateway>, Vec<(Gateway, String)>), (String, Vec<(Gateway, String)>)>> {
-//     let merchant_prefs = match ETM::getMerchantIPrefsByMId(dreq.txnDetail.merchantId).await {
-//         Some(prefs) => prefs,
-//         None => {
-// logger::error!(
-//     tag = "getMerchantPrefsByMId",
-//     "Merchant iframe preferences not found for id: {}",
-//     dreq.txnDetail.merchantId
-// );
-//             L::throwException(Errs::internalError(
-//                 Some("merchant iframe preferences not found"),
-//                 Some("merchant iframe preferences not found with the given merchant id"),
-//                 None,
-//             ));
-//         }
-//     };
-//     let enforced_gateway_filter = handleEnforcedGateway(dreq.enforceGatewayList);
-//     let resolve_bin = match Utils::fetchExtendedCardBin(dreq.txnCardInfo) {
-//         Some(card_bin) => Some(card_bin),
-//         None => match dreq.txnCardInfo.cardIsin {
-//             Some(c_isin) => {
-//                 let res_bin = Utils::getCardBinFromTokenBin(6, c_isin);
-//                 Some(res_bin)
-//             }
-//             None => dreq.txnCardInfo.cardIsin,
-//         },
-//     };
-// logger::debug!(
-//     tag = "resolveBin of txnCardInfo",
-//     "{:?}",
-//     resolve_bin.clone()
-// );
-//     let m_vault_provider = Utils::getVaultProvider(dreq.cardToken);
-//     let update_txn_card_info = dreq.txnCardInfo.clone().with_card_isin(resolve_bin);
-//     let decider_params = T::DeciderParams {
-//         merchantAccount: dreq.merchantAccount,
-//         orderReference: dreq.orderReference,
-//         txnDetail: dreq.txnDetail,
-//         txnOfferDetails: None,
-//         txnCardInfo: update_txn_card_info,
-//         cardToken: None,
-//         vaultProvider: m_vault_provider,
-//         txnType: dreq.txnType,
-//         merchantPrefs: merchant_prefs,
-//         orderMetadata: dreq.orderMetadata,
-//         enforceGatewayList: enforced_gateway_filter,
-//         priorityLogicOutput: dreq.priorityLogicOutput,
-//         priorityLogicScript: dreq.priorityLogicScript,
-//         isEdccApplied: dreq.isEdccApplied,
-//     };
-//     runGwListFlow(decider_params).await
-// }
-
-// pub async fn runGwListFlow(
-//     deciderParams: T::DeciderParams,
-// ) -> impl L::MonadFlow<Result<(Vec<Gateway>, Vec<(Gateway, String)>), (String, Vec<(Gateway, String)>)>> {
-
-//     let txnCreationTime = deciderParams
-//         .dpTxnDetail
-//         .dateCreated
-//         .clone()
-//         .to_string()
-//         .replace(" ", "T")
-//         .replace(" UTC", "Z");
-//     let mut logger = HashMap::new();
-//     let mut deciderState = T::initial_decider_state(txnCreationTime.clone());
-//     let (functional_gateways, decider_state) = GF::gwFiltersForEligibility(deciderParams.clone(), &mut deciderState).await;
-//     let mut decider_flow =
-//         T::initial_decider_flow(deciderParams.clone(), &mut logger, &mut deciderState).await;
-//     if functional_gateways.is_empty() {
-//         let failure_reason = getDeciderFailureReason(
-//             &mut decider_flow,
-//             &decider_state.debug_filter_list,
-//             None
-//         )
-//         .await;
-
-//         let gw_wise_failure_reason = getDeciderFailureReasonGwWise(
-//             &mut decider_flow,
-//             &decider_state.debug_filter_list,
-//             None
-//         )
-//         .await;
-
-//         Err((failure_reason, gw_wise_failure_reason))
-//     } else {
-//         let gw_wise_failure_reason = getDeciderFailureReasonGwWise(
-//             &mut decider_flow,
-//             &decider_state.debug_filter_list,
-//             None
-//         )
-//         .await;
-
-//         Ok((functional_gateways, gw_wise_failure_reason))
-//     }
-// }
 
 pub async fn run_decider_flow(
     deciderParams: T::DeciderParams,
@@ -520,10 +351,6 @@ pub async fn run_decider_flow(
                 uniqueFunctionalGateways
             );
 
-            // let currentGatewayScoreMap = GS::get_score_with_priority(
-            //     uniqueFunctionalGateways.clone(),
-            //     updatedPriorityLogicOutput.gws.clone(),
-            // );
             let currentGatewayScoreMap = GS::scoring_flow(
                 &mut decider_flow,
                 uniqueFunctionalGateways.clone(),
@@ -532,7 +359,10 @@ pub async fn run_decider_flow(
                 None,
                 None,
             )
-            .await;
+            .await
+            .map_err(|_| {
+                T::ErrorResponse::scores_unavailable(decider_flow.writer.is_dynamic_mga_enabled)
+            })?;
 
             logger::info!(
                 tag = "GW_Scoring",
@@ -610,33 +440,27 @@ pub async fn run_decider_flow(
                         decider_flow.writer.gwDeciderApproach.clone(),
                     );
                     if let Some(rule_name) = updatedPriorityLogicOutput.priority_logic_tag.clone() {
-                        crate::analytics::DomainAnalyticsEvent::record_rule_hit(
-                            crate::analytics::AnalyticsFlowContext::new(
-                                crate::analytics::ApiFlow::DynamicRouting,
-                                crate::analytics::FlowType::DecideGatewayRuleHit,
-                            ),
-                            crate::analytics::AnalyticsRoute::DecideGateway,
-                            Some(crate::types::merchant::id::merchant_id_to_text(
+                        crate::analytics::DomainAnalyticsEvent {
+                            merchant_id: Some(crate::types::merchant::id::merchant_id_to_text(
                                 deciderParams.dpMerchantAccount.merchantId.clone(),
                             )),
-                            rule_name,
-                            decidedGateway.clone(),
-                            Some(format!("{:?}", finalDeciderApproach.clone())),
-                            serde_json::to_string(&serde_json::json!({
+                            gateway: decidedGateway.clone(),
+                            routing_approach: Some(format!("{:?}", finalDeciderApproach.clone())),
+                            details: serde_json::to_string(&serde_json::json!({
                                 "functional_gateways": uniqueFunctionalGateways.clone(),
                                 "experiment_tag": experimentTag.clone(),
                             }))
                             .ok(),
-                            Some(deciderParams.dpTxnDetail.txnUuid.clone()),
-                            decider_flow
+                            payment_id: Some(deciderParams.dpTxnDetail.txnUuid.clone()),
+                            request_id: decider_flow
                                 .logger
                                 .get(crate::storage::consts::X_REQUEST_ID)
                                 .cloned(),
-                            decider_flow
+                            global_request_id: decider_flow
                                 .logger
                                 .get(crate::storage::consts::X_GLOBAL_REQUEST_ID)
                                 .cloned(),
-                            decider_flow
+                            trace_id: decider_flow
                                 .logger
                                 .get(crate::storage::consts::TRACEPARENT)
                                 .and_then(|value| crate::analytics::normalize_trace_id(value))
@@ -652,8 +476,17 @@ pub async fn run_decider_flow(
                                         .get(crate::storage::consts::X_B3_TRACE_ID)
                                         .cloned()
                                 }),
-                            Some("rule_applied".to_string()),
-                        );
+                            event_stage: Some("rule_applied".to_string()),
+                            ..crate::analytics::DomainAnalyticsEvent::rule_hit(
+                                crate::analytics::AnalyticsFlowContext::new(
+                                    crate::analytics::ApiFlow::DynamicRouting,
+                                    crate::analytics::FlowType::DecideGatewayRuleHit,
+                                ),
+                                crate::analytics::AnalyticsRoute::DecideGateway,
+                                rule_name,
+                            )
+                        }
+                        .emit_rule_hit();
                     }
                     Utils::log_gateway_decider_approach(
                         &mut decider_flow,
@@ -674,15 +507,6 @@ pub async fn run_decider_flow(
                         &deciderParams.dpTxnDetail.txnId,
                         decidedGateway
                     );
-
-                    // addMetricsToStream(
-                    //     Some(decidedGateway.as_ref()),
-                    //     finalDeciderApproach.clone(),
-                    //     updatedPriorityLogicOutput.priorityLogicTag.clone(),
-                    //     &st,
-                    //     &deciderParams,
-                    //     &currentGatewayScoreMap
-                    // ).await?;
 
                     if let Some(ref priority_map) = gatewayPriorityMap {
                         logger::debug!(
@@ -753,19 +577,21 @@ pub async fn run_decider_flow(
         }
     };
 
-    let key = [
-        C::GATEWAY_SCORING_DATA,
-        &deciderParams.dpTxnDetail.txnUuid.clone(),
-    ]
-    .concat();
     let updated_gateway_scoring_data = T::GatewayScoringData {
         routingApproach: Some(decider_flow.writer.gwDeciderApproach.clone().to_string()),
         is_legacy_decider_flow,
         udfs: Some(deciderParams.dpOrder.udfs.clone()),
         ..decider_flow.writer.gateway_scoring_data.clone()
     };
+    let key = C::scoring_data_key(
+        &updated_gateway_scoring_data.merchantId,
+        &deciderParams.dpTxnDetail.txnUuid,
+    );
     let app_state = get_tenant_app_state().await;
     if deciderParams.dpShouldConsumeResult.unwrap_or(false) {
+        // The legacy flow writes the same key, so it uses the same TTL rule.
+        let ttl =
+            super::flow_new::scoring_data_ttl_secs(&updated_gateway_scoring_data.merchantId).await;
         app_state
             .redis_conn
             .setx(
@@ -773,7 +599,7 @@ pub async fn run_decider_flow(
                 serde_json::to_string(&updated_gateway_scoring_data.clone())
                     .unwrap_or_default()
                     .as_str(),
-                C::GATEWAY_SCORE_KEYS_TTL,
+                ttl,
                 deciderParams.dpRedisCompressionConfig.clone(),
                 RedisDataStruct::STRING,
             )
@@ -822,125 +648,6 @@ pub async fn run_decider_flow(
     }
 }
 
-fn get_gateway_to_mga_id_map_f(
-    allMgas: &Vec<MerchantGatewayAccount>,
-    gateways: &Vec<String>,
-) -> AValue {
-    json!(gateways
-        .iter()
-        .map(|x| {
-            (
-                x.to_string(),
-                allMgas
-                    .iter()
-                    .find(|mga| mga.gateway == *x)
-                    .map(|mga| mga.id.merchantGwAccId),
-            )
-        })
-        .collect::<HashMap<_, _>>())
-}
-
-fn add_preferred_gateways_to_priority_list(
-    gwPriority: Vec<String>,
-    preferredGatewayM: Option<String>,
-) -> Vec<String> {
-    match preferredGatewayM {
-        None => gwPriority,
-        Some(pgw) => {
-            let mut list = gwPriority;
-            list.retain(|gw| *gw != pgw);
-            list.insert(0, pgw);
-            list
-        }
-    }
-}
-
-async fn filter_functional_gateways_with_enforcement(
-    decider_flow: &mut T::DeciderFlow<'_>,
-    fGws: &[String],
-    priorityGws: &[String],
-    plOp: &T::GatewayPriorityLogicOutput,
-    preferredGw: Option<String>,
-) -> (Vec<String>, T::GatewayPriorityLogicOutput) {
-    let enforcedGateways = fGws
-        .iter()
-        .filter(|&gw| priorityGws.contains(gw))
-        .cloned()
-        .collect::<Vec<_>>();
-    if enforcedGateways.is_empty() && decider_flow.get().dpPriorityLogicOutput.is_none() {
-        let mCardInfo =
-            Utils::get_card_info_by_bin(decider_flow.get().dpTxnCardInfo.card_isin.clone()).await;
-        let updatedPlOp = handle_fallback_logic(
-            decider_flow.get().dpMerchantAccount.clone(),
-            decider_flow.get().dpOrder.clone(),
-            decider_flow.get().dpTxnDetail.clone(),
-            decider_flow.get().dpTxnCardInfo.clone(),
-            mCardInfo.clone(),
-            decider_flow.writer.internalMetaData.clone(),
-            decider_flow.get().dpOrderMetadata.metadata.clone(),
-            plOp.clone(),
-            PriorityLogicFailure::NullAfterEnforce,
-        )
-        .await;
-        let fallBackGwPriority =
-            add_preferred_gateways_to_priority_list(updatedPlOp.gws.clone(), preferredGw);
-        if updatedPlOp.is_enforcement {
-            let updatedEnforcedGateways = fGws
-                .iter()
-                .filter(|&gw| fallBackGwPriority.contains(gw))
-                .cloned()
-                .collect::<Vec<_>>();
-            if updatedEnforcedGateways.is_empty() {
-                let updatedPlOp = handle_fallback_logic(
-                    decider_flow.get().dpMerchantAccount.clone(),
-                    decider_flow.get().dpOrder.clone(),
-                    decider_flow.get().dpTxnDetail.clone(),
-                    decider_flow.get().dpTxnCardInfo.clone(),
-                    mCardInfo.clone(),
-                    decider_flow.writer.internalMetaData.clone(),
-                    decider_flow.get().dpOrderMetadata.metadata.clone(),
-                    updatedPlOp,
-                    PriorityLogicFailure::NullAfterEnforce,
-                )
-                .await;
-                (updatedEnforcedGateways, updatedPlOp)
-            } else {
-                (updatedEnforcedGateways, updatedPlOp)
-            }
-        } else {
-            (fGws.to_vec(), updatedPlOp)
-        }
-    } else {
-        (enforcedGateways, plOp.clone())
-    }
-}
-
-// fn makeFirstLetterSmall(s: &str) -> String {
-//     let mut chars = s.chars();
-//     match chars.next() {
-//         None => String::new(),
-//         Some(f) => f.to_lowercase().collect::<String>() + chars.as_str(),
-//     }
-// }
-
-// async fn addMetricsToStream(
-//     decidedGateway: Option<&Gateway>,
-//     finalDeciderApproach: T::RoutingApproach,
-//     mPriorityLogicTag: Option<String>,
-//     st: &T::DeciderState,
-//     deciderParams: &T::DeciderParams,
-//     currentGatewayScoreMap: &HashMap<Gateway, f64>
-// ) -> Result<(), Box<dyn std::error::Error>> {
-//     Utils::pushToStream(
-//         decidedGateway,
-//         finalDeciderApproach,
-//         mPriorityLogicTag,
-//         currentGatewayScoreMap,
-//         deciderParams,
-//         st
-//     ).await
-// }
-
 fn getValidationType(
     txnDetail: &ETTD::TxnDetail,
     txnCardInfo: &TxnCardInfo,
@@ -961,38 +668,6 @@ fn getValidationType(
         None
     }
 }
-
-// pub async fn getDeciderFailureReasonGwWise(
-//     decider_flow: &mut T::DeciderFlow<'_>,
-//     debug_filter_list: Vec<T::DebugFilterEntry>,
-//     priority_logic_output: Option<T::GatewayPriorityLogicOutput>,
-// ) -> Vec<(Gateway, String)> {
-//     let filter_list_sorted = sortedFilterList(&debug_filter_list);
-
-//     let configured_gateways_m = filter_list_sorted
-//         .iter()
-//         .find(|(filter_name, _)| filter_name == "filterFunctionalGatewaysForCurrency");
-//     let configured_gateways = configured_gateways_m
-//         .map(|(_, gateways)| gateways.clone())
-//         .unwrap_or_default();
-//     let mut results = Vec::new();
-//     for gateway in configured_gateways {
-//         let gw_eliminated_filter = filter_list_sorted
-//             .iter()
-//             .find(|(_, filter_gateways)| !filter_gateways.contains(&gateway));
-
-//         let failure_reason = getFailureReasonWithFilter(
-//             decider_flow,
-//             debug_filter_list.clone(),
-//             priority_logic_output.clone(),
-//             gw_eliminated_filter.cloned(),
-//         )
-//         .await;
-
-//         if !decider_flow.writer.functionalGateways.contains(&gateway) {
-//             results.push((gateway, failure_reason));
-//         }
-//     }
 
 //     results
 // }
@@ -1143,7 +818,7 @@ pub async fn getFailureReasonWithFilter(
         "filterFunctionalGatewaysForPaymentMethod" => {
             format!(
                 "No functional gateways supporting {} payment method.",
-                txn_card_info.paymentMethod
+                txn_card_info.instrument.method_type_code()
             )
         }
         "filterFunctionalGatewaysForTokenProvider" => {
@@ -1168,14 +843,14 @@ pub async fn getFailureReasonWithFilter(
             }
         }
         "filterFunctionalGatewaysForConsumerFinance" => {
-            if txn_card_info.paymentMethodType == CONSUMER_FINANCE {
+            if txn_card_info.instrument.is(PaymentMethod::ConsumerFinance) {
                 "No functional gateways supporting Consumer Finance transaction.".to_string()
             } else {
                 "Gateways configured supports only Consumer Finance transaction.".to_string()
             }
         }
         "filterFunctionalGatewaysForUpi" => {
-            if txn_card_info.paymentMethodType == UPI {
+            if txn_card_info.instrument.is(PaymentMethod::Upi) {
                 "No functional gateways supporting UPI transaction.".to_string()
             } else if !is_google_pay_txn(txn_card_info.clone()) {
                 "Gateways configured supports only UPI transaction.".to_string()
@@ -1198,7 +873,7 @@ pub async fn getFailureReasonWithFilter(
         }
         "filterFunctionalGatewaysForReward" => {
             if txn_card_info.card_type == Some(CardType::Reward)
-                || txn_card_info.paymentMethodType == REWARD
+                || txn_card_info.instrument.is(PaymentMethod::Reward)
             {
                 "No functional gateways supporting Reward transaction.".to_string()
             } else {
@@ -1206,7 +881,7 @@ pub async fn getFailureReasonWithFilter(
             }
         }
         "filterFunctionalGatewaysForCash" => {
-            if txn_card_info.paymentMethodType == CASH {
+            if txn_card_info.instrument.is(PaymentMethod::Cash) {
                 "No functional gateways supporting CASH transaction.".to_string()
             } else {
                 "Gateways configured supports only CASH transaction.".to_string()

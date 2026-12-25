@@ -7,6 +7,7 @@
 //! by the decider on the next decision. Bucket-size changes are non-destructive thanks to the
 //! resize-in-place window (LPUSH + LTRIM), so re-tuning never wipes accumulated history.
 
+use crate::types::service_configuration::MerchantConfig;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,9 @@ use crate::config::SrAutoCalibrationConfig;
 use crate::euclid::types::SrDimensionConfig;
 use crate::logger;
 use crate::types::merchant_config::types::FeatureConf;
-use crate::types::service_configuration::{find_config_by_name, insert_config, update_config};
+use crate::types::service_configuration::{
+    find_config_by_name, list_all, upsert_config, Autopilot, AutopilotConfig,
+};
 
 const AUTOPILOT_CONF_KEY: &str = "autopilot_enabled";
 /// Default recalc cadence. 15 min tracks within-day traffic shifts while each tick still sees a
@@ -60,35 +63,35 @@ struct CalibrationParams {
     min_volume: i64,
 }
 
+/// The first positive value: the merchant's own, then `[sr_auto_calibration]`.
+fn pick<T: PartialOrd + Default>(merchant: Option<T>, global: Option<T>) -> Option<T> {
+    merchant
+        .into_iter()
+        .chain(global)
+        .find(|v| *v > T::default())
+}
+
 impl CalibrationParams {
-    fn from_config(cfg: &SrAutoCalibrationConfig) -> Self {
-        let lookback_secs = cfg
-            .lookback_secs
-            .filter(|&v| v > 0)
+    fn resolve(global: &SrAutoCalibrationConfig, merchant: &AutopilotConfig) -> Self {
+        let lookback_secs = pick(merchant.lookback_secs, global.lookback_secs)
             .unwrap_or(DEFAULT_LOOKBACK_SECS) as f64;
+        let min_bucket =
+            pick(merchant.min_bucket_size, global.min_bucket_size).unwrap_or(DEFAULT_MIN_BUCKET);
         Self {
-            min_bucket: cfg
-                .min_bucket_size
-                .filter(|&v| v > 0)
-                .unwrap_or(DEFAULT_MIN_BUCKET),
-            max_bucket: cfg
-                .max_bucket_size
-                .filter(|&v| v > 0)
-                .unwrap_or(DEFAULT_MAX_BUCKET),
-            max_hedging_pct: cfg
-                .max_hedging_percent
-                .filter(|&v| v > 0.0)
+            min_bucket,
+            // Bounds mix merchant and global values; `clamp` panics if max ends up below min.
+            max_bucket: pick(merchant.max_bucket_size, global.max_bucket_size)
+                .unwrap_or(DEFAULT_MAX_BUCKET)
+                .max(min_bucket),
+            max_hedging_pct: pick(merchant.max_hedging_percent, global.max_hedging_percent)
                 .unwrap_or(DEFAULT_MAX_HEDGING_PCT),
-            reaction_horizon_secs: cfg
-                .reaction_horizon_secs
-                .filter(|&v| v > 0)
-                .map(|v| v as f64)
-                .unwrap_or(lookback_secs),
+            reaction_horizon_secs: pick(
+                merchant.reaction_horizon_secs,
+                global.reaction_horizon_secs,
+            )
+            .map_or(lookback_secs, |v| v as f64),
             lookback_secs,
-            min_volume: cfg
-                .min_volume
-                .filter(|&v| v > 0)
-                .unwrap_or(DEFAULT_MIN_VOLUME),
+            min_volume: pick(merchant.min_volume, global.min_volume).unwrap_or(DEFAULT_MIN_VOLUME),
         }
     }
 }
@@ -131,19 +134,19 @@ fn auto_hedge_pct(bucket: i32, volume: i64, gateways: i64, params: CalibrationPa
 
 /// Spawn the recurring calibration loop. Call once at startup, after `APP_STATE` is set.
 ///
-/// Cadence and calibration bounds come from `[sr_auto_calibration]` (with production defaults).
+/// Cadence comes from `[sr_auto_calibration]` for all merchants; bounds are resolved per merchant.
 pub fn spawn(runtime: Arc<AnalyticsRuntime>, config: SrAutoCalibrationConfig) {
     let interval_secs = config
         .interval_secs
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_INTERVAL_SECS);
-    let params = CalibrationParams::from_config(&config);
+    let params = CalibrationParams::resolve(&config, &AutopilotConfig::default());
 
     tokio::spawn(async move {
         logger::info!(
             tag = "sr_auto_calibration",
             action = "start",
-            "SR auto-calibration job started; interval {}s, bucket [{}, {}], max_hedge {}%, reaction_horizon {}s",
+            "SR auto-calibration job started; interval {}s, default bucket [{}, {}], max_hedge {}%, reaction_horizon {}s",
             interval_secs,
             params.min_bucket,
             params.max_bucket,
@@ -156,7 +159,7 @@ pub fn spawn(runtime: Arc<AnalyticsRuntime>, config: SrAutoCalibrationConfig) {
             // Isolate each cycle: a panic inside `run_once` is caught here so the supervisor
             // loop keeps ticking instead of the whole job dying. Per-merchant errors are already
             // handled inside `run_once` (logged, loop continues).
-            let outcome = std::panic::AssertUnwindSafe(run_once(&runtime, params, interval_secs))
+            let outcome = std::panic::AssertUnwindSafe(run_once(&runtime, &config, interval_secs))
                 .catch_unwind()
                 .await;
             if let Err(panic) = outcome {
@@ -176,18 +179,21 @@ pub fn spawn(runtime: Arc<AnalyticsRuntime>, config: SrAutoCalibrationConfig) {
     });
 }
 
-async fn run_once(runtime: &AnalyticsRuntime, params: CalibrationParams, interval_secs: u64) {
+async fn run_once(
+    runtime: &AnalyticsRuntime,
+    global: &SrAutoCalibrationConfig,
+    interval_secs: u64,
+) {
     let merchants = enrolled_merchants().await;
     if merchants.is_empty() {
         return;
     }
     let store = runtime.read_store();
-    let since_ms = crate::analytics::now_ms() - (params.lookback_secs as i64) * 1000;
     // Interval bucket for the per-merchant lock key. Keying by bucket (rather than relying on
     // TTL expiry timing) means each new interval always gets a fresh key, so the lock dedupes
     // concurrent replicas *within* an interval without ever throttling the per-cycle cadence.
     let interval_bucket = crate::analytics::now_ms() / 1000 / (interval_secs.max(1) as i64);
-    for merchant_id in merchants {
+    for (merchant_id, merchant_conf) in merchants {
         // Multi-replica safety: acquire a per-merchant, per-interval Redis SET-NX lock so only
         // one replica calibrates a given merchant per interval — avoids concurrent rewrites of
         // the same SR_V3_INPUT_CONFIG_* and duplicate `calibration_applied` events. The lock is
@@ -223,6 +229,8 @@ async fn run_once(runtime: &AnalyticsRuntime, params: CalibrationParams, interva
                 );
             }
         }
+        let params = CalibrationParams::resolve(global, &merchant_conf);
+        let since_ms = crate::analytics::now_ms() - (params.lookback_secs as i64) * 1000;
         if let Err(reason) =
             calibrate_merchant(store.as_ref(), &merchant_id, since_ms, params).await
         {
@@ -237,8 +245,46 @@ async fn run_once(runtime: &AnalyticsRuntime, params: CalibrationParams, interva
     }
 }
 
-async fn enrolled_merchants() -> Vec<String> {
-    merchants_for_flag(AUTOPILOT_CONF_KEY).await
+async fn enrolled_merchants() -> Vec<(String, AutopilotConfig)> {
+    // Skip the whole cycle on a read error: without the rows we can't tell which legacy-flag
+    // merchants have since been turned off by their own row.
+    match list_all::<Autopilot>().await {
+        Ok(rows) => merge_enrollment(rows, merchants_for_flag(AUTOPILOT_CONF_KEY).await),
+        Err(err) => {
+            logger::warn!(
+                tag = "sr_auto_calibration",
+                action = "list_error",
+                "reading autopilot configs failed, skipping this cycle: {:?}",
+                err
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Merchants with an enabled row, plus legacy-flag merchants that have no row yet.
+// shortcut: still reads the legacy `autopilot_enabled` flag; drop it once every merchant has a row.
+fn merge_enrollment(
+    rows: Vec<(String, AutopilotConfig)>,
+    legacy: Vec<String>,
+) -> Vec<(String, AutopilotConfig)> {
+    let legacy_only: Vec<_> = legacy
+        .into_iter()
+        .filter(|m| rows.iter().all(|(id, _)| id != m))
+        .map(|m| {
+            (
+                m,
+                AutopilotConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    rows.into_iter()
+        .filter(|(_, conf)| conf.enabled)
+        .chain(legacy_only)
+        .collect()
 }
 
 /// Merchant IDs listed in a feature flag's FeatureConf `merchants` array.
@@ -287,9 +333,8 @@ async fn calibrate_merchant(
         return Err("no segment with enough volume / PSPs".into());
     }
 
-    let name = format!("SR_V3_INPUT_CONFIG_{merchant_id}");
+    let name = crate::types::service_configuration::SrV3Input::name(merchant_id);
     let existing = find_config_by_name(name.clone()).await.ok().flatten();
-    let exists = existing.is_some();
     // Edit as raw JSON so fields we don't manage (defaults, margin, dimension-scoped sub-level
     // entries…) are preserved verbatim.
     let mut cfg: serde_json::Value = existing
@@ -357,15 +402,9 @@ async fn calibrate_merchant(
     cfg["subLevelInputConfig"] = serde_json::Value::Array(entries);
     let serialized = cfg.to_string();
 
-    if exists {
-        update_config(name, Some(serialized))
-            .await
-            .map_err(|e| format!("config update failed: {e:?}"))?;
-    } else {
-        insert_config(name, Some(serialized))
-            .await
-            .map_err(|e| format!("config insert failed: {e:?}"))?;
-    }
+    upsert_config(name, Some(serialized))
+        .await
+        .map_err(|e| format!("config write failed: {e:?}"))?;
 
     Ok(())
 }
@@ -377,7 +416,11 @@ const LOW_CARD_DIMS: [&str; 4] = ["card_network", "currency", "country", "auth_t
 /// The merchant's active SR dimensions, filtered to the low-cardinality set we calibrate on.
 /// Empty when the merchant has no dimension config (then clustering is just (pmt, pm)).
 async fn active_low_card_dims(merchant_id: &str) -> Vec<String> {
-    let fields = match find_config_by_name(format!("SR_DIMENSION_CONFIG_{merchant_id}")).await {
+    let fields = match find_config_by_name(crate::types::service_configuration::SrDimensions::name(
+        merchant_id,
+    ))
+    .await
+    {
         Ok(Some(cfg)) => cfg
             .value
             .and_then(|v| serde_json::from_str::<SrDimensionConfig>(&v).ok())
@@ -452,21 +495,24 @@ fn emit_calibration_event(
     prev_hedge: Option<f64>,
     new_hedge: f64,
 ) {
-    DomainAnalyticsEvent::record_autopilot_calibration(
-        AnalyticsFlowContext::new(ApiFlow::DynamicRouting, FlowType::AutopilotCalibration),
-        AnalyticsRoute::UpdateGatewayScore,
-        Some(merchant_id.to_string()),
-        Some(seg.payment_method_type.clone()),
-        Some(seg.payment_method.clone()),
-        seg.card_network.clone(),
-        seg.currency.clone(),
-        seg.country.clone(),
-        seg.auth_type.clone(),
-        new_bucket,
-        prev_bucket,
-        new_hedge,
-        prev_hedge,
-    );
+    DomainAnalyticsEvent {
+        merchant_id: Some(merchant_id.to_string()),
+        payment_method_type: Some(seg.payment_method_type.clone()),
+        payment_method: Some(seg.payment_method.clone()),
+        card_network: seg.card_network.clone(),
+        currency: seg.currency.clone(),
+        country: seg.country.clone(),
+        auth_type: seg.auth_type.clone(),
+        ..DomainAnalyticsEvent::autopilot_calibration(
+            AnalyticsFlowContext::new(ApiFlow::DynamicRouting, FlowType::AutopilotCalibration),
+            AnalyticsRoute::UpdateGatewayScore,
+            new_bucket,
+            prev_bucket,
+            new_hedge,
+            prev_hedge,
+        )
+    }
+    .emit();
 }
 
 fn log_segment(
@@ -491,4 +537,59 @@ fn log_segment(
         cur_hedge,
         new_hedge
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merchant_value_beats_global_which_beats_default() {
+        let global = SrAutoCalibrationConfig {
+            max_bucket_size: Some(300),
+            min_volume: Some(20),
+            ..Default::default()
+        };
+        let merchant = AutopilotConfig {
+            enabled: true,
+            max_bucket_size: Some(500),
+            lookback_secs: Some(600),
+            ..Default::default()
+        };
+        let p = CalibrationParams::resolve(&global, &merchant);
+        assert_eq!(p.max_bucket, 500);
+        assert_eq!(p.min_volume, 20);
+        assert_eq!(p.min_bucket, DEFAULT_MIN_BUCKET);
+        assert_eq!(p.lookback_secs, 600.0);
+        assert_eq!(p.reaction_horizon_secs, 600.0);
+
+        let other = CalibrationParams::resolve(&global, &AutopilotConfig::default());
+        assert_eq!(other.max_bucket, 300);
+        assert_eq!(other.lookback_secs, DEFAULT_LOOKBACK_SECS as f64);
+
+        let high_min = AutopilotConfig {
+            enabled: true,
+            min_bucket_size: Some(500),
+            ..Default::default()
+        };
+        let p = CalibrationParams::resolve(&global, &high_min);
+        assert_eq!((p.min_bucket, p.max_bucket), (500, 500));
+        assert_eq!(auto_bucket(2500, 2, p), 500);
+    }
+
+    #[test]
+    fn a_row_decides_and_legacy_flag_covers_merchants_without_one() {
+        let on = AutopilotConfig {
+            enabled: true,
+            min_volume: Some(5),
+            ..Default::default()
+        };
+        let off = AutopilotConfig::default();
+        let rows = vec![("m_on".to_string(), on.clone()), ("m_off".to_string(), off)];
+        let legacy = vec!["m_off".to_string(), "m_legacy".to_string()];
+        let got = merge_enrollment(rows, legacy);
+        let ids: Vec<_> = got.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(ids, ["m_on", "m_legacy"]);
+        assert_eq!(got[0].1, on);
+    }
 }
