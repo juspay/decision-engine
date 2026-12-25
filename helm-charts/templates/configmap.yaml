@@ -5,5 +5,6 @@ metadata:
   labels:
     {{- include "decision-engine.labels" . | nindent 4 }}
 data:
+  # The repository's config. Per-deployment values are overridden by DECISION_ENGINE__* env vars
   development.toml: |-
-    {{ .Files.Get "config/development.toml" | nindent 4 }}
+    {{- .Files.Get "config/development.toml" | nindent 4 }}

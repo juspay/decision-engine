@@ -53,14 +53,17 @@
 //! checks the `Cko-Signature` HMAC over the raw body, keeps only Financial Actions reports, and
 //! extracts the `rpt_…` handle; `download_report` then fetches the report's CSV file(s) from the
 //! Reports API (`GET /reports/{id}` → file ids → `GET /reports/{id}/files/{fileId}`) with the stored
-//! secret key. Credentials are keyed by the report's Checkout **entity id** — `peek_account` reads
+//! secret key. The file endpoint redirects to a short-lived download location, which is fetched
+//! without the key. Credentials are keyed by the report's Checkout **entity id** — `peek_account` reads
 //! `data.account.entity_id` from the *unverified* body so the handler can load that account's key.
 //!
 //! [`report_generated`]: https://www.checkout.com/docs/developer-resources/event-notifications/event-types/report_generated
 
+use super::common::{
+    http_client, http_client_without_redirects, lenient_string, parse_notification_json, to_float,
+};
+use crate::cost_ingestion::card_network::network_key;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::HeaderMap;
@@ -69,7 +72,6 @@ use chrono::NaiveDate;
 use masking::{PeekInterface, Secret};
 use ring::hmac;
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::cost_ingestion::connectors::csv_reader;
 use crate::cost_ingestion::source::SettlementReportSource;
@@ -79,19 +81,6 @@ use crate::cost_ingestion::types::{
 
 /// The `type` of the report-ready webhook event this connector handles.
 const REPORT_GENERATED_EVENT: &str = "report_generated";
-
-/// Cap on a report download (details + file fetches), mirroring the other connectors.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
-
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(DOWNLOAD_TIMEOUT)
-            .build()
-            .expect("failed to build checkout report reqwest client")
-    })
-}
 
 /// Production Reports API host; overridable via the credential blob for sandbox/regional hosts.
 fn default_api_base() -> String {
@@ -257,10 +246,7 @@ impl SettlementReportSource for CheckoutReportSource {
 
         let event = parse_event(raw_body)?;
 
-        let event_type = event
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let event_type = event.event_type.as_deref().unwrap_or_default();
         if event_type != REPORT_GENERATED_EVENT {
             return Err(IngestError::MalformedNotification(format!(
                 "unexpected event type '{event_type}', expected {REPORT_GENERATED_EVENT}"
@@ -268,16 +254,14 @@ impl SettlementReportSource for CheckoutReportSource {
         }
 
         let data = event
-            .get("data")
+            .data
+            .as_ref()
             .ok_or_else(|| IngestError::MalformedNotification("missing data".to_string()))?;
 
         // Only the Financial Actions report matches this connector's parser; any other scheduled
         // report shares the webhook but not the columns, so reject it rather than enqueue a job the
         // worker could only fail to parse.
-        let report_type = data
-            .get("report_type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let report_type = data.report_type.as_deref().unwrap_or_default();
         if !is_financial_actions_report(report_type) {
             return Err(IngestError::MalformedNotification(format!(
                 "unsupported report_type '{report_type}' (checkout connector ingests Financial Actions only)"
@@ -285,11 +269,7 @@ impl SettlementReportSource for CheckoutReportSource {
         }
 
         // `report_id` (`rpt_…`) is the download handle passed back to `download_report`.
-        let report_ref = data
-            .get("report_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let report_ref = data.report_id.clone().unwrap_or_default();
         if report_ref.is_empty() {
             return Err(IngestError::MalformedNotification(
                 "missing data.report_id".to_string(),
@@ -298,15 +278,14 @@ impl SettlementReportSource for CheckoutReportSource {
 
         // The event id (`evt_…`) is the queue's replay-idempotency key; fall back to the report id.
         let notification_id = event
-            .get("id")
-            .and_then(Value::as_str)
+            .id
+            .clone()
             .filter(|s| !s.is_empty())
-            .unwrap_or(&report_ref)
-            .to_string();
+            .unwrap_or_else(|| report_ref.clone());
 
         let report_date = event
-            .get("created_on")
-            .and_then(Value::as_str)
+            .created_on
+            .as_deref()
             .and_then(|d| d.get(0..10))
             .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
 
@@ -327,15 +306,16 @@ impl SettlementReportSource for CheckoutReportSource {
     ) -> Result<Bytes, IngestError> {
         let cko = CheckoutCreds::parse(creds)?;
         let report_id = note.report_ref.trim();
-        if report_id.is_empty() {
+        if !is_checkout_id(report_id, REPORT_ID_PREFIX) {
             return Err(IngestError::Download(
-                "checkout: empty report id".to_string(),
+                "checkout: report id is not a Checkout report id".to_string(),
             ));
         }
 
-        // 1. Get report details → the file ids that make up this report.
+        // 1. Get report details → the file ids that make up this report. Answered directly, so a
+        // redirect here is an error rather than something to follow with the secret key attached.
         let details_url = format!("{}/reports/{}", cko.base(), report_id);
-        let resp = http_client()
+        let resp = http_client_without_redirects()
             .get(&details_url)
             .bearer_auth(&cko.secret_key)
             .header("Accept", "application/json")
@@ -365,6 +345,11 @@ impl SettlementReportSource for CheckoutReportSource {
                 "checkout report has no files".to_string(),
             ));
         }
+        if !file_ids.iter().all(|id| is_checkout_id(id, FILE_ID_PREFIX)) {
+            return Err(IngestError::Download(
+                "checkout report lists a file id that is not a Checkout file id".to_string(),
+            ));
+        }
 
         // 2. Download each CSV file. A report over 1M rows is split across files, each carrying its
         // own header; concatenate them into one CSV, dropping the repeated header of every file
@@ -372,23 +357,7 @@ impl SettlementReportSource for CheckoutReportSource {
         let mut out: Vec<u8> = Vec::new();
         for (i, file_id) in file_ids.iter().enumerate() {
             let file_url = format!("{}/reports/{}/files/{}", cko.base(), report_id, file_id);
-            let resp = http_client()
-                .get(&file_url)
-                .bearer_auth(&cko.secret_key)
-                .header("Accept", "text/csv")
-                .send()
-                .await
-                .map_err(|e| IngestError::Download(format!("checkout report file: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(IngestError::Download(format!(
-                    "checkout report file status {}",
-                    resp.status()
-                )));
-            }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| IngestError::Download(e.to_string()))?;
+            let bytes = fetch_report_file(&cko, &file_url).await?;
             if i == 0 {
                 out.extend_from_slice(&bytes);
             } else {
@@ -476,7 +445,7 @@ impl SettlementReportSource for CheckoutReportSource {
                     entry.has_capture = true;
                     // Stamp metadata from the capture row (authoritative, always present here).
                     entry.txn_ref = pid.to_string();
-                    let network = normalize_network(row.get(c.payment_method));
+                    let network = network_key(row.get(c.payment_method));
                     let funding = funding_from_card_type(row.get(c.card_type));
                     entry.variant = build_variant(&network, &funding);
                     entry.card_network = network;
@@ -541,29 +510,53 @@ impl SettlementReportSource for CheckoutReportSource {
     }
 }
 
-/// Parse the webhook body as JSON, or a typed error.
-fn parse_event(raw_body: &[u8]) -> Result<Value, IngestError> {
-    serde_json::from_slice(raw_body).map_err(|e| {
-        IngestError::MalformedNotification(format!("checkout webhook body is not JSON: {e}"))
-    })
+/// The webhook event fields this connector reads; everything else in the payload is skipped while
+/// parsing.
+#[derive(Debug, Deserialize)]
+struct WebhookEvent {
+    #[serde(default, deserialize_with = "lenient_string")]
+    id: Option<String>,
+    #[serde(rename = "type", default, deserialize_with = "lenient_string")]
+    event_type: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    created_on: Option<String>,
+    #[serde(default)]
+    data: Option<EventData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventData {
+    #[serde(default, deserialize_with = "lenient_string")]
+    report_type: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    report_id: Option<String>,
+    #[serde(default)]
+    account: Option<EventAccount>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventAccount {
+    #[serde(default, deserialize_with = "lenient_string")]
+    entity_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
+    client_id: Option<String>,
+}
+
+/// Parse the webhook body into a [`WebhookEvent`], or a typed error.
+fn parse_event(raw_body: &[u8]) -> Result<WebhookEvent, IngestError> {
+    parse_notification_json(raw_body)
 }
 
 /// The Checkout account the report relates to: the entity id (`ent_…`), falling back to the client
 /// id (`cli_…`). This is the value stored as the credential `account`, so the webhook handler can
 /// load the right signing key and merchant from the *unverified* body.
-fn account_id(event: &Value) -> Option<String> {
-    let account = event.get("data")?.get("account")?;
-    let id = account
-        .get("entity_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            account
-                .get("client_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        })?;
-    Some(id.to_string())
+fn account_id(event: &WebhookEvent) -> Option<String> {
+    let account = event.data.as_ref()?.account.as_ref()?;
+    [&account.entity_id, &account.client_id]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
+        .cloned()
 }
 
 /// Whether `report_type` is one of the Financial Actions reports this connector's parser handles
@@ -594,6 +587,65 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+const REPORT_ID_PREFIX: &str = "rpt_";
+const FILE_ID_PREFIX: &str = "file_";
+
+/// Whether `id` has the shape of a Checkout id: `prefix` followed by 26 word characters
+/// (`rpt_lmmldzousk7etoqijqundqexa4`). Only such ids are placed in a Reports API path.
+fn is_checkout_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|rest| {
+        rest.len() == 26 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Fetch one report file. `Get report file` answers with a redirect to a short-lived download
+/// location; that location is fetched without the secret key, which only the Reports API receives.
+/// A redirect from an https API host must stay on https.
+async fn fetch_report_file(cko: &CheckoutCreds, file_url: &str) -> Result<Bytes, IngestError> {
+    let resp = http_client_without_redirects()
+        .get(file_url)
+        .bearer_auth(&cko.secret_key)
+        .header("Accept", "text/csv")
+        .send()
+        .await
+        .map_err(|e| IngestError::Download(format!("checkout report file: {e}")))?;
+
+    let resp = if resp.status().is_redirection() {
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                IngestError::Download("checkout report file redirect has no location".to_string())
+            })?;
+        let target = resp.url().join(location).map_err(|e| {
+            IngestError::Download(format!("checkout report file redirect location: {e}"))
+        })?;
+        if resp.url().scheme() == "https" && target.scheme() != "https" {
+            return Err(IngestError::Download(
+                "checkout report file redirect leaves https".to_string(),
+            ));
+        }
+        http_client()
+            .get(target)
+            .send()
+            .await
+            .map_err(|e| IngestError::Download(format!("checkout report file download: {e}")))?
+    } else {
+        resp
+    };
+
+    if !resp.status().is_success() {
+        return Err(IngestError::Download(format!(
+            "checkout report file status {}",
+            resp.status()
+        )));
+    }
+    resp.bytes()
+        .await
+        .map_err(|e| IngestError::Download(e.to_string()))
+}
+
 /// Drop the leading header line (up to and including the first newline) of a split report file, so
 /// only the first file's header survives concatenation. An input with no newline is all-header (no
 /// data rows) and yields an empty slice.
@@ -610,21 +662,6 @@ fn funding_from_card_type(card_type: &str) -> String {
         "debit" => "debit".to_string(),
         "credit" => "credit".to_string(),
         _ => String::new(),
-    }
-}
-
-/// Canonicalize Checkout's `Payment Method` label (`VISA`, `MASTERCARD`, `AMEX`, …) to the
-/// lowercased network ids the rest of the pipeline uses (`visa`, `mc`, `amex`, …).
-fn normalize_network(raw: &str) -> String {
-    match raw.trim().to_lowercase().as_str() {
-        "" => String::new(),
-        "mastercard" | "master card" => "mc".to_string(),
-        "visa" => "visa".to_string(),
-        "american express" | "amex" => "amex".to_string(),
-        "discover" => "discover".to_string(),
-        "diners" | "diners club" => "diners".to_string(),
-        "jcb" => "jcb".to_string(),
-        other => other.replace(' ', ""),
     }
 }
 
@@ -655,11 +692,6 @@ fn normalize_card_category(raw: &str) -> String {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
         None => String::new(),
     }
-}
-
-/// Parse a money cell; blanks/garbage become `0.0` (mirrors the other connectors' `to_float`).
-fn to_float(s: &str) -> f64 {
-    s.trim().parse::<f64>().unwrap_or(0.0)
 }
 
 /// Parse a Checkout date cell (`Processed On`), an ISO-8601 local timestamp
@@ -701,6 +733,48 @@ pay_3,Authorization,Authorization Fixed Fee,VISA,Credit,GB,GBP,-0.01,2026-07-09T
 pay_3,Authorization,Scheme Fixed Fee,VISA,Credit,GB,GBP,-0.003,2026-07-09T11:00:00.000\n\
 pay_4,Partial Capture,Partial Capture,AMEX,Credit,GB,GBP,30.00,2026-07-09T12:00:00.000\n\
 pay_4,Partial Capture,Partial Capture,AMEX,Credit,GB,GBP,20.00,2026-07-09T12:00:00.000\n";
+
+    #[test]
+    fn the_account_prefers_the_entity_id_over_the_client_id() {
+        let source = CheckoutReportSource;
+        let entity = br#"{"type":"report_generated","data":{"account":{"entity_id":"ent_1","client_id":"cli_1"},"extra":{"a":[1,2]}}}"#;
+        assert_eq!(source.peek_account(entity).expect("account"), "ent_1");
+        let client = br#"{"data":{"account":{"entity_id":"","client_id":"cli_1"}}}"#;
+        assert_eq!(source.peek_account(client).expect("account"), "cli_1");
+        let neither = br#"{"data":{"account":{"entity_id":7}}}"#;
+        assert!(source.peek_account(neither).is_err());
+        assert!(source.peek_account(b"not json").is_err());
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused_before_parsing() {
+        let pad = "x".repeat(crate::cost_ingestion::source::MAX_NOTIFICATION_BYTES);
+        let body = format!(r#"{{"data":{{"account":{{"entity_id":"ent_1"}}}},"pad":"{pad}"}}"#);
+        assert!(matches!(
+            CheckoutReportSource.peek_account(body.as_bytes()),
+            Err(IngestError::MalformedNotification(_))
+        ));
+    }
+
+    #[test]
+    fn a_signed_report_event_is_accepted() {
+        let body = br#"{"id":"evt_1","type":"report_generated","created_on":"2026-01-02T03:04:05Z","data":{"report_id":"rpt_1","report_type":"FinancialActions","account":{"entity_id":"ent_1"}}}"#;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"secret");
+        let sig: String = hmac::sign(&key, body)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("cko-signature", sig.parse().expect("header"));
+        let note = CheckoutReportSource
+            .verify_and_parse_notification(&headers, body, &Secret::new("secret".to_string()))
+            .expect("accepted");
+        assert_eq!(note.notification_id, "evt_1");
+        assert_eq!(note.report_ref, "rpt_1");
+        assert_eq!(note.account, "ent_1");
+        assert_eq!(note.report_date, NaiveDate::from_ymd_opt(2026, 1, 2));
+    }
 
     fn parse() -> Vec<SettledFeeRow> {
         CheckoutReportSource::new()
@@ -901,10 +975,10 @@ ic_orphan,Capture,Interchange Fixed Fee,VISA,Credit,Consumer,SA,USD,-102.29,2026
         assert_eq!(funding_from_card_type("Debit"), "debit");
         assert_eq!(funding_from_card_type("Credit"), "credit");
         assert_eq!(funding_from_card_type(""), "");
-        assert_eq!(normalize_network("VISA"), "visa");
-        assert_eq!(normalize_network("MASTERCARD"), "mc");
-        assert_eq!(normalize_network("AMEX"), "amex");
-        assert_eq!(normalize_network(""), "");
+        assert_eq!(network_key("VISA"), "visa");
+        assert_eq!(network_key("MASTERCARD"), "mc");
+        assert_eq!(network_key("AMEX"), "amex");
+        assert_eq!(network_key(""), "");
         assert_eq!(build_variant("visa", "credit"), "visacredit");
         assert_eq!(
             parse_date("2026-07-09T18:07:06.844"),
@@ -1023,6 +1097,65 @@ ic_orphan,Capture,Interchange Fixed Fee,VISA,Credit,Consumer,SA,USD,-102.29,2026
     }
 
     #[test]
+    #[allow(clippy::panic_in_result_fn)]
+    fn checkout_dashboard_transformation_preserves_ingestion_input(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::config::ConnectorReportApiConfig;
+        use crate::routes::connector_credentials::SetCredentialsRequest;
+
+        let config = ConnectorReportApiConfig {
+            checkout_production_api_base_url: "https://api.checkout.com".into(),
+            checkout_sandbox_api_base_url: "https://api.sandbox.checkout.com".into(),
+            ..ConnectorReportApiConfig::default()
+        };
+        for (environment, expected_url) in [
+            (Some("prod"), "https://api.checkout.com"),
+            (Some("sandbox"), "https://api.sandbox.checkout.com"),
+            (None, "https://api.checkout.com"),
+        ] {
+            // The new dashboard request carries only the key and environment.
+            let mut payload = serde_json::json!({
+                "account": "ent_test",
+                "webhook_secret": "webhook_test",
+                "download_auth": "sk_test_key",
+            });
+            if let Some(environment) = environment {
+                payload["environment"] = serde_json::json!(environment);
+            }
+            let request: SetCredentialsRequest = serde_json::from_value(payload)?;
+            let transformed = ConnectorCreds {
+                webhook_secret: request.webhook_secret,
+                download_auth: request
+                    .environment
+                    .unwrap_or_default()
+                    .encode_credentials(&request.download_auth, &config),
+            };
+
+            // This is the credential JSON that ingestion received before the UI change.
+            let previous_json = serde_json::json!({
+                "secret_key": "sk_test_key",
+                "api_base_url": expected_url,
+            });
+            let previous = ConnectorCreds {
+                webhook_secret: Secret::new("webhook_test".into()),
+                download_auth: Secret::new(previous_json.to_string()),
+            };
+            let stored_json: serde_json::Value =
+                serde_json::from_str(transformed.download_auth.peek())?;
+            assert_eq!(stored_json, previous_json);
+            let before = CheckoutCreds::parse(&previous)?;
+            let after = CheckoutCreds::parse(&transformed)?;
+            assert_eq!(after.secret_key, before.secret_key);
+            assert_eq!(after.base(), before.base());
+            assert_eq!(
+                transformed.webhook_secret.peek(),
+                previous.webhook_secret.peek()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn webhook_helpers() {
         assert!(is_financial_actions_report("FinancialActions"));
         assert!(is_financial_actions_report("FinancialActionsByPayout"));
@@ -1064,5 +1197,122 @@ ic_orphan,Capture,Interchange Fixed Fee,VISA,Credit,Consumer,SA,USD,-102.29,2026
             CheckoutCreds::parse(&empty),
             Err(IngestError::MalformedNotification(_))
         ));
+    }
+
+    const REPORT_ID: &str = "rpt_lmmldzousk7etoqijqundqexa4";
+    const FILE_ID: &str = "file_7ysmgfkj4ipunduud22uf73iey";
+
+    #[test]
+    fn only_checkout_shaped_ids_are_accepted() {
+        assert!(is_checkout_id(REPORT_ID, REPORT_ID_PREFIX));
+        assert!(is_checkout_id(FILE_ID, FILE_ID_PREFIX));
+        assert!(!is_checkout_id(FILE_ID, REPORT_ID_PREFIX));
+        assert!(!is_checkout_id("rpt_1", REPORT_ID_PREFIX));
+        assert!(!is_checkout_id(
+            "rpt_lmmldzousk7etoqijqund-xy",
+            REPORT_ID_PREFIX
+        ));
+        assert!(!is_checkout_id(
+            "rpt_lmmldzousk7etoqijqundqe.a",
+            REPORT_ID_PREFIX
+        ));
+    }
+
+    /// Serve `router` on a local port, returning its `http://` origin.
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        origin
+    }
+
+    fn creds_for(api_base_url: &str) -> ConnectorCreds {
+        ConnectorCreds {
+            webhook_secret: Secret::new(String::new()),
+            download_auth: Secret::new(
+                serde_json::json!({ "secret_key": "sk_test", "api_base_url": api_base_url })
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn note_for(report_ref: &str) -> ReportNotification {
+        ReportNotification {
+            notification_id: "evt_1".to_string(),
+            report_ref: report_ref.to_string(),
+            report_date: None,
+            account: "ent_1".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn report_files_are_downloaded_from_the_redirect_without_the_secret_key() {
+        use axum::http::{header, StatusCode};
+        use axum::routing::get;
+        use std::sync::{Arc, Mutex};
+
+        let download_auth_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let seen = Arc::clone(&download_auth_headers);
+        let storage = serve(axum::Router::new().route(
+            "/download.csv",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    seen.lock().expect("lock").push(auth);
+                    "Payment ID\npay_1\n"
+                }
+            }),
+        ))
+        .await;
+
+        let location = format!("{storage}/download.csv");
+        let api = serve(
+            axum::Router::new()
+                .route(
+                    "/reports/:id",
+                    get(|headers: HeaderMap| async move {
+                        if headers.get(header::AUTHORIZATION).map(|v| v.as_bytes())
+                            != Some(b"Bearer sk_test".as_slice())
+                        {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        Ok(axum::Json(
+                            serde_json::json!({ "files": [{ "id": FILE_ID }] }),
+                        ))
+                    }),
+                )
+                .route(
+                    "/reports/:id/files/:file_id",
+                    get(move || async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }),
+                ),
+        )
+        .await;
+
+        let bytes = CheckoutReportSource
+            .download_report(&creds_for(&api), &note_for(REPORT_ID))
+            .await
+            .expect("downloaded");
+
+        assert_eq!(&bytes[..], b"Payment ID\npay_1\n");
+        assert_eq!(*download_auth_headers.lock().expect("lock"), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn a_report_id_not_shaped_like_checkouts_is_never_requested() {
+        // Nothing listens on this origin, so any request made would fail differently.
+        let creds = creds_for("http://127.0.0.1:9");
+        let err = CheckoutReportSource
+            .download_report(&creds, &note_for("rpt_unexpected-shape"))
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(err, IngestError::Download(msg) if msg.contains("not a Checkout report id"))
+        );
     }
 }

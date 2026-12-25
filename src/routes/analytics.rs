@@ -1,19 +1,25 @@
+use crate::analytics::models::{
+    PaymentAuditOutcome, PaymentAuditPaymentFilters, PaymentFieldFilter,
+};
 use crate::analytics::{
-    cost_savings as fetch_cost_savings, decisions as fetch_decisions,
-    experiment_results as fetch_experiment_results,
-    experiment_transactions as fetch_experiment_transactions,
-    gateway_scores as fetch_gateway_scores, log_summaries as fetch_log_summaries,
-    overview as fetch_overview, payment_audit as fetch_payment_audit,
-    preview_trace as fetch_preview_trace, routing_events as fetch_routing_events,
-    routing_stats as fetch_routing_stats, AnalyticsQuery, AuthBandSpec, ExperimentResultsQuery,
+    AnalyticsQuery, AnalyticsReadStore, AuthBandSpec, ExperimentResultsQuery,
     ExperimentTransactionsQuery, PaymentAuditQuery, RoutingEventsQuery,
 };
-use crate::custom_extractors::{AuthenticatedAnalyticsContext, TenantStateResolver};
+use crate::custom_extractors::{AuthenticatedAnalyticsContext, Json, TenantStateResolver};
 use crate::error;
+use crate::middleware::metered;
 use axum::extract::Query;
-use axum::Json;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// The store analytics reads are served from.
+fn read_store() -> Result<Arc<dyn AnalyticsReadStore>, error::ApiError> {
+    crate::app::APP_STATE
+        .get()
+        .map(|state| state.analytics_runtime.read_store())
+        .ok_or(error::ApiError::DatabaseError)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AnalyticsQueryParams {
@@ -40,6 +46,15 @@ pub struct AnalyticsQueryParams {
     pub error_code: Option<String>,
     pub scope: Option<String>,
     pub routing_kind: Option<String>,
+    /// Payment audit only: `success`, `failure` or `pending`.
+    pub outcome: Option<String>,
+    /// Payment audit only: amount bounds, inclusive.
+    pub min_amount: Option<f64>,
+    pub max_amount: Option<f64>,
+    /// Payment audit only: compare routing decisions with reported update connectors.
+    pub connector_mismatch: Option<bool>,
+    /// Payment audit only: a JSON object of routing keys or `metadata.<key>` names to values.
+    pub payment_fields: Option<String>,
 }
 
 fn analytics_query_from_params(
@@ -66,10 +81,19 @@ fn analytics_query_from_params(
 }
 
 fn payment_audit_query_from_params(
+    state: &crate::app::TenantAppState,
     merchant_id: String,
     params: &AnalyticsQueryParams,
-) -> PaymentAuditQuery {
-    PaymentAuditQuery::from_request(
+) -> Result<PaymentAuditQuery, error::ContainerError<error::ApiError>> {
+    let no_keys = BTreeMap::new();
+    let routing_keys = state
+        .config
+        .routing_config
+        .as_ref()
+        .map_or(&no_keys, |config| &config.keys.keys);
+    let fields = PaymentFieldFilter::parse_all(params.payment_fields.as_deref(), routing_keys)
+        .map_err(error::ApiError::ValidationError)?;
+    Ok(PaymentAuditQuery::from_request(
         merchant_id,
         params.range.clone(),
         params.start_ms,
@@ -88,43 +112,64 @@ fn payment_audit_query_from_params(
         params.scope.clone(),
         params.routing_kind.clone(),
     )
+    .with_payment_filters(PaymentAuditPaymentFilters {
+        connector_mismatch: params.connector_mismatch.unwrap_or(false),
+        outcome: PaymentAuditPaymentFilters::values(params.outcome.as_deref())
+            .iter()
+            .filter_map(|value| PaymentAuditOutcome::from_query(Some(value)))
+            .collect(),
+        currency: PaymentAuditPaymentFilters::values(params.currency.as_deref()),
+        payment_method: PaymentAuditPaymentFilters::values(params.payment_method.as_deref()),
+        payment_method_type: PaymentAuditPaymentFilters::values(
+            params.payment_method_type.as_deref(),
+        ),
+        card_network: PaymentAuditPaymentFilters::values(params.card_network.as_deref()),
+        auth_type: PaymentAuditPaymentFilters::values(params.auth_type.as_deref()),
+        min_amount: params.min_amount,
+        max_amount: params.max_amount,
+        fields,
+    }))
 }
 
 pub fn serve() -> axum::Router<Arc<crate::tenant::GlobalAppState>> {
     axum::Router::<Arc<crate::tenant::GlobalAppState>>::new()
-        .route("/", axum::routing::get(overview))
-        .route("/overview", axum::routing::get(overview))
-        .route("/gateway-scores", axum::routing::get(gateway_scores))
-        .route("/decisions", axum::routing::get(decisions))
-        .route("/routing-stats", axum::routing::get(routing_stats))
-        .route("/cost-savings", axum::routing::get(cost_savings))
-        .route("/routing-events", axum::routing::get(routing_events))
-        .route("/log-summaries", axum::routing::get(log_summaries))
-        .route("/payment-audit", axum::routing::get(payment_audit))
-        .route("/preview-trace", axum::routing::get(preview_trace))
+        .route("/", metered!(get, overview))
+        .route("/overview", metered!(get, overview))
+        .route("/gateway-scores", metered!(get, gateway_scores))
+        .route("/decisions", metered!(get, decisions))
+        .route("/routing-stats", metered!(get, routing_stats))
+        .route("/cost-savings", metered!(get, cost_savings))
+        .route("/routing-events", metered!(get, routing_events))
+        .route("/log-summaries", metered!(get, log_summaries))
+        .route("/payment-audit", metered!(get, payment_audit))
+        .route(
+            "/payment-audit/filter-options",
+            metered!(get, payment_audit_filter_options),
+        )
+        .route("/preview-trace", metered!(get, preview_trace))
         .route(
             "/experiment/:experiment_id/results",
-            axum::routing::get(experiment_results),
+            metered!(get, experiment_results),
         )
         .route(
             "/experiment/:experiment_id/transactions",
-            axum::routing::get(experiment_transactions),
+            metered!(get, experiment_transactions),
         )
 }
 
 pub async fn overview(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<Json<crate::analytics::AnalyticsOverviewResponse>, error::ContainerError<error::ApiError>>
 {
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
-    let response = fetch_overview(&state, &query).await?;
+    let response = read_store()?.overview(&query).await?;
     Ok(Json(response))
 }
 
 pub async fn gateway_scores(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<
@@ -132,21 +177,21 @@ pub async fn gateway_scores(
     error::ContainerError<error::ApiError>,
 > {
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
-    Ok(Json(fetch_gateway_scores(&state, &query).await?))
+    Ok(Json(read_store()?.gateway_scores(&query).await?))
 }
 
 pub async fn decisions(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<Json<crate::analytics::AnalyticsDecisionResponse>, error::ContainerError<error::ApiError>>
 {
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
-    Ok(Json(fetch_decisions(&state, &query).await?))
+    Ok(Json(read_store()?.decisions(&query).await?))
 }
 
 pub async fn routing_stats(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<
@@ -154,11 +199,11 @@ pub async fn routing_stats(
     error::ContainerError<error::ApiError>,
 > {
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
-    Ok(Json(fetch_routing_stats(&state, &query).await?))
+    Ok(Json(read_store()?.routing_stats(&query).await?))
 }
 
 pub async fn cost_savings(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<
@@ -166,11 +211,11 @@ pub async fn cost_savings(
     error::ContainerError<error::ApiError>,
 > {
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
-    Ok(Json(fetch_cost_savings(&state, &query).await?))
+    Ok(Json(read_store()?.cost_savings(&query).await?))
 }
 
 pub async fn log_summaries(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<
@@ -178,7 +223,7 @@ pub async fn log_summaries(
     error::ContainerError<error::ApiError>,
 > {
     let query = analytics_query_from_params(auth_context.merchant_id.clone(), &params);
-    Ok(Json(fetch_log_summaries(&state, &query).await?))
+    Ok(Json(read_store()?.log_summaries(&query).await?))
 }
 
 pub async fn payment_audit(
@@ -186,8 +231,22 @@ pub async fn payment_audit(
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<Json<crate::analytics::PaymentAuditResponse>, error::ContainerError<error::ApiError>> {
-    let query = payment_audit_query_from_params(auth_context.merchant_id.clone(), &params);
-    Ok(Json(fetch_payment_audit(&state, &query).await?))
+    let query = payment_audit_query_from_params(&state, auth_context.merchant_id.clone(), &params)?;
+    Ok(Json(read_store()?.payment_audit(&query).await?))
+}
+
+/// The values the payment audit's dropdown filters can take: what the merchant's payments in the
+/// window (`range` or `start_ms`/`end_ms`) carried.
+pub async fn payment_audit_filter_options(
+    TenantStateResolver(state): TenantStateResolver,
+    AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
+    Query(params): Query<AnalyticsQueryParams>,
+) -> Result<Json<crate::analytics::PaymentAuditFilterOptions>, error::ContainerError<error::ApiError>>
+{
+    let query = payment_audit_query_from_params(&state, auth_context.merchant_id.clone(), &params)?;
+    Ok(Json(
+        read_store()?.payment_audit_filter_options(&query).await?,
+    ))
 }
 
 pub async fn preview_trace(
@@ -195,8 +254,8 @@ pub async fn preview_trace(
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<AnalyticsQueryParams>,
 ) -> Result<Json<crate::analytics::PaymentAuditResponse>, error::ContainerError<error::ApiError>> {
-    let query = payment_audit_query_from_params(auth_context.merchant_id.clone(), &params);
-    Ok(Json(fetch_preview_trace(&state, &query).await?))
+    let query = payment_audit_query_from_params(&state, auth_context.merchant_id.clone(), &params)?;
+    Ok(Json(read_store()?.preview_trace(&query).await?))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,7 +273,7 @@ pub struct RoutingEventsParams {
 }
 
 pub async fn routing_events(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     Query(params): Query<RoutingEventsParams>,
 ) -> Result<Json<crate::analytics::RoutingEventsResponse>, error::ContainerError<error::ApiError>> {
@@ -236,7 +295,7 @@ pub async fn routing_events(
         params.limit,
         params.bucket,
     );
-    Ok(Json(fetch_routing_events(&state, &query).await?))
+    Ok(Json(read_store()?.routing_events(&query).await?))
 }
 
 /// Resolve how the routing-events historical detector should compute the auth band.
@@ -299,10 +358,14 @@ pub struct ExperimentResultsParams {
     pub evaluation_margin: Option<f64>,
     /// `hybrid_routing`, `decide_gateway` or `evaluate`. Omitted → every endpoint.
     pub endpoint: Option<crate::euclid::types::ExperimentEndpoint>,
+    /// Variant ids to report, comma-separated, in order. The significance level is corrected for
+    /// these and for every other variant that recorded payments. Omitted → the variants the
+    /// recorded payments name.
+    pub variants: Option<String>,
 }
 
 pub async fn experiment_results(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     axum::extract::Path(experiment_id): axum::extract::Path<String>,
     Query(params): Query<ExperimentResultsParams>,
@@ -319,8 +382,17 @@ pub async fn experiment_results(
             crate::analytics::clickhouse::endpoints::experiment_results::DEFAULT_EVALUATION_MARGIN,
         ),
         endpoint: known_experiment_endpoint(params.endpoint)?,
+        variant_ids: params
+            .variants
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect(),
     };
-    Ok(Json(fetch_experiment_results(&state, &query).await?))
+    Ok(Json(read_store()?.experiment_results(&query).await?))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -332,7 +404,7 @@ pub struct ExperimentTransactionsParams {
 }
 
 pub async fn experiment_transactions(
-    TenantStateResolver(state): TenantStateResolver,
+    TenantStateResolver(_state): TenantStateResolver,
     AuthenticatedAnalyticsContext(auth_context): AuthenticatedAnalyticsContext,
     axum::extract::Path(experiment_id): axum::extract::Path<String>,
     Query(params): Query<ExperimentTransactionsParams>,
@@ -348,5 +420,5 @@ pub async fn experiment_transactions(
         page_size: params.page_size.unwrap_or(50).min(100),
         endpoint: known_experiment_endpoint(params.endpoint)?,
     };
-    Ok(Json(fetch_experiment_transactions(&state, &query).await?))
+    Ok(Json(read_store()?.experiment_transactions(&query).await?))
 }

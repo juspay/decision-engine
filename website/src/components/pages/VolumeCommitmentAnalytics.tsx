@@ -22,6 +22,7 @@ import {
 import { CHART_TOOLTIP_LABEL_STYLE, CHART_TOOLTIP_STYLE } from '../../lib/chartStyles'
 import { CommitmentAuditEvent, CommitmentConnectorImpact, CommitmentConnectorSeries } from '../../types/api'
 import { CommitmentContractCards, CommitmentPacingChart, PacingStatus } from './CommitmentPacingChart'
+import { topDenial } from './VolumeCommitmentRunChart'
 import {
   COMMITMENT_SERIES_COLORS,
   DashSwatch,
@@ -32,7 +33,7 @@ import {
   bucketsPerDay,
   firstEliminationByConnector,
   formatMoney,
-  hatchId, pctOfGoal} from './volumeCommitmentChartBits'
+  hatchId, pctOfGoal, EXPIRED_HINT} from './volumeCommitmentChartBits'
 
 /** Stable empty fallbacks, so memos keyed on "no data yet" do not recompute every render. */
 const NO_SERIES: CommitmentConnectorSeries[] = []
@@ -321,10 +322,17 @@ export function VolumeCommitmentAnalytics() {
       if (eliminated) return isPastRun ? 'missed' : 'eliminated'
       if (isPastRun) return 'missed'
       const live = byConnector.get(connector)
-      if (!live) return 'pending'
-      return live.steering ? 'steering' : 'on_pace'
+      if (!live) return pacing.data?.expired ? 'expired' : 'pending'
+      if (!live.steering) return 'on_pace'
+      // Behind, but every steer would cost more approval than its reward pays for.
+      const counted = impact.data?.connectors.find((x) => x.connector === connector)
+      const pricedOut =
+        counted !== undefined &&
+        counted.steered.payments === 0 &&
+        topDenial(counted.blocked)?.[0] === 'OUTSIDE_TOLERANCE'
+      return pricedOut ? 'priced_out' : 'steering'
     },
-    [connectors, achievedFor, isPastRun, eliminatedInRun, byConnector],
+    [connectors, achievedFor, isPastRun, eliminatedInRun, byConnector, pacing.data?.expired, impact.data],
   )
   const reasonFor = useCallback((connector: string) => eliminatedReasons.get(connector), [eliminatedReasons])
   const pacingColorFor = useCallback(
@@ -699,8 +707,16 @@ export function VolumeCommitmentAnalytics() {
                           <Badge variant="gray">Missed</Badge>
                         ) : status === 'steering' ? (
                           <Badge variant="orange">Steering · {((live?.steerRate ?? 0) * 100).toFixed(0)}%</Badge>
+                        ) : status === 'priced_out' ? (
+                          <span title="Each steer would give up more approval than the reward pays for.">
+                            <Badge variant="gray">Reward too small to steer</Badge>
+                          </span>
                         ) : status === 'on_pace' ? (
                           <Badge variant="green">On pace</Badge>
+                        ) : status === 'expired' ? (
+                          <span title={EXPIRED_HINT}>
+                            <Badge variant="gray">Expired</Badge>
+                          </span>
                         ) : (
                           <Badge variant="gray">Pending forecast</Badge>
                         )}

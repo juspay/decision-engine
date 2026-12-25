@@ -15,7 +15,7 @@ This is the canonical local startup guide for Decision Engine.
 
 Required for source runs:
 
-- Rust 1.85+
+- Rust 1.94.1+
 - PostgreSQL or MySQL
 - Redis
 - [`just`](https://just.systems) — required for PostgreSQL source runs (`just migrate-pg`); MySQL can use `diesel migration run` directly
@@ -62,6 +62,12 @@ You must pass at least one profile.
 | `groovy-ghcr` | Groovy runner image |
 | `groovy-local` | Groovy runner built from local source |
 | `analytics-clickhouse` | Kafka topic init + ClickHouse analytics bootstrap only |
+
+The Groovy runner evaluates scripts only for callers that send the token in
+`GROOVY_RUNNER_AUTH_TOKEN`, and refuses to start without one. Compose passes the same
+token to the runner and the API containers, defaulting to a fixed local value; set
+`GROOVY_RUNNER_AUTH_TOKEN` in your shell to override it. A source-run API calling the
+runner needs the same variable exported.
 
 ## Fastest Bring-Up
 
@@ -118,8 +124,13 @@ docker compose --profile postgres-ghcr up -d
 ### API + Dashboard + Docs
 
 ```bash
-docker compose --profile dashboard-postgres-ghcr up -d
+docker compose --profile dashboard-postgres-ghcr up -d --build
 ```
+
+All `dashboard-*` profiles build the frontend from the current `website` source inside Docker,
+including profiles that pull the API image from GHCR. No host Node.js installation or prebuilt
+`website/dist` is required. After changing frontend source, rerun the command with `--build`;
+restarting containers alone does not rebuild the dashboard.
 
 ### With Monitoring
 

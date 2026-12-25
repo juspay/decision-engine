@@ -1,18 +1,12 @@
 use crate::app::get_tenant_app_state;
+use crate::generics::Repository;
 use crate::logger;
 use serde::{Deserialize, Serialize};
 // use db::euler_mesh_impl::mesh_config;
 // use db::mesh::internal;
+use crate::error::ApiError;
 use crate::storage::types::{BitBool, GatewayCardInfo as DBGatewayCardInfo};
 use crate::types::bank_code::{to_bank_code_id, BankCodeId};
-// use juspay::extra::parsing::{
-//     Parsed, Step, ParsingErrorType, ParsingErrorType::UnexpectedTextValue, around, lift_either,
-//     lift_pure, mandated, non_negative, parse_field, project,
-// };
-// use eulerhs::extra::combinators::to_domain_all;
-// use types::utils::dbconfig::get_euler_db_conf;
-// use eulerhs::language::MonadFlow;
-use crate::error::ApiError;
 use std::cmp::PartialEq;
 use std::fmt::Debug;
 use std::fmt::Display;
@@ -20,11 +14,7 @@ use std::option::Option;
 use std::string::String;
 use std::vec::Vec;
 
-#[cfg(feature = "mysql")]
-use crate::storage::schema::gateway_card_info::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::gateway_card_info::dsl;
-use diesel::associations::HasTable;
+use crate::storage::backend::schema::gateway_card_info::dsl;
 use diesel::*;
 
 // use super::payment::payment_method::text_to_payment_method_type;
@@ -131,13 +121,7 @@ pub async fn get_all_by_mgci_ids(ids: Vec<GciPId>) -> Vec<GatewayCardInfo> {
     let id_values: Vec<i64> = ids.into_iter().map(|id| id.gciPId).collect();
     let app_state = get_tenant_app_state().await;
     // Execute the database query using Diesel
-    match crate::generics::generic_find_all::<
-        <DBGatewayCardInfo as HasTable>::Table,
-        _,
-        DBGatewayCardInfo,
-    >(&app_state.db, dsl::id.eq_any(id_values))
-    .await
-    {
+    match DBGatewayCardInfo::find_all(&app_state.db, dsl::id.eq_any(id_values)).await {
         Ok(db_results) => db_results
             .into_iter()
             .filter_map(|db_record: DBGatewayCardInfo| GatewayCardInfo::try_from(db_record).ok())
@@ -173,11 +157,7 @@ pub async fn get_enabled_gateway_card_info_for_gateways(
         card_bins.clone()
     );
     // Execute database query with three conditions
-    match crate::generics::generic_find_all::<
-        <DBGatewayCardInfo as HasTable>::Table,
-        _,
-        DBGatewayCardInfo,
-    >(
+    match DBGatewayCardInfo::find_all(
         &app_state.db,
         dsl::isin
             .eq_any(card_bins)
@@ -212,38 +192,8 @@ pub async fn get_enabled_gateway_card_info_for_gateways(
 
 // #TOD implement db calls
 
-// pub async fn get_enabled_gateway_card_info_for_gateways(
-//     card_bins: Vec<Option<String>>,
-//     gateways: Vec<Gateway>,
-// ) -> Result<Vec<GatewayCardInfo>, Box<dyn Error>> {
-//     if card_bins.is_empty() && gateways.is_empty() {
-//         return Ok(Vec::new());
-//     }
-
-//     let db_conf = get_euler_db_conf::<DB::GatewayCardInfoT>().await?;
-//     let db_res = find_all_rows(
-//         db_conf,
-//         mesh_config(),
-//         vec![
-//             DB::Clause::Is(DB::isin, DB::Term::In(card_bins)),
-//             DB::Clause::Is(DB::gateway, DB::Term::In(gateways.into_iter().map(|g| Some(g.to_string())).collect())),
-//             DB::Clause::Is(DB::disabled, DB::Term::Not(DB::Term::Eq(Some(true)))),
-//         ],
-//     )
-//     .await?;
-
 //     to_domain_all(db_res, parse_gateway_card_info)
 // }
-
-// pub async fn get_all_by_mgci_ids(ids: Vec<GciPId>) -> Result<Vec<GatewayCardInfo>, Box<dyn Error>> {
-//     let ids: Vec<i64> = ids.into_iter().map(|id| id.unGciPId).collect();
-//     let db_conf = get_euler_db_conf::<DB::GatewayCardInfoT>().await?;
-//     let db_res = find_all_rows(
-//         db_conf,
-//         mesh_config(),
-//         vec![DB::Clause::Is(DB::id, DB::Term::In(ids.into_iter().map(Some).collect()))],
-//     )
-//     .await?;
 
 //     to_domain_all(db_res, parse_gateway_card_info)
 // }

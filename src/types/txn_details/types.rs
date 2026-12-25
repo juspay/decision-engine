@@ -1,31 +1,21 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, PrimitiveDateTime};
 // use serde_json::Value as AValue;
 // use std::collections::HashMap;
-use std::fmt;
-use std::option::Option;
-use std::string::String;
-use std::vec::Vec;
-use time::Date;
-use time::Month;
-use time::Time;
-// use db::eulermeshimpl::mesh_config;
-// use db::mesh::internal;
-// use crate::storage::internal::primd_id_to_int;
-// use types::utils::dbconfig::get_euler_db_conf;
 use crate::types::country::country_iso::CountryISO2;
 use crate::types::currency::Currency;
 use crate::types::merchant::id::MerchantId;
 use crate::types::merchant::merchant_gateway_account::MerchantGwAccId;
 use crate::types::money::internal::Money;
 use crate::types::order::id::OrderId;
+use std::fmt;
+use std::option::Option;
+use std::string::String;
+use std::vec::Vec;
 // use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, defaulting, lift_either, lift_pure, mandated, non_empty_text, non_negative, parse_field, project, to_utc};
 use crate::types::source_object_id::{to_source_object_id, SourceObjectId};
 // use juspay::extra::nonemptytext::NonEmptyText;
 use crate::types::transaction::id::TransactionId;
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::extra::aeson::aeson_omit_nothing_fields;
-// use eulerhs::language::MonadFlow;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TxnMode {
@@ -78,6 +68,21 @@ pub enum TxnObjectType {
     VanPayment,
     #[serde(rename = "MOTO_PAYMENT")]
     MotoPayment,
+    // The routing configuration's `payment_type` values, which `/decide` and hybrid payments carry.
+    #[serde(rename = "NORMAL")]
+    Normal,
+    #[serde(rename = "NEW_MANDATE")]
+    NewMandate,
+    #[serde(rename = "UPDATE_MANDATE")]
+    UpdateMandate,
+    #[serde(rename = "SETUP_MANDATE")]
+    SetupMandate,
+    #[serde(rename = "RECURRING_MANDATE")]
+    RecurringMandate,
+    #[serde(rename = "NON_MANDATE")]
+    NonMandate,
+    #[serde(rename = "PPT_MANDATE")]
+    PptMandate,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }
@@ -102,6 +107,13 @@ impl fmt::Display for TxnObjectType {
                 Self::PartialVoid => "PARTIAL_VOID",
                 Self::VanPayment => "VAN_PAYMENT",
                 Self::MotoPayment => "MOTO_PAYMENT",
+                Self::Normal => "NORMAL",
+                Self::NewMandate => "NEW_MANDATE",
+                Self::UpdateMandate => "UPDATE_MANDATE",
+                Self::SetupMandate => "SETUP_MANDATE",
+                Self::RecurringMandate => "RECURRING_MANDATE",
+                Self::NonMandate => "NON_MANDATE",
+                Self::PptMandate => "PPT_MANDATE",
                 Self::Unknown => "UNKNOWN",
             }
         )
@@ -125,6 +137,13 @@ impl TxnObjectType {
             "PARTIAL_VOID" => Some(Self::PartialVoid),
             "VAN_PAYMENT" => Some(Self::VanPayment),
             "MOTO_PAYMENT" => Some(Self::MotoPayment),
+            "NORMAL" => Some(Self::Normal),
+            "NEW_MANDATE" => Some(Self::NewMandate),
+            "UPDATE_MANDATE" => Some(Self::UpdateMandate),
+            "SETUP_MANDATE" => Some(Self::SetupMandate),
+            "RECURRING_MANDATE" => Some(Self::RecurringMandate),
+            "NON_MANDATE" => Some(Self::NonMandate),
+            "PPT_MANDATE" => Some(Self::PptMandate),
             "UNKNOWN" => Some(Self::Unknown),
             _ => None,
         }
@@ -146,6 +165,13 @@ impl TxnObjectType {
             Self::PartialVoid => "PARTIAL_VOID",
             Self::VanPayment => "VAN_PAYMENT",
             Self::MotoPayment => "MOTO_PAYMENT",
+            Self::Normal => "NORMAL",
+            Self::NewMandate => "NEW_MANDATE",
+            Self::UpdateMandate => "UPDATE_MANDATE",
+            Self::SetupMandate => "SETUP_MANDATE",
+            Self::RecurringMandate => "RECURRING_MANDATE",
+            Self::NonMandate => "NON_MANDATE",
+            Self::PptMandate => "PPT_MANDATE",
             Self::Unknown => "UNKNOWN",
         }
     }
@@ -392,106 +418,7 @@ impl TxnStatus {
     }
 }
 
-// #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-// pub struct TxnDetail {
-//     pub id: TxnDetailId,
-//     pub dateCreated: OffsetDateTime,
-//     pub orderId: OrderId,
-//     pub status: TxnStatus,
-//     pub txnId: TransactionId,
-//     pub txnType: NonEmptyText,
-//     pub addToLocker: bool,
-//     pub merchantId: MerchantId,
-//     pub gateway: Option<Gateway>,
-//     pub expressCheckout: bool,
-//     pub isEmi: bool,
-//     pub emiBank: Option<String>,
-//     pub emiTenure: Option<i32>,
-//     pub txnUuid: String,
-//     pub merchantGatewayAccountId: Option<MerchantGwAccId>,
-//     pub netAmount: Money,
-//     pub txnAmount: Money,
-//     pub txnObjectType: TxnObjectType,
-//     pub sourceObject: Option<String>,
-//     pub sourceObjectId: Option<SourceObjectId>,
-//     pub currency: Currency,
-//     pub surchargeAmount: Option<Money>,
-//     pub taxAmount: Option<Money>,
-//     pub internalMetadata: Option<String>,
-//     pub metadata: Option<String>,
-//     pub offerDeductionAmount: Option<Money>,
-//     pub internalTrackingInfo: Option<String>,
-//     pub partitionKey: Option<OffsetDateTime>,
-//     pub txnAmountBreakup: Option<Vec<TransactionCharge>>,
-// }
-
-pub fn deserialize_optional_primitive_datetime<'de, D>(
-    deserializer: D,
-) -> Result<Option<PrimitiveDateTime>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let partition_key_str: Option<String> = Option::deserialize(deserializer)?;
-
-    partition_key_str
-        .map(|s| {
-            // Split the datetime string
-            let parts: Vec<&str> = s.split('T').collect();
-            if parts.len() != 2 {
-                return Err(serde::de::Error::custom("Invalid datetime format"));
-            }
-
-            // Parse date
-            let date_parts: Vec<&str> = parts[0].split('-').collect();
-            if date_parts.len() != 3 {
-                return Err(serde::de::Error::custom("Invalid date format"));
-            }
-
-            let year: i32 = date_parts[0].parse().map_err(serde::de::Error::custom)?;
-            let month: Month = match date_parts[1]
-                .parse::<u8>()
-                .map_err(serde::de::Error::custom)?
-            {
-                1 => Month::January,
-                2 => Month::February,
-                3 => Month::March,
-                4 => Month::April,
-                5 => Month::May,
-                6 => Month::June,
-                7 => Month::July,
-                8 => Month::August,
-                9 => Month::September,
-                10 => Month::October,
-                11 => Month::November,
-                12 => Month::December,
-                _ => return Err(serde::de::Error::custom("Invalid month")),
-            };
-            let day: u8 = date_parts[2].parse().map_err(serde::de::Error::custom)?;
-
-            // Parse time
-            let time_parts: Vec<&str> = parts[1].split(':').collect();
-            if time_parts.len() != 3 {
-                return Err(serde::de::Error::custom("Invalid time format"));
-            }
-
-            let hour: u8 = time_parts[0].parse().map_err(serde::de::Error::custom)?;
-            let minute: u8 = time_parts[1].parse().map_err(serde::de::Error::custom)?;
-            let second: u8 = time_parts[2].parse().map_err(serde::de::Error::custom)?;
-
-            // Create Date
-            let date =
-                Date::from_calendar_date(year, month, day).map_err(serde::de::Error::custom)?;
-
-            // Create Time
-            let time = Time::from_hms(hour, minute, second).map_err(serde::de::Error::custom)?;
-
-            // Create PrimitiveDateTime
-            Ok(PrimitiveDateTime::new(date, time))
-        })
-        .transpose()
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::auth::MerchantScoped)]
 pub struct SafeTxnDetail {
     #[serde(rename = "id")]
     pub id: Option<String>,
@@ -506,6 +433,7 @@ pub struct SafeTxnDetail {
     pub dateCreated: Option<OffsetDateTime>,
     #[serde(rename = "addToLocker")]
     pub addToLocker: Option<bool>,
+    #[merchant]
     #[serde(rename = "merchantId")]
     pub merchantId: MerchantId,
     pub gateway: Option<String>,
@@ -544,7 +472,7 @@ pub struct SafeTxnDetail {
     #[serde(rename = "internalTrackingInfo")]
     pub internalTrackingInfo: Option<String>,
     #[serde(
-        deserialize_with = "deserialize_optional_primitive_datetime",
+        deserialize_with = "crate::utils::date_time::deserialize_optional_datetime",
         rename = "partitionKey"
     )]
     pub partitionKey: Option<PrimitiveDateTime>,
@@ -600,7 +528,7 @@ pub fn convert_safe_txn_detail_to_txn_detail(
         txnAmountBreakup: safe_detail.txnAmountBreakup,
     })
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::auth::MerchantScoped)]
 pub struct TxnDetail {
     #[serde(rename = "id")]
     pub id: TxnDetailId,
@@ -617,6 +545,7 @@ pub struct TxnDetail {
     pub txnType: Option<String>,
     #[serde(rename = "addToLocker")]
     pub addToLocker: Option<bool>,
+    #[merchant]
     #[serde(rename = "merchantId")]
     pub merchantId: MerchantId,
     #[serde(rename = "gateway")]
@@ -659,7 +588,7 @@ pub struct TxnDetail {
     pub offerDeductionAmount: Option<Money>,
     #[serde(rename = "internalTrackingInfo")]
     pub internalTrackingInfo: Option<String>,
-    #[serde(deserialize_with = "deserialize_optional_primitive_datetime")]
+    #[serde(deserialize_with = "crate::utils::date_time::deserialize_optional_datetime")]
     #[serde(rename = "partitionKey")]
     pub partitionKey: Option<PrimitiveDateTime>,
     #[serde(rename = "txnAmountBreakup")]

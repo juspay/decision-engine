@@ -254,6 +254,8 @@ diesel::table! {
         merchant_category_code -> Nullable<Text>,
         #[max_length = 255]
         merchant_name -> Nullable<Varchar>,
+        #[max_length = 255]
+        parent_merchant_id -> Nullable<Varchar>,
     }
 }
 
@@ -597,6 +599,8 @@ diesel::table! {
         is_active -> Bool,
         email_verified -> Bool,
         created_at -> Timestamp,
+        totp_secret -> Nullable<Text>,
+        totp_recovery_codes -> Nullable<Text>,
     }
 }
 

@@ -4,8 +4,8 @@ import { fetcher } from '../lib/api'
 
 export interface KeyConfig {
   // backend may send either `type` (snake_case) or `data_type` (legacy)
-  type?: 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref'
-  data_type?: 'Enum' | 'Integer' | 'Udf' | 'StrValue' | 'GlobalRef' | 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref'
+  type?: 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref' | 'str_value_array'
+  data_type?: 'Enum' | 'Integer' | 'Udf' | 'StrValue' | 'GlobalRef' | 'StrValueArray' | 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref' | 'str_value_array'
   values?: string | string[]
   min_value?: number
   max_value?: number
@@ -26,7 +26,7 @@ export interface RoutingConfig {
 
 export interface ParsedRoutingKey {
   key: string
-  type: 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref'
+  type: 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref' | 'str_value_array'
   values?: string[]
   min_value?: number
   max_value?: number
@@ -36,11 +36,17 @@ export interface ParsedRoutingKey {
   regex?: string
 }
 
-export type RoutingKeyType = 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref'
+export type RoutingKeyType = 'enum' | 'integer' | 'udf' | 'str_value' | 'global_ref' | 'str_value_array'
 
 export interface RoutingKeyConfig {
   type: RoutingKeyType
   values: string[]
+  // Carried so a value entered against this key can be checked by the key's own rules.
+  // Null, not absent, is how the API spells an unset constraint.
+  min_length?: number | null
+  max_length?: number | null
+  exact_length?: number | null
+  regex?: string | null
 }
 
 function parseRoutingConfig(config: RoutingConfig | null): ParsedRoutingKey[] {
@@ -140,6 +146,10 @@ export function useDynamicRoutingConfig() {
       nextConfig[key.key] = {
         type: key.type,
         values: key.values || [],
+        min_length: key.min_length,
+        max_length: key.max_length,
+        exact_length: key.exact_length,
+        regex: key.regex,
       }
     })
 

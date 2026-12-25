@@ -31,7 +31,7 @@ export function setupEmbedBridge(): void {
     const { data } = event
     if (data && data.type === 'de:theme-update' && data.version === 1) {
       if (data.frameId !== frameId) return // stale or wrong frame
-      
+
       // Apply theme
       if (data.tokens && typeof data.tokens === 'object') {
         applyThemeTokens(data.tokens)

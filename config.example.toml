@@ -12,6 +12,8 @@ otel_exporter_otlp_timeout = 10000 # milliseconds per export request (exporter d
 [server]
 host = "127.0.0.1" # The host that the server should be exposed to
 port = 3001        # The port where the server should be hosted on
+# Local runs only. Without it the placeholder secrets below fail validate() at boot.
+# allow_placeholder_secrets = false
 
 [limit]
 request_count = 1 # The requests per duration
@@ -83,8 +85,6 @@ url = "http://localhost:8123"
 database = "default"
 user = "default"
 
-api_key_auth_enabled = true
-
 [user_auth]
 jwt_secret = "change_me_in_production_use_32chars!!"
 jwt_expiry_seconds = 86400
@@ -96,6 +96,18 @@ jwt_revocation_cache_ttl_ms = 0
 # Treat a session that names no permissions as holding none. Leave false until every Hyperswitch
 # in front of this deployment sends them.
 require_explicit_permissions = false
+
+# Two-factor authentication (TOTP authenticator apps) for dashboard password logins.
+#   off      — no enrolment and no challenge
+#   required — every login completes 2FA; users who have not enrolled first re-verify their email
+#              (a link that continues setup) and then enrol before they get a session
+# "required" needs an email backend (active_email_client) and a secret_key: a hex-encoded
+# 32-byte key (`openssl rand -hex 32`) that seals TOTP secrets and keys the recovery-code digests.
+# Keep it stable — changing it invalidates every enrolment. Can be KMS-encrypted like other secrets.
+[user_auth.two_factor_auth]
+mode = "off"
+issuer_name = "Juspay Decision Engine"
+secret_key = ""
 
 [admin_secret]
 secret = "test_admin"

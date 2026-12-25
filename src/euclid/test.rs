@@ -1254,3 +1254,109 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod bin_list_rule_tests {
+    use std::collections::HashMap;
+
+    use crate::euclid::{
+        ast::{
+            Comparison, ComparisonType, ConnectorInfo, IfStatement, Output, Program, RoutingType,
+            Rule, ValueType,
+        },
+        interpreter::InterpreterBackend,
+        types::Context,
+    };
+
+    fn connector(name: &str) -> Output {
+        Output::Single(ConnectorInfo {
+            gateway_name: name.to_string(),
+            gateway_id: None,
+        })
+    }
+
+    /// One rule on `card_bins`, falling back to `fallback` when it does not match.
+    fn bin_list_program(bins: &[String], comparison: ComparisonType) -> Program {
+        Program {
+            globals: HashMap::new(),
+            default_selection: connector("fallback"),
+            rules: vec![Rule {
+                name: "bin list rule".to_string(),
+                routing_type: RoutingType::Priority,
+                output: connector("chosen"),
+                statements: vec![IfStatement {
+                    condition: vec![Comparison {
+                        lhs: "card_bins".to_string(),
+                        comparison,
+                        value: ValueType::EnumVariantArray(bins.to_vec()),
+                        metadata: HashMap::new(),
+                    }],
+                    nested: None,
+                }],
+            }],
+            metadata: None,
+        }
+    }
+
+    fn bins(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    /// Evaluates the program for a payment carrying `card_bin`, as a request supplies it.
+    fn chosen_connector(program: &Program, card_bin: &str) -> String {
+        let ctx = Context::new(HashMap::from([(
+            "card_bin".to_string(),
+            Some(ValueType::StrValue(card_bin.to_string())),
+        )]));
+        let output =
+            InterpreterBackend::eval_program(program, &ctx).expect("the program should evaluate");
+        match output.output {
+            Output::Single(connector) => connector.gateway_name,
+            other => panic!("expected a single connector, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bin_in_the_list_matches_the_rule() {
+        let program = bin_list_program(
+            &bins(&["424242", "555555", "401288"]),
+            ComparisonType::Equal,
+        );
+        assert_eq!(chosen_connector(&program, "555555"), "chosen");
+    }
+
+    #[test]
+    fn a_bin_outside_the_list_falls_through_to_the_default() {
+        let program = bin_list_program(&bins(&["424242", "555555"]), ComparisonType::Equal);
+        assert_eq!(chosen_connector(&program, "999999"), "fallback");
+    }
+
+    #[test]
+    fn not_equal_excludes_only_the_listed_bins() {
+        let program = bin_list_program(&bins(&["424242"]), ComparisonType::NotEqual);
+        assert_eq!(chosen_connector(&program, "424242"), "fallback");
+        assert_eq!(chosen_connector(&program, "555555"), "chosen");
+    }
+
+    #[test]
+    fn a_leading_zero_bin_is_matched_exactly() {
+        // The reason a BIN list holds strings: 001234 and 1234 are different BINs.
+        let program = bin_list_program(&bins(&["001234"]), ComparisonType::Equal);
+        assert_eq!(chosen_connector(&program, "001234"), "chosen");
+        assert_eq!(chosen_connector(&program, "1234"), "fallback");
+    }
+
+    #[test]
+    fn a_list_the_size_sg_asked_for_matches_one_member() {
+        let values: Vec<String> = (0..500).map(|index| format!("{index:06}")).collect();
+        let program = bin_list_program(&values, ComparisonType::Equal);
+        assert_eq!(chosen_connector(&program, "000499"), "chosen");
+        assert_eq!(chosen_connector(&program, "000500"), "fallback");
+    }
+
+    #[test]
+    fn an_empty_list_matches_nothing() {
+        let program = bin_list_program(&[], ComparisonType::Equal);
+        assert_eq!(chosen_connector(&program, "424242"), "fallback");
+    }
+}

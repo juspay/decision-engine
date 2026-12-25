@@ -1,5 +1,7 @@
 use crate::{
-    decider::configs::env_vars::groovy_executor_url,
+    decider::configs::env_vars::{
+        groovy_executor_url, groovy_runner_auth_token, GROOVY_RUNNER_AUTH_HEADER,
+    },
     error::ApiClientError,
     logger,
     redis::feature::roller,
@@ -44,60 +46,6 @@ use crate::decider::gatewaydecider::types as DeciderTypes;
 use super::utils;
 use crate::decider::gatewaydecider::utils::mask_secret_option;
 use crate::types::payment::payment_method_type_const::*;
-
-// use serde_json::Value as AValue;
-// use eulerhs::prelude::*;
-// use data::aeson::{Object, either_decode, (.:)};
-// use data::aeson::types::parse_either;
-// use data::byte_string::lazy as BSL;
-// use data::maybe::from_just;
-// use data::reflection::give;
-// use data::text as DT::{is_infix_of, pack, to_upper, strip, to_lower};
-// use types::card::{TxnCardInfo, card_type_to_text};
-// use types::card::card_info::{CardInfo};
-// use types::currency::Currency;
-// use types::customer::CustomerId;
-// use types::gateway::{text_to_gateway};
-// use types::merchant::MerchantId;
-// use types::money::{Money, to_double};
-// use types::order::{Order, OrderId, ProductId, get_udf};
-// use juspay::extra::json::{decode_json, encode_json};
-// use juspay::extra::parsing::{Parsed, parse};
-// use juspay::extra::secret::{SecretContext, unsafe_extract_secret};
-// use types::transaction::TransactionId;
-// use types::txn_detail::TxnDetail;
-// use eulerhs::api_helpers as ET;
-// use eulerhs::language::{MonadFlow, call_api};
-// use servant::{JSON, Post, ReqBody, (:<|>), (:>)};
-// use utils::api_tag;
-// use types::gateway::{gateway_to_text, text_to_gateway};
-// use types::card::card_info::{CardInfo};
-// use types::card::{Isin};
-// use optics::core::preview;
-// use types::gateway::Gateway;
-// use servant::client::{ClientError, ResponseF};
-// use types::merchant_priority_logic as MPL;
-// use gateway_decider::utils as utils;
-// use data::aeson as A;
-// use juspay::extra::env as Env;
-// use types::card as ETCa;
-// use eulerhs::types as T;
-// use eulerhs::api_helpers as T;
-// use network::http::client as HC;
-// use servant::client as SC;
-// use eulerhs::language as L;
-// use gateway_decider::types as DeciderTypes;
-// use gateway_decider::types::{GatewayPriorityLogicOutput, PriorityLogicData};
-// use data::text::encoding as TE;
-// use types::txn_detail as ETTD;
-// use types::token_bin_info as ETTB;
-// use data::text as T;
-// use types::merchant as ETM;
-// use types::order as ETO;
-// use utils::redis::feature as Feature;
-// use juspay::extra::json as JSON;
-// use types::tenant_config as TenantConfig;
-// use types::tenant_config_filter as TenantConfigFilter;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilteredOrderInfo {
@@ -239,11 +187,11 @@ pub fn make_payment_info(
                 .card_type
                 .as_ref()
                 .map(card_type_to_text)
-                .or(Some(txnCardInfo.paymentMethodType)),
+                .or(Some(txnCardInfo.instrument.method_code().to_string())),
             paymentMethod: txnCardInfo
                 .cardIssuerBankName
                 .clone()
-                .or(Some(txnCardInfo.paymentMethod)),
+                .or(Some(txnCardInfo.instrument.method_type_code().into_owned())),
             paymentSource: txnCardInfo.paymentSource,
             cardIssuer: txnCardInfo.cardIssuerBankName,
             cardType: txnCardInfo.card_type.map(|c| card_type_to_text(&c)),
@@ -282,8 +230,6 @@ fn go_card_isin(
         .as_ref()
         .and_then(|ci| ci.extended_card_type.clone());
     // case Utils.fetchExtendedCardBin txnCardInfo of
-    //     Just extendedCardIsin -> (preview ETCa.isinText extendedCardIsin) <|> (.cardIsin) <$> mCardInfo
-    //     Nothing -> (.cardIsin) <$> mCardInfo
     let extended_card_bin = utils::fetch_extended_card_bin(&txnCardInfo)
         .map(|card_bin| to_isin(card_bin).ok())
         .unwrap_or(None)
@@ -320,7 +266,7 @@ fn go_card_isin(
         paymentMethod: txnCardInfo
             .cardSwitchProvider
             .clone()
-            .map(|csp| csp.peek().to_uppercase()),
+            .map(|csp| csp.to_uppercase()),
         paymentSource: None,
         cardIssuer: txnCardInfo
             .cardIssuerBankName
@@ -335,7 +281,7 @@ fn go_card_isin(
         cardBrand: cloned_txn_card_info
             .cardSwitchProvider
             .clone()
-            .map(|csp| csp.peek().to_uppercase()),
+            .map(|csp| csp.to_uppercase()),
         cardIssuerCountry: mCardInfo
             .as_ref()
             .and_then(|ci| ci.card_issuer_country.clone().map(|c| c.to_uppercase()))
@@ -367,10 +313,6 @@ fn go_card_isin(
             .or_else(|| Some("".to_string())),
     }
 }
-
-// fn hush<T, E>(result: Result<T, E>) -> Option<T> {
-//     result.ok()
-// }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PriorityLogicConfig {
@@ -438,23 +380,6 @@ pub enum EvaluationResult {
     EvaluationError(DeciderTypes::PriorityLogicData, Vec<LogEntry>),
 }
 
-// type API = (
-//     ReqBody<GroovyEvalPayload> :> Post<ResponseBody>,
-//     "health" :> Post<bool>
-// );
-
-// pub fn api() -> API {
-//     (ReqBody::<GroovyEvalPayload>::default(), "health".to_string())
-// }
-
-// pub fn post_groovy_eval_n(payload: GroovyEvalPayload) -> T::EulerClient<ResponseBody> {
-//     ET::client(api()).0(payload)
-// }
-
-// pub fn post_groovy_health_n() -> T::EulerClient<bool> {
-//     ET::client(api()).1()
-// }
-
 pub fn parse_log_entry(log: Vec<String>) -> LogEntry {
     match log.as_slice() {
         [val, descr] if val == "Info" => LogEntry::Info(descr.clone()),
@@ -466,20 +391,6 @@ pub fn parse_log_entry(log: Vec<String>) -> LogEntry {
     }
 }
 
-// pub fn groovy_executor_url() -> SC::BaseUrl {
-//     SC::BaseUrl {
-//         baseUrlScheme: SC::Http,
-//         baseUrlHost: Env::lookup_env(Env::JuspayEnv {
-//             key: "GROOVY_RUNNER_HOST".to_string(),
-//             actionLeft: Env::mk_default_env_action("euler-groovy-runner.ec-prod.svc.cluster.local".to_string()),
-//             decryptFunc: Box::new(|s| Ok(s.to_string())),
-//             logWhenThrowException: None,
-//         }),
-//         baseUrlPort: 80,
-//         baseUrlPath: "/evaluate-script".to_string(),
-//     }
-// }
-
 pub fn pl_execution_retry_failure_reasons() -> Vec<DeciderTypes::PriorityLogicFailure> {
     vec![
         DeciderTypes::PriorityLogicFailure::ConnectionFailed,
@@ -487,48 +398,6 @@ pub fn pl_execution_retry_failure_reasons() -> Vec<DeciderTypes::PriorityLogicFa
         DeciderTypes::PriorityLogicFailure::ResponseDecodeFailure,
         DeciderTypes::PriorityLogicFailure::ResponseParseError,
     ]
-}
-
-pub async fn execute_priority_logic(
-    req: DeciderTypes::ExecutePriorityLogicRequest,
-) -> DeciderTypes::GatewayPriorityLogicOutput {
-    let internal_metadata: Option<DeciderTypes::InternalMetadata> = req
-        .txnDetail
-        .internalMetadata
-        .as_ref()
-        .and_then(|im| serde_json::from_str(im.peek()).ok());
-    let order_metadata = req.orderMetadata.metadata.clone();
-    // resolveBin <- case Utils.fetchExtendedCardBin req.txnCardInfo of
-    // Just cardBin -> pure (Just cardBin)
-    // Nothing -> do
-    //   case req.txnCardInfo.cardIsin of
-    //     Just cIsin -> do
-    //       resBin <- Utils.getCardBinFromTokenBin 6 cIsin
-    //       pure $ Just resBin
-    //     Nothing -> pure $ req.txnCardInfo.cardIsin
-    let resolve_bin = match utils::fetch_extended_card_bin(&req.txnCardInfo) {
-        Some(card_bin) => Some(card_bin),
-        None => match req.txnCardInfo.card_isin {
-            Some(c_isin) => {
-                Some(utils::get_card_bin_from_token_bin(6, c_isin.as_str(), None).await)
-            }
-            None => None,
-        },
-    };
-
-    get_gateway_priority(
-        req.merchantAccount,
-        req.order,
-        req.txnDetail,
-        TxnCardInfo {
-            card_isin: resolve_bin,
-            ..req.txnCardInfo
-        },
-        internal_metadata,
-        order_metadata,
-        None,
-    )
-    .await
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1122,10 +991,22 @@ pub async fn eval_script(
         "script": script,
     });
 
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = groovy_runner_auth_token() {
+        match reqwest::header::HeaderValue::from_str(&token) {
+            Ok(mut value) => {
+                value.set_sensitive(true);
+                headers.insert(GROOVY_RUNNER_AUTH_HEADER, value);
+            }
+            Err(_) => logger::error!("GROOVY_RUNNER_AUTH_TOKEN is not a valid header value"),
+        }
+    }
+
     // Call the API
     let response = call_api(
         &format!("http://{}/evaluate-script", groovy_executor_url()),
         &payload,
+        headers,
     )
     .await;
 

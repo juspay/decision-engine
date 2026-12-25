@@ -1,10 +1,9 @@
-//! The scheduler's own axum listener: `/health`, `/schedule`, and the loop.
-
 use std::sync::Arc;
 
+use crate::custom_extractors::Json;
 use axum::extract::State;
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::Router;
 use tokio::signal::unix::{signal, SignalKind};
 
 use super::scheduler::{ScheduleEntry, Scheduler};
@@ -12,8 +11,6 @@ use super::Deps;
 use crate::error::ConfigurationError;
 use crate::logger;
 
-/// Serve the scheduler's port, and run its loop, until SIGTERM. A no-op unless
-/// `volume_commitment.enabled` — two schedulers would double every run.
 pub async fn volume_commitment_server_builder(
     deps: Arc<Deps>,
     admin_secret: String,
@@ -23,9 +20,13 @@ pub async fn volume_commitment_server_builder(
             tag = "volume_commitment",
             "volume commitment scheduler disabled; not binding its port"
         );
-        return Ok(());
+        Ok(())
+    } else {
+        serve(deps, admin_secret).await
     }
+}
 
+async fn serve(deps: Arc<Deps>, admin_secret: String) -> Result<(), ConfigurationError> {
     let bind_address = format!("{}:{}", deps.config.server.host, deps.config.server.port);
     let listener = tokio::net::TcpListener::bind(&bind_address).await?;
     logger::info!(
@@ -40,13 +41,20 @@ pub async fn volume_commitment_server_builder(
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/schedule", get(schedule))
+        .layer(axum::middleware::from_fn(
+            crate::middleware::default_response_headers,
+        ))
         .with_state(scheduler);
 
     let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
 
     axum::serve(listener, router.into_make_service())
         .with_graceful_shutdown(async move {
-            let _ = sigterm.recv().await;
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sigint.recv() => {}
+            }
             logger::info!(
                 tag = "volume_commitment",
                 "volume commitment scheduler shutting down gracefully"
@@ -57,7 +65,6 @@ pub async fn volume_commitment_server_builder(
     Ok(())
 }
 
-/// `GET /schedule` — every merchant's cadence, last run, and time until the next one fires.
 async fn schedule(State(scheduler): State<Arc<Scheduler>>) -> Json<Vec<ScheduleEntry>> {
     Json(scheduler.schedule().await)
 }

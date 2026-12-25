@@ -1,28 +1,11 @@
 // use db::euler_mesh_impl::mesh_config;
 // use db::mesh::internal::*;
-use crate::app::get_tenant_app_state;
 use crate::error::ApiError;
 use crate::storage::types::IsinRoutes as DBIsinRoutes;
-use crate::types::merchant::id::{merchant_id_to_text, to_merchant_id, MerchantId};
+use crate::types::merchant::id::{to_merchant_id, MerchantId};
 use serde::{Deserialize, Serialize};
 use std::string::String;
-use std::vec::Vec;
 use time::PrimitiveDateTime;
-// use types::utils::db_config::get_euler_db_conf;
-// use juspay::extra::parsing::{Parsed, Step, lift_pure, mandated, non_negative, parse_field, project, to_utc};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
-// use named::*;
-// use optics_core::review;
-// use prelude::*;
-// use sequelize::{Clause, Term};
-// use test::quickcheck::Arbitrary;
-#[cfg(feature = "mysql")]
-use crate::storage::schema::isin_routes::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::isin_routes::dsl;
-use diesel::associations::HasTable;
-use diesel::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsinRoutesPId {
@@ -60,65 +43,4 @@ impl TryFrom<DBIsinRoutes> for IsinRoutes {
     }
 }
 
-pub async fn find_all_by_isin_and_merchant_id_db(
-    isin_list: Vec<String>,
-    mid: &MerchantId,
-) -> Result<Vec<DBIsinRoutes>, crate::generics::MeshError> {
-    // Convert MerchantId to String for database query
-    let merchant_id_str = merchant_id_to_text(mid.clone());
-    let app_state = get_tenant_app_state().await;
-    // Use Diesel's query builder with multiple conditions
-    crate::generics::generic_find_all::<<DBIsinRoutes as HasTable>::Table, _, DBIsinRoutes>(
-        &app_state.db,
-        dsl::merchant_id
-            .eq(merchant_id_str)
-            .and(dsl::isin.eq_any(isin_list)),
-    )
-    .await
-}
-
-pub async fn find_all_by_isin_and_merchant_id(
-    isin_list: Vec<String>,
-    mid: &MerchantId,
-) -> Vec<IsinRoutes> {
-    // Call the database function and handle results
-    match find_all_by_isin_and_merchant_id_db(isin_list, mid).await {
-        Ok(db_results) => db_results
-            .into_iter()
-            .filter_map(|db_record| IsinRoutes::try_from(db_record).ok())
-            .collect(),
-        Err(_) => Vec::new(), // Silently handle any errors by returning empty vec
-    }
-}
-
 // #TOD implement db calls
-
-// pub async fn find_all_by_isin_and_merchant_id_db(
-//     isin_list: Vec<String>,
-//     mid: MerchantId,
-// ) -> Result<Vec<DB::IsinRoutes>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::IsinRoutesT>().await?;
-//     find_all_rows(
-//         db_conf,
-//         mesh_config(),
-//         vec![Clause::And(vec![
-//             Clause::Is(DB::merchantId, Term::Eq(review(merchant_id_text, mid))),
-//             Clause::Is(DB::isin, Term::In(isin_list)),
-//         ])],
-//     )
-//     .await
-// }
-
-// pub async fn find_all_by_isin_and_merchant_id(
-//     isin_list: Vec<String>,
-//     mid: MerchantId,
-// ) -> Result<Vec<IsinRoutes>, MeshError> {
-//     let res = find_all_by_isin_and_merchant_id_db(isin_list, mid).await?;
-//     to_domain_all(
-//         res,
-//         parse_isin_routes,
-//         named!("#function_name", "findAllByIsinAndMerchantId"),
-//         named!("#parser_name", "parseIsinRoutes"),
-//     )
-//     .await
-// }

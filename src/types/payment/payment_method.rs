@@ -1,22 +1,11 @@
 use crate::app::get_tenant_app_state;
-use serde::{Deserialize, Serialize};
-// use db::euler_mesh_impl::mesh_config;
-// use db::mesh::internal::*;
-// use db::storage::types::paymentmethod as DB;
-// use types::utils::dbconfig::get_euler_db_conf;
-// use types::juspaybankcode::{JuspayBankCodeId, to_juspay_bank_code_id};
-// use juspay::extra::parsing::{Parsed, ParsingErrorType, Step, around, lift_either, lift_pure, mandated, non_negative, parse_field, project, to_utc};
-// use eulerhs::extra::combinators::to_domain_all;
-// use eulerhs::language::MonadFlow;
 use crate::error::ApiError;
+use crate::generics::Repository;
 use crate::storage::types::PaymentMethod as DBPaymentMethod;
 use crate::types::bank_code::{to_bank_code_id, BankCodeId};
+use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "mysql")]
-use crate::storage::schema::payment_method::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::payment_method::dsl;
-use diesel::associations::HasTable;
+use crate::storage::backend::schema::payment_method::dsl;
 use diesel::*;
 use std::convert::TryFrom;
 use std::option::Option;
@@ -130,27 +119,9 @@ impl TryFrom<DBPaymentMethod> for PaymentMethod {
 
 // #TOD: Implement DB Calls
 
-// pub async fn get_by_name_db(name: String) -> Result<Option<DB::PaymentMethod>, MeshError> {
-//     let db_conf = get_euler_db_conf::<DB::PaymentMethodT>().await?;
-//     find_one_row(db_conf, mesh_config, vec![Clause::Is(DB::name, Term::Eq(name))]).await
-// }
-
-// pub async fn get_by_name(name: String) -> Option<PaymentMethod> {
-//     match get_by_name_db(name).await {
-//         Ok(Some(db_payment_method)) => to_domain_all(db_payment_method, parse_payment_method, "getByName", "parsePaymentMethod"),
-//         _ => None,
-//     }
-// }
-
 pub async fn get_by_name(name: String) -> Option<PaymentMethod> {
     let app_state = get_tenant_app_state().await;
-    match crate::generics::generic_find_one_optional::<
-        <DBPaymentMethod as HasTable>::Table,
-        _,
-        DBPaymentMethod,
-    >(&app_state.db, dsl::name.eq(name))
-    .await
-    {
+    match DBPaymentMethod::find_optional(&app_state.db, dsl::name.eq(name)).await {
         Ok(Some(db_payment_method)) => PaymentMethod::try_from(db_payment_method).ok(),
         _ => None,
     }

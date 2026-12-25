@@ -1,10 +1,8 @@
 //! Rule-layer evaluation of an A/B arm for `/routing/evaluate` and the static half of
 //! `/routing/hybrid`. The SR layer is applied by the decider intercept in interceptor.rs.
 
-#[cfg(feature = "mysql")]
-use crate::storage::schema::routing_algorithm::dsl;
-#[cfg(feature = "postgres")]
-use crate::storage::schema_pg::routing_algorithm::dsl;
+use crate::generics::Repository;
+use crate::storage::backend::schema::routing_algorithm::dsl;
 
 use crate::{
     error::ContainerError,
@@ -16,13 +14,16 @@ use crate::{
         utils::apply_default_fallback,
     },
 };
-use diesel::{associations::HasTable, ExpressionMethods};
+use diesel::ExpressionMethods;
 use error_stack::ResultExt;
 
 pub struct AbTestArmOutput {
     pub output: Output,
     pub evaluated_output: Vec<ConnectorInfo>,
     pub rule_name: Option<String>,
+    /// The arm's advanced-algorithm rule that matched, before the fallback replaces an unmatched
+    /// answer. `None` for other algorithm types, an arm without a rule layer, and no match.
+    pub matched_rule: Option<String>,
     pub flow_type: crate::analytics::flow::FlowType,
 }
 
@@ -31,7 +32,7 @@ pub struct AbTestArmOutput {
 /// Returns the routing output, evaluated connectors, rule name, and the flow type the preview
 /// event is recorded under.
 pub async fn evaluate_rule_arm(
-    side: super::ArmSide,
+    side: &super::ArmSide,
     rule_algorithm_id: Option<&str>,
     payload: &RoutingRequest,
     db: &crate::storage::Storage,
@@ -51,18 +52,15 @@ pub async fn evaluate_rule_arm(
             output: Output::Priority(fallback.clone()),
             evaluated_output: fallback,
             rule_name: Some("default_fallback".to_string()),
+            matched_rule: None,
             flow_type: crate::analytics::flow::FlowType::RoutingEvaluatePriority,
         });
     };
 
     // Static arm: fetch the arm's algorithm from DB and evaluate it.
-    let arm_algorithm = crate::generics::generic_find_one::<
-        <RoutingAlgorithm as HasTable>::Table,
-        _,
-        RoutingAlgorithm,
-    >(db, dsl::id.eq(arm_algorithm_id.to_string()))
-    .await
-    .change_context(EuclidErrors::StorageError)?;
+    let arm_algorithm = RoutingAlgorithm::find_one(db, dsl::id.eq(arm_algorithm_id.to_string()))
+        .await
+        .change_context(EuclidErrors::StorageError)?;
 
     let arm_algorithm_data: StaticRoutingAlgorithm =
         serde_json::from_str(&arm_algorithm.algorithm_data).map_err(|e| {
@@ -74,6 +72,7 @@ pub async fn evaluate_rule_arm(
 
     let flow_type = crate::analytics::refine_routing_evaluate_flow_type(&arm_algorithm_data);
 
+    let mut matched_rule = None;
     let (output, evaluated_output, rule_name) = match arm_algorithm_data {
         StaticRoutingAlgorithm::Single(conn) => {
             let out_enum = Output::Single(*conn.clone());
@@ -115,6 +114,7 @@ pub async fn evaluate_rule_arm(
                     e.error_type
                 )))
             })?;
+            matched_rule = ir.rule_name.clone();
             apply_default_fallback(&mut ir, payload.fallback_output.as_deref());
 
             (ir.output, ir.evaluated_output, ir.rule_name)
@@ -135,25 +135,37 @@ pub async fn evaluate_rule_arm(
         output,
         evaluated_output,
         rule_name,
+        matched_rule,
         flow_type,
     })
 }
 
 /// Analytics detail serialization for AB test routing evaluate (Decision Explorer preview).
 /// Includes full request/response so the rule-based audit shows proper input/response content.
+#[derive(serde::Serialize)]
+struct AbTestAnalyticsDetails<'a, Request, Response> {
+    request: &'a Request,
+    response: &'a Response,
+    rule_name: Option<&'a str>,
+    preview_kind: &'static str,
+    experiment_id: &'a str,
+    variant_arm: &'a str,
+    endpoint: &'a str,
+}
+
 pub fn serialize_analytics_details(
     request: &impl serde::Serialize,
     response: &impl serde::Serialize,
     rule_name: Option<&str>,
     assignment: &super::outcome::ExperimentAssignment,
 ) -> Option<String> {
-    crate::analytics::serialize_details(&serde_json::json!({
-        "request": request,
-        "response": response,
-        "rule_name": rule_name,
-        "preview_kind": "routing_evaluate_ab_test",
-        "experiment_id": assignment.experiment_id,
-        "variant_arm": assignment.side.as_str(),
-        "endpoint": assignment.endpoint.as_str(),
-    }))
+    crate::analytics::serialize_details(&AbTestAnalyticsDetails {
+        request,
+        response,
+        rule_name,
+        preview_kind: "routing_evaluate_ab_test",
+        experiment_id: &assignment.experiment_id,
+        variant_arm: assignment.side.as_str(),
+        endpoint: assignment.endpoint.as_str(),
+    })
 }

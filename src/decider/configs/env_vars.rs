@@ -3,7 +3,6 @@ use std::env;
 use std::option::Option;
 use std::str::FromStr;
 use std::string::String;
-use std::vec::Vec;
 
 pub fn resolve_env<T, F>(key: String, default: F) -> T
 where
@@ -52,17 +51,6 @@ where
     }
 }
 
-// TODO: When will it be options ?
-struct VecFromStr(Vec<String>);
-
-impl FromStrExt for VecFromStr {
-    type Error = String;
-    fn from_str(s: &str) -> Result<Self, Self::Error> {
-        let a: Vec<String> = s.split(",").map(|s| s.to_string()).collect();
-        Ok(Self(a))
-    }
-}
-
 impl FromStrExt for String {
     type Error = A::Error;
 
@@ -79,40 +67,22 @@ impl FromStrExt for i32 {
     }
 }
 
-pub fn euler_endpoint() -> String {
-    resolve_env(
-        "EULER_PROD_INTERNAL_ENDPOINT".to_string(),
-        euler_prod_internal_endpoint,
-    )
-}
-
-pub fn euler_prod_internal_endpoint() -> String {
-    resolve_env("PROD_EULER_INTERNAL_ENDPOINT".to_string(), || {
-        "http://euler.prod.internal.mum.juspay.net".to_string()
-    })
-}
-
-pub fn is_passed_gpm() -> Option<String> {
-    resolve_env("IS_PASSED_GATEWAY_PRIORITY_LIST".to_string(), || None)
-}
-
-pub fn number_of_streams_for_routing_metrics() -> i32 {
-    resolve_env("COUNT_STREAM_SHARDS_ROUTING_METRICS".to_string(), || 1024)
-}
-
-pub fn merchant_disabled_for_sodexo_duplicate_check() -> Vec<String> {
-    resolve_env(
-        "MERC_DISABLED_FOR_SODEXO_DUPLICATE_CARD_CHECK".to_string(),
-        || VecFromStr(Vec::new()),
-    )
-    .0
-}
-
 pub fn groovy_executor_url() -> String {
     resolve_env("GROOVY_RUNNER_HOST".to_string(), || {
         "localhost:8085".to_string()
     })
 }
+
+/// The token the Groovy runner requires on script evaluation, sent in [`GROOVY_RUNNER_AUTH_HEADER`].
+/// Unset or blank sends no token, which the runner rejects.
+pub fn groovy_runner_auth_token() -> Option<String> {
+    env::var("GROOVY_RUNNER_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+pub const GROOVY_RUNNER_AUTH_HEADER: &str = "x-groovy-runner-token";
 
 impl FromStrExt for bool {
     type Error = String;

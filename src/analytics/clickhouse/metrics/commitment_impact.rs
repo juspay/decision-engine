@@ -25,6 +25,14 @@ struct WindowRow {
     steered_volume: f64,
 }
 
+/// How often a behind PSP was held back, by the gate that held it.
+#[derive(Debug, Deserialize, Row)]
+struct BlockedRow {
+    connector: String,
+    gate: String,
+    payments: u64,
+}
+
 /// What a PSP lost to steering, keyed by the PSP routing had actually picked.
 #[derive(Debug, Deserialize, Row)]
 struct CededRow {
@@ -129,6 +137,37 @@ pub async fn load(
                 tag = "volume_commitment",
                 merchant_id = merchant_id,
                 "could not read ceded volume from clickhouse: {error:?}"
+            ),
+        }
+
+        // Why a behind PSP was not steered to: each decision lists the PSPs it held back.
+        let mut builder = BoundQueryBuilder::new(format!(
+            "{DOMAIN_TABLE} ARRAY JOIN JSONExtractArrayRaw(assumeNotNull(details), 'response', \
+             'volume_steer_info', 'blocked') AS block"
+        ));
+        builder.extend_selects([
+            "JSONExtractString(block, 'connector') AS connector".to_string(),
+            "JSONExtractString(block, 'gate') AS gate".to_string(),
+            "toUInt64(count()) AS payments".to_string(),
+        ]);
+        window_filters(&mut builder);
+        builder.add_filter(FilterClause::raw("position(details, '\"blocked\"') > 0"));
+        builder.extend_group_bys(["connector", "gate"]);
+        match fetch_all::<BlockedRow>(builder.build(client)).await {
+            Ok(rows) => {
+                for row in rows
+                    .into_iter()
+                    .filter(|row| connectors.contains(&row.connector))
+                {
+                    let entry = by_connector.entry(row.connector.clone()).or_default();
+                    entry.connector = row.connector;
+                    *entry.blocked.entry(row.gate).or_default() += row.payments;
+                }
+            }
+            Err(error) => logger::error!(
+                tag = "volume_commitment",
+                merchant_id = merchant_id,
+                "could not read blocked steers from clickhouse: {error:?}"
             ),
         }
     }

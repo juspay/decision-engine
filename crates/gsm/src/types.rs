@@ -3,7 +3,6 @@
 #[serde(rename_all = "snake_case")]
 pub enum GsmDecision {
     Retry,
-    Requeue,
     #[default]
     DoDefault,
 }
@@ -12,7 +11,6 @@ impl std::fmt::Display for GsmDecision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Retry => write!(f, "retry"),
-            Self::Requeue => write!(f, "requeue"),
             Self::DoDefault => write!(f, "do_default"),
         }
     }
@@ -24,7 +22,6 @@ impl std::str::FromStr for GsmDecision {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "retry" => Ok(Self::Retry),
-            "requeue" => Ok(Self::Requeue),
             "do_default" => Ok(Self::DoDefault),
             other => Err(other.to_string()),
         }
@@ -71,11 +68,10 @@ pub struct GsmRule {
     pub feature: Option<String>,
 }
 
-/// Error context from a failed payment attempt, used as input for a GSM lookup.
+/// Error context from a failed payment attempt; the connector is passed to the lookup alongside it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GsmErrorInfo {
-    pub connector: String,
     #[serde(default)]
     pub flow: String,
     #[serde(default)]
@@ -90,7 +86,7 @@ pub struct GsmErrorInfo {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GsmInfo {
-    /// `"retry"`, `"requeue"`, or `"do_default"`.
+    /// `"retry"` or `"do_default"`.
     pub decision: String,
     pub step_up_possible: bool,
     pub clear_pan_possible: bool,
