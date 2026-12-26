@@ -23,6 +23,21 @@ if (!existsSync(distDir)) {
 }
 
 const prefixParts = basePath.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+// Vite emits these files/directories at the dist root. Never remove or skip
+// them just because a custom dashboard prefix uses the same name.
+const publicDir = path.join(websiteDir, 'public')
+const outputNames = new Set([
+  'assets',
+  'index.html',
+  'version.json',
+  ...(existsSync(publicDir) ? readdirSync(publicDir) : []),
+])
+if (outputNames.has(prefixParts[0])) {
+  throw new Error(
+    `Dashboard base path ${basePath} conflicts with Vite build output "${prefixParts[0]}". Choose a different first path segment.`,
+  )
+}
+
 const targetDir = path.join(distDir, ...prefixParts)
 if (!targetDir.startsWith(`${distDir}${path.sep}`)) {
   throw new Error(`Refusing to mirror dist outside ${distDir}`)
