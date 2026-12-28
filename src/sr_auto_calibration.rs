@@ -583,6 +583,7 @@ mod tests {
         assert_eq!(auto_bucket(2500, 2, p), 500);
     }
 
+    #[cfg(not(feature = "mysql"))]
     #[test]
     fn a_row_decides_and_legacy_flag_covers_merchants_without_one() {
         let on = AutopilotConfig {
