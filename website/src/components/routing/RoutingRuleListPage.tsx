@@ -232,7 +232,7 @@ export function RoutingRuleListPage({ config }: { config: RoutingRuleListConfig 
           <p className="px-4 py-6 text-sm text-slate-500">{config.emptyText}</p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[880px] text-left">
+            <table className="w-full min-w-[640px] text-left">
               <thead>
                 <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:border-[#1e2330] dark:text-[#78849a] leading-4">
                   <th className="px-5 py-3.5">
@@ -321,7 +321,7 @@ export function RoutingRuleListPage({ config }: { config: RoutingRuleListConfig 
                             ? <ChevronDown size={14} className="mt-1 shrink-0 text-slate-500" />
                             : <ChevronRight size={14} className="mt-1 shrink-0 text-slate-500" />
                           }
-                          <div className="min-w-0">
+                          <div className="min-w-0 max-w-[180px] xl:max-w-[280px]">
                             <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                               {algo.name}
                             </p>
