@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { Button } from './Button'
-import { customWindowFrom, fromDateTimeInputValue, toDateTimeInputValue } from '../../lib/timeRange'
+import {
+  MAX_LOOKBACK_DAYS,
+  customWindowFrom,
+  earliestWindowStart,
+  fromDateTimeInputValue,
+  toDateTimeInputValue,
+} from '../../lib/timeRange'
 
 type DateRangeCalendarProps = {
   /** datetime-local strings — the currently applied window. */
@@ -36,9 +42,12 @@ function startOfMonth(date: Date) {
   return new Date(date.getFullYear(), date.getMonth(), 1)
 }
 
-function clampToNow(date: Date) {
-  const now = new Date()
-  return date.getTime() > now.getTime() ? now : date
+/** Holds a date inside the selectable span: never past now, never before the lookback limit. */
+function clampToWindow(date: Date) {
+  const now = Date.now()
+  const earliest = earliestWindowStart(now)
+  if (date.getTime() > now) return new Date(now)
+  return date.getTime() < earliest ? new Date(earliest) : date
 }
 
 function fullDateLabel(date: Date) {
@@ -82,7 +91,7 @@ function withTimeOf(day: Date, time: Date) {
 
 function parseOr(value: string, fallback: Date) {
   const parsed = fromDateTimeInputValue(value)
-  return parsed === null ? fallback : clampToNow(new Date(parsed))
+  return parsed === null ? clampToWindow(fallback) : clampToWindow(new Date(parsed))
 }
 
 /**
@@ -108,7 +117,9 @@ export function DateRangeCalendar({ start, end, onApply, onCancel }: DateRangeCa
   }, [initialStart.getTime(), initialEnd.getTime()])
 
   const calendar = useMemo(() => buildCalendar(viewDate), [viewDate])
+  const earliest = useMemo(() => new Date(earliestWindowStart()), [])
   const viewingCurrentOrFutureMonth = startOfMonth(viewDate).getTime() >= startOfMonth(now).getTime()
+  const viewingEarliestMonth = startOfMonth(viewDate).getTime() <= startOfMonth(earliest).getTime()
 
   // While the range is open, the hovered day stands in for the missing end so the preview reads as
   // a span rather than a lone selected day.
@@ -130,12 +141,12 @@ export function DateRangeCalendar({ start, end, onApply, onCancel }: DateRangeCa
       if (current.end === null) {
         // Second click: close the range, unless it lands before the anchor.
         if (startOfDay(date).getTime() < startOfDay(current.start).getTime()) {
-          return { start: clampToNow(withTimeOf(date, current.start)), end: null }
+          return { start: clampToWindow(withTimeOf(date, current.start)), end: null }
         }
-        return { ...current, end: clampToNow(withTimeOf(date, initialEnd)) }
+        return { ...current, end: clampToWindow(withTimeOf(date, initialEnd)) }
       }
       // A completed range: this click starts a new one.
-      return { start: clampToNow(withTimeOf(date, current.start)), end: null }
+      return { start: clampToWindow(withTimeOf(date, current.start)), end: null }
     })
   }
 
@@ -146,7 +157,7 @@ export function DateRangeCalendar({ start, end, onApply, onCancel }: DateRangeCa
       const next = new Date(target)
       if (part === 'hours') next.setHours(Number(value))
       else next.setMinutes(Number(value))
-      return { ...current, [bound]: clampToNow(next) }
+      return { ...current, [bound]: clampToWindow(next) }
     })
   }
 
@@ -175,9 +186,10 @@ export function DateRangeCalendar({ start, end, onApply, onCancel }: DateRangeCa
         <div className="flex items-center gap-1">
           <button
             type="button"
+            disabled={viewingEarliestMonth}
             onClick={() => setViewDate((c) => new Date(c.getFullYear(), c.getMonth() - 1, 1))}
             aria-label="Previous month"
-            className="flex h-6 w-6 items-center justify-center rounded-lg border border-slate-200 text-slate-500 transition hover:border-slate-300 hover:text-slate-900 dark:border-[#2a303a] dark:text-[#8a8a93] dark:hover:text-white"
+            className="flex h-6 w-6 items-center justify-center rounded-lg border border-slate-200 text-slate-500 transition hover:border-slate-300 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-slate-200 disabled:hover:text-slate-500 dark:border-[#2a303a] dark:text-[#8a8a93] dark:hover:text-white dark:disabled:hover:text-[#8a8a93]"
           >
             <ChevronLeft size={12} />
           </button>
@@ -203,8 +215,11 @@ export function DateRangeCalendar({ start, end, onApply, onCancel }: DateRangeCa
 
       <div className="grid grid-cols-7" onMouseLeave={() => setHoverDate(null)}>
         {calendar.map((cell) => {
-          const future = startOfDay(cell.date).getTime() > startOfDay(now).getTime()
-          const state = future ? 'idle' : cellState(cell.date)
+          const day = startOfDay(cell.date).getTime()
+          // Outside the selectable span: in the future, or older than the lookback limit.
+          const outOfRange =
+            day > startOfDay(now).getTime() || day < startOfDay(earliest).getTime()
+          const state = outOfRange ? 'idle' : cellState(cell.date)
           return (
             <div
               key={cell.key}
@@ -214,12 +229,12 @@ export function DateRangeCalendar({ start, end, onApply, onCancel }: DateRangeCa
             >
               <button
                 type="button"
-                disabled={future}
+                disabled={outOfRange}
                 aria-label={fullDateLabel(cell.date)}
                 onClick={() => selectDay(cell.date)}
                 onMouseEnter={() => setHoverDate(rangeComplete ? null : cell.date)}
                 className={`flex h-7 w-full items-center justify-center rounded-md text-[12px] leading-4 transition ${
-                  future
+                  outOfRange
                     ? 'cursor-not-allowed text-slate-500 opacity-35 dark:text-[#78849a]'
                     : state === 'edge'
                       ? 'bg-brand-600 text-white shadow-[0_8px_20px_-14px_rgba(59,130,246,0.7)] dark:bg-brand-500'
@@ -272,7 +287,8 @@ export function DateRangeCalendar({ start, end, onApply, onCancel }: DateRangeCa
 
       {draftValue && !draftWindow ? (
         <p className="mt-2 text-[11px] leading-4 text-red-600 dark:text-red-400">
-          The end must come after the start, and neither may be in the future.
+          The end must come after the start, and the window must fall within the last{' '}
+          {MAX_LOOKBACK_DAYS} days.
         </p>
       ) : null}
 

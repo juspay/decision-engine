@@ -2,7 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { AnalyticsRangeValue } from '../../types/api'
 import { Button } from './Button'
 import { DateRangeCalendar } from './DateRangeCalendar'
-import { RANGE_OPTIONS, customWindowFrom, formatWindowLabel } from '../../lib/timeRange'
+import {
+  MAX_LOOKBACK_DAYS,
+  RANGE_OPTIONS,
+  customWindowFrom,
+  formatWindowLabel,
+} from '../../lib/timeRange'
 import { useCloseOnFrameBlur } from '../../hooks/useCloseOnFrameBlur'
 
 type TimeRangeFilterProps = {
@@ -103,6 +108,9 @@ export function TimeRangeFilter({
               {customWindow
                 ? formatWindowLabel('custom', customWindow)
                 : 'Click a start day, then an end day'}
+            </p>
+            <p className="mt-0.5 text-[11px] leading-4 text-slate-400 dark:text-[#6b7585]">
+              Up to the last {MAX_LOOKBACK_DAYS} days
             </p>
           </div>
 
