@@ -453,7 +453,7 @@ pub async fn run_decider_flow(
     cpu_start: Instant,
     ab_test_sr_override: Option<crate::euclid::types::SrConfigOverride>,
     enable_multi_objective_override: Option<bool>,
-    volume_commitment_override: Option<bool>,
+    _volume_commitment_override: Option<bool>,
 ) -> Result<T::DecidedGateway, T::ErrorResponse> {
     let txnCreationTime = deciderParams
         .dpTxnDetail
@@ -796,7 +796,7 @@ pub async fn run_decider_flow(
                     // is active, that overrides the feature flag. Without cutover the request
                     // override is ignored so rollback behaves identically to before.
                     #[cfg(feature = "mysql")]
-                    let vc_override = volume_commitment_override;
+                    let vc_override = _volume_commitment_override;
                     #[cfg(not(feature = "mysql"))]
                     let vc_override = None;
                     let volume_commitment_on = !hedging_on
