@@ -274,7 +274,7 @@ export function RoutingRuleListPage({ config }: { config: RoutingRuleListConfig 
                       )}
                     </th>
                   ))}
-                  <th className="px-5 py-3.5">Last Modified</th>
+                  <th className="hidden px-5 py-3.5 min-[1120px]:table-cell">Last Modified</th>
                   <th className="px-5 py-3.5 text-right">Actions</th>
                 </tr>
               </thead>
@@ -350,7 +350,7 @@ export function RoutingRuleListPage({ config }: { config: RoutingRuleListConfig 
                           {column.render(algo)}
                         </td>
                       ))}
-                      <td className={`${align}whitespace-nowrap px-5 py-4 text-[13px] text-slate-500 dark:text-[#78849a] leading-[18px]`}>
+                      <td className={`${align}hidden whitespace-nowrap px-5 py-4 text-[13px] text-slate-500 dark:text-[#78849a] leading-[18px] min-[1120px]:table-cell`}>
                         {(() => {
                           const stamp = formatLastModified(algo)
                           if (!stamp) return '—'
