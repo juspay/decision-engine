@@ -10,7 +10,6 @@ This workflow automatically creates nightly builds of the Decision Engine at **5
 2. **Builds Docker Images** for all platforms:
    - PostgreSQL variant (`ghcr.io/juspay/decision-engine/postgres`)
    - MySQL variant (`ghcr.io/juspay/decision-engine`)
-   - Groovy runner (`ghcr.io/juspay/decision-engine/groovy-runner`)
 3. **Creates a GitHub Release** with the nightly tag (marked as pre-release)
 4. **Tags images** with both the date tag and `nightly-latest`
 
@@ -27,22 +26,19 @@ All images are multi-architecture (amd64 + arm64) and available at:
 # Specific nightly version
 docker pull ghcr.io/juspay/decision-engine:nightly-2026.07.21
 docker pull ghcr.io/juspay/decision-engine/postgres:nightly-2026.07.21
-docker pull ghcr.io/juspay/decision-engine/groovy-runner:nightly-2026.07.21
 
 # Latest nightly (always points to the most recent nightly build)
 docker pull ghcr.io/juspay/decision-engine:nightly-latest
 docker pull ghcr.io/juspay/decision-engine/postgres:nightly-latest
-docker pull ghcr.io/juspay/decision-engine/groovy-runner:nightly-latest
 ```
 
 ### Flat alias tags (for single-repository registries)
 
-The sub-images are additionally tagged on the **root** image with the sub-image
+The sub-image is additionally tagged on the **root** image with the sub-image
 name folded into the tag:
 
 ```bash
 docker pull ghcr.io/juspay/decision-engine:postgres-nightly-2026.07.21
-docker pull ghcr.io/juspay/decision-engine:groovy-runner-nightly-2026.07.21
 ```
 
 These exist for mirroring nightlies into registries that keep everything in a
@@ -94,7 +90,6 @@ To change the schedule, modify the cron expression in `.github/workflows/nightly
 The workflow uses GitHub Actions cache to speed up builds:
 - Postgres builds: `nightly-postgres-{arch}`
 - MySQL builds: `nightly-mysql-{arch}`
-- Groovy builds: `nightly-groovy`
 
 ## Notes
 

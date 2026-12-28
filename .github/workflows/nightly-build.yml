@@ -101,7 +101,7 @@ jobs:
               echo "Error: tag '${TAG_NAME}' is in the nightly-* namespace reserved for main builds. Rename the branch or build from main."
               exit 1
             fi
-            # Longest derived image tag is "groovy-runner-<tag>" (14 chars + tag), registry limit 128.
+            # Longest derived image tag is "postgres-<tag>" (9 chars + tag), registry limit 128.
             if (( ${#TAG_NAME} > 114 )); then
               echo "Error: tag '${TAG_NAME}' is ${#TAG_NAME} characters; branch name + suffix must be at most 114."
               exit 1
@@ -338,67 +338,8 @@ jobs:
               "ghcr.io/${REPOSITORY}:${TAG_NAME}-linux-arm64"
           fi
 
-  build-groovy-image:
-    needs: create-tag
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3.7.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3.12.0
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata for Docker
-        id: meta
-        uses: docker/metadata-action@v5.10.0
-        with:
-          images: ghcr.io/${{ github.repository }}/groovy-runner
-          tags: |
-            type=raw,value=${{ needs.create-tag.outputs.tag_name }}
-            type=raw,value=nightly-latest,enable=${{ needs.create-tag.outputs.is_main == 'true' }}
-
-      - name: Build and push Groovy Docker image
-        uses: docker/build-push-action@v5.4.0
-        with:
-          context: .
-          file: groovy.Dockerfile
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/${{ github.repository }}/groovy-runner:${{ needs.create-tag.outputs.tag_name }}
-            ${{ needs.create-tag.outputs.is_main == 'true' && format('ghcr.io/{0}/groovy-runner:nightly-latest', github.repository) || '' }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=nightly-groovy
-          cache-to: type=gha,scope=nightly-groovy,mode=max
-
-      - name: Create flat alias tag
-        env:
-          TAG_NAME: ${{ needs.create-tag.outputs.tag_name }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          # Flat alias on the root image for single-repository registries
-          # (e.g. a central ECR repo), where the sub-image name has to be
-          # folded into the tag: decision-engine:groovy-runner-<tag>
-          docker buildx imagetools create --tag "ghcr.io/${REPOSITORY}:groovy-runner-${TAG_NAME}" \
-            "ghcr.io/${REPOSITORY}/groovy-runner:${TAG_NAME}"
-
   create-release:
-    needs: [create-tag, create-postgres-manifest, create-mysql-manifest, build-groovy-image]
+    needs: [create-tag, create-postgres-manifest, create-mysql-manifest]
     # Branch (hotfix) builds get a tag and images but no GitHub release.
     if: needs.create-tag.outputs.is_main == 'true'
     runs-on: ubuntu-latest
@@ -429,13 +370,11 @@ jobs:
           This release includes the following Docker images:
           - `ghcr.io/@REPO@/postgres:@TAG@`
           - `ghcr.io/@REPO@:@TAG@`
-          - `ghcr.io/@REPO@/groovy-runner:@TAG@`
 
           All images are also available with the `nightly-latest` tag.
 
           Flat aliases on the root image (for copying into single-repository registries such as ECR, where source and destination `repo:tag` can then be identical):
           - `ghcr.io/@REPO@:postgres-@TAG@`
-          - `ghcr.io/@REPO@:groovy-runner-@TAG@`
 
           ### Usage
           ```bash
@@ -463,13 +402,12 @@ jobs:
             --prerelease
 
   push-tag:
-    needs: [create-tag, create-postgres-manifest, create-mysql-manifest, build-groovy-image, create-release]
+    needs: [create-tag, create-postgres-manifest, create-mysql-manifest, create-release]
     # create-release is skipped for branch builds, so check the image jobs directly.
     if: >-
       !cancelled() &&
       needs.create-postgres-manifest.result == 'success' &&
       needs.create-mysql-manifest.result == 'success' &&
-      needs.build-groovy-image.result == 'success' &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
@@ -554,9 +492,9 @@ jobs:
           fi
           echo "Chart version ${CHART_VERSION}, app version ${TAG_NAME}"
 
-          # The chart defaults to the images built by this run
+          # The chart defaults to the image built by this run; the opt-in groovy runner keeps its pinned version
           TAG_NAME="$TAG_NAME" yq -i \
-            '.image.version = strenv(TAG_NAME) | .groovyRunner.image.version = strenv(TAG_NAME)' \
+            '.image.version = strenv(TAG_NAME)' \
             helm-charts/values.yaml
 
           helm lint helm-charts
@@ -587,4 +525,3 @@ jobs:
           echo "Images are available at:"
           echo "  - ghcr.io/${REPOSITORY}/postgres:${TAG_NAME}"
           echo "  - ghcr.io/${REPOSITORY}:${TAG_NAME}"
-          echo "  - ghcr.io/${REPOSITORY}/groovy-runner:${TAG_NAME}"
