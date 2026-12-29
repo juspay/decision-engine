@@ -25,7 +25,7 @@ const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:8080'
 const API_BASE_URL_B = process.env.API_BASE_URL_B || 'http://localhost:8099'
 // A third instance with two-factor authentication required, for tests/api/auth/two-factor.spec.ts.
 const API_BASE_URL_2FA = process.env.API_BASE_URL_2FA || 'http://localhost:8097'
-// Password sign-in off, as sandbox and production run, for tests/api/auth/magic-link.spec.ts.
+// Password sign-in off, as sandbox and production run, for the magic-link tests in tests/api/auth/two-factor.spec.ts.
 const API_BASE_URL_MAGIC_LINK = process.env.API_BASE_URL_MAGIC_LINK || 'http://localhost:8095'
 // A fourth instance on a Redis of its own (compose's `redis-outage`), which
 // tests/api/platform/redis-outage.spec.ts pauses and stops. Started in CI; locally only with

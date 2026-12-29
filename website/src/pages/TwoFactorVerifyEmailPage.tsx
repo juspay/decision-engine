@@ -2,15 +2,16 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Loader2, XCircle } from 'lucide-react'
 import { apiErrorMessage, apiFetch } from '../lib/api'
-import { useCompleteSignIn } from '../hooks/useCompleteSignIn'
+import { AuthResponse, useCompleteSignIn } from '../hooks/useCompleteSignIn'
 import { AUTH_PRIMARY_BUTTON, AuthCardLayout, AuthStatus } from '../components/auth/AuthCardLayout'
-import { TwoFactorChallenge, TwoFactorFlow } from '../components/auth/TwoFactorFlow'
+import { isTwoFactorChallenge, TwoFactorChallenge, TwoFactorFlow } from '../components/auth/TwoFactorFlow'
 
 /**
  * Where the two-factor verification email lands. Redeeming the link confirms the mailbox and opens
  * authenticator setup here, in the browser that opened it; finishing setup signs the user in.
+ * Also redeems a magic link (`/auth/magic-link/verify`), which may sign in directly.
  */
-export function TwoFactorVerifyEmailPage() {
+export function TwoFactorVerifyEmailPage({ endpoint = '/auth/2fa/email/confirm' }: { endpoint?: string }) {
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const completeSignIn = useCompleteSignIn()
@@ -29,12 +30,13 @@ export function TwoFactorVerifyEmailPage() {
       return
     }
 
-    apiFetch<TwoFactorChallenge>('/auth/2fa/email/confirm', {
+    apiFetch<TwoFactorChallenge | AuthResponse>(endpoint, {
       method: 'POST',
       body: JSON.stringify({ token }),
     })
-      .then(setChallenge)
+      .then((res) => (isTwoFactorChallenge(res) ? setChallenge(res) : completeSignIn(res)))
       .catch((err: unknown) => setError(apiErrorMessage(err, 'Verification failed')))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams])
 
   const backToSignIn = () => navigate('/login', { replace: true })

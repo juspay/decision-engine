@@ -41,35 +41,18 @@ Response contains a dashboard JWT:
 }
 ```
 
-Returns `403` where `password_login_enabled` is off (the default); sign in with a magic link instead.
+Returns `403` where `user_auth.password_login_enabled` is `false`; sign in with a magic link instead.
 
 ## Magic Link
 
-Public route. Emails a single-use sign-in link (valid 15 minutes) to an existing, active account.
-An email with no account gets no link; it is emailed a notice that signup is invite-only (as
-Hyperswitch does). The response is the same either way, so it cannot be used to find accounts.
+Public. Emails a single-use sign-in link (15 minutes); an email with no account gets an invite-only notice instead. Same response either way.
 
 ```bash
-curl --location "$BASE_URL/auth/magic-link" \
-  --header "Content-Type: application/json" \
+curl --location "$BASE_URL/auth/magic-link" --header "Content-Type: application/json" \
   --data '{ "email": "operator@example.com" }'
 ```
 
-```json
-{ "message": "A magic link has been sent to operator@example.com" }
-```
-
-The link opens `/magic-link?token=…` on the dashboard, which redeems it:
-
-```bash
-curl --location "$BASE_URL/auth/magic-link/verify" \
-  --header "Content-Type: application/json" \
-  --data '{ "token": "3f0c..." }'
-```
-
-The response is the same session as Login, or — where two-factor authentication is required,
-which it always is when password sign-in is off — a challenge (`two_factor_required: true`) with `next_step` `verify_totp`, or `setup_totp` with the
-secret to scan for a user who has not enrolled. Redeeming the link also verifies the email.
+The link opens `/magic-link?token=…`, which calls `POST /auth/magic-link/verify` with `{ "token": "…" }`. It returns a Login session, or a 2FA challenge (`next_step` `setup_totp` or `verify_totp`) where 2FA is required, which it always is with password sign-in off.
 
 ## Current User
 

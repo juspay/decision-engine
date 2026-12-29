@@ -1,7 +1,6 @@
+import { createHmac } from 'node:crypto'
 import { test, expect, factory, poll } from '../../fixtures/test'
 import type { ApiClient } from '../../fixtures/api-client'
-import { emailedMagicLinkToken } from '../../helpers/mailpit'
-import { Authenticator } from '../../helpers/totp'
 
 /**
  * Two-factor authentication (src/routes/two_factor_auth.rs) on the instance playwright.config.ts starts
@@ -16,6 +15,7 @@ import { Authenticator } from '../../helpers/totp'
 const TFA = process.env.API_BASE_URL_2FA || 'http://localhost:8097'
 const MAILPIT = process.env.MAILPIT_URL || 'http://localhost:8025'
 const PASSWORD = 'Password123!'
+const STEP_SECONDS = 30
 
 test.beforeAll(async ({ request }) => {
   const reachable = await request.get(`${TFA}/health`).then((r) => r.ok(), () => false)
@@ -23,6 +23,62 @@ test.beforeAll(async ({ request }) => {
   if (!process.env.CI) test.skip(!reachable, `two-factor instance not running at ${TFA}`)
   expect(reachable, `two-factor instance not running at ${TFA}`).toBe(true)
 })
+
+// ---- TOTP (RFC 6238: SHA-1, 6 digits, 30-second steps — what the server uses) -------------------
+
+function base32Decode(input: string): Buffer {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+  let bits = 0
+  let value = 0
+  const out: number[] = []
+  for (const char of input.replace(/=+$/, '').toUpperCase()) {
+    value = (value << 5) | alphabet.indexOf(char)
+    bits += 5
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff)
+      bits -= 8
+    }
+  }
+  return Buffer.from(out)
+}
+
+function codeAt(secret: string, step: number): string {
+  const counter = Buffer.alloc(8)
+  counter.writeBigUInt64BE(BigInt(step))
+  const mac = createHmac('sha1', base32Decode(secret)).update(counter).digest()
+  const offset = mac[mac.length - 1] & 0x0f
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, '0')
+}
+
+const currentStep = () => Math.floor(Date.now() / 1000 / STEP_SECONDS)
+
+/**
+ * The server refuses a code whose step was already used, and accepts one step either side of the
+ * current one. Hands out a code for an unused step in that window, preferring the newest so it stays
+ * valid the longest.
+ */
+class Authenticator {
+  private used = new Set<number>()
+  constructor(readonly secret: string) {}
+
+  code(): string {
+    const now = currentStep()
+    const step = [now + 1, now, now - 1].find((s) => !this.used.has(s))
+    if (step === undefined) throw new Error('every step in the window is used; wait for the next one')
+    this.used.add(step)
+    return codeAt(this.secret, step)
+  }
+
+  /** A code no step in the window produces. */
+  wrongCode(): string {
+    const now = currentStep()
+    const valid = new Set([now - 1, now, now + 1].map((s) => codeAt(this.secret, s)))
+    for (let n = 0; ; n++) {
+      const candidate = String(n).padStart(6, '0')
+      if (!valid.has(candidate)) return candidate
+    }
+  }
+}
 
 // ---- Mailpit -------------------------------------------------------------------------------------
 
@@ -297,42 +353,91 @@ test.describe('Two-factor authentication (API, mode = required)', () => {
   })
 })
 
-test.describe('Two-factor authentication after a magic link (API, mode = required)', () => {
-  test('an unenrolled user goes straight to setup, without a second email', async ({ api }) => {
+// ---- Magic link, on the passwords-off instance (2FA forced on) -----------------------------------
+
+const ML = process.env.API_BASE_URL_MAGIC_LINK || 'http://localhost:8095'
+
+/** The token from the newest sign-in email sent to `email`, other than `previous`. */
+async function magicLinkToken(api: ApiClient, email: string, previous?: string): Promise<string> {
+  let token: string | undefined
+  await poll(
+    async () => {
+      const search = await api.raw('GET', `${MAILPIT}/api/v1/search`, { qs: { query: `to:"${email}" subject:"sign-in link"` } })
+      const id = search.body.messages?.[0]?.ID
+      const html = id ? (await api.raw('GET', `${MAILPIT}/api/v1/message/${id}`)).body.HTML : ''
+      token = /\/magic-link\?token=([A-Za-z0-9-]+)/.exec(html)?.[1]
+      return { status: token && token !== previous ? 200 : 404, body: null }
+    },
+    (r) => r.status === 200,
+    { message: `no new sign-in email reached Mailpit for ${email}`, timeout: 20_000, interval: 500 },
+  )
+  return token as string
+}
+
+test.describe('Magic-link sign-in (API, password_login_enabled = false)', () => {
+  test.beforeAll(async ({ request }) => {
+    const reachable = await request.get(`${ML}/health`).then((r) => r.ok(), () => false)
+    if (!process.env.CI) test.skip(!reachable, `magic-link instance not running at ${ML}`)
+  })
+
+  test('a link leads into 2FA setup once, then a code; each link works once', async ({ api }) => {
     const email = await existingUser(api)
     const anon = api.anonymous()
 
-    await anon.raw('POST', `${TFA}/auth/magic-link`, { body: { email } })
-    const held = await anon.raw('POST', `${TFA}/auth/magic-link/verify`, {
-      body: { token: await emailedMagicLinkToken(api, email) },
-    })
-    expect(held.body.two_factor_required).toBe(true)
+    const sent = await anon.raw('POST', `${ML}/auth/magic-link`, { body: { email } })
+    expect(sent.body.message).toBe(`A magic link has been sent to ${email}`)
+    const token = await magicLinkToken(api, email)
+    const held = await anon.raw('POST', `${ML}/auth/magic-link/verify`, { body: { token } })
     expect(held.body.next_step).toBe('setup_totp')
-    expect(held.body.token, 'a held sign-in carries no session').toBeUndefined()
-    const authenticator = new Authenticator(held.body.secret)
+    expect(held.body.token, 'the link alone is not a session').toBeUndefined()
+    const reused = await anon.raw('POST', `${ML}/auth/magic-link/verify`, { failOnStatusCode: false, body: { token } })
+    expect(reused.status).toBe(400)
 
-    const enabled = await anon.raw('POST', `${TFA}/auth/2fa/totp/enable`, {
+    const authenticator = new Authenticator(held.body.secret)
+    const enabled = await anon.raw('POST', `${ML}/auth/2fa/totp/enable`, {
       body: { flow_token: held.body.flow_token, totp: authenticator.code() },
     })
     expect(enabled.body.session.email).toBe(email)
-    // The link already proved the mailbox, so no two-factor verification email was sent.
-    const search = await searchEmails(api, email)
-    expect(search.body.messages ?? []).toHaveLength(0)
-  })
 
-  test('an enrolled user is asked for a code', async ({ api }) => {
-    const email = await existingUser(api)
-    const { authenticator } = await enroll(api, email)
-    const anon = api.anonymous()
-
-    await anon.raw('POST', `${TFA}/auth/magic-link`, { body: { email } })
-    const held = await anon.raw('POST', `${TFA}/auth/magic-link/verify`, {
-      body: { token: await emailedMagicLinkToken(api, email) },
-    })
-    expect(held.body.next_step).toBe('verify_totp')
-    const session = await anon.raw('POST', `${TFA}/auth/2fa/verify`, {
-      body: { flow_token: held.body.flow_token, totp: authenticator.code() },
+    await anon.raw('POST', `${ML}/auth/magic-link`, { body: { email } })
+    const next = await anon.raw('POST', `${ML}/auth/magic-link/verify`, { body: { token: await magicLinkToken(api, email, token) } })
+    expect(next.body.next_step).toBe('verify_totp')
+    const session = await anon.raw('POST', `${ML}/auth/2fa/verify`, {
+      body: { flow_token: next.body.flow_token, totp: authenticator.code() },
     })
     expect(session.body.email).toBe(email)
+  })
+
+  test('an unknown email gets the same answer and an invite-only email, not a link', async ({ api }) => {
+    const email = `${factory.merchantId('ml-none')}@example.com`.toLowerCase()
+    const r = await api.anonymous().raw('POST', `${ML}/auth/magic-link`, { body: { email } })
+    expect(r.body.message).toBe(`A magic link has been sent to ${email}`)
+    await poll(
+      () => api.raw('GET', `${MAILPIT}/api/v1/search`, { qs: { query: `to:"${email}" subject:"Sign up"` } }),
+      (res) => res.body.messages?.length > 0,
+      { message: `no invite-only email reached Mailpit for ${email}`, timeout: 20_000, interval: 500 },
+    )
+  })
+
+  test('password flows are refused, invites carry no password, and the dashboard is told', async ({ api, merchant }) => {
+    const email = await existingUser(api)
+    const anon = api.anonymous()
+    for (const [path, body] of [
+      ['/auth/login', { email, password: PASSWORD }],
+      ['/auth/forgot-password', { email }],
+      ['/auth/reset-password', { token: 'anything', new_password: 'NewPassword123!' }],
+    ] as const) {
+      const r = await anon.raw('POST', `${ML}${path}`, { failOnStatusCode: false, body })
+      expect(r.status, path).toBe(403)
+    }
+
+    const invited = await api.raw('POST', `${ML}/merchant/members/invite`, {
+      body: { email: `invitee-ml-${merchant.id}@example.com`.toLowerCase(), role: 'member' },
+    })
+    expect(invited.body.is_new_user).toBe(true)
+    expect(invited.body.password).toBeUndefined()
+
+    expect((await anon.raw('GET', `${ML}/auth/options`)).body).toEqual({ password_login_enabled: false })
+    expect((await anon.raw('GET', '/auth/options')).body).toEqual({ password_login_enabled: true })
   })
 })

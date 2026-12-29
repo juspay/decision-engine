@@ -23,7 +23,6 @@ import { ApiKeysPage } from './pages/ApiKeysPage'
 import { VerifyEmailPage } from './pages/VerifyEmailPage'
 import { TwoFactorVerifyEmailPage } from './pages/TwoFactorVerifyEmailPage'
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage'
-import { MagicLinkPage } from './pages/MagicLinkPage'
 import { ResetPasswordPage } from './pages/ResetPasswordPage'
 import { AccountPage } from './pages/AccountPage'
 import { signupEnabled, simulatorEnabled } from './lib/appConfig'
@@ -181,7 +180,7 @@ export default function App() {
         {signupEnabled ? <Route path="signup" element={<AuthPage />} /> : null}
         <Route path="verify-email" element={<VerifyEmailPage />} />
         <Route path="two-factor/verify-email" element={<TwoFactorVerifyEmailPage />} />
-        <Route path="magic-link" element={<MagicLinkPage />} />
+        <Route path="magic-link" element={<TwoFactorVerifyEmailPage endpoint="/auth/magic-link/verify" />} />
         <Route path="forgot-password" element={<ForgotPasswordPage />} />
         <Route path="reset-password" element={<ResetPasswordPage />} />
         <Route element={<AuthGuard />}>
