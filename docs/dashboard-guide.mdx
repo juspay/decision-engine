@@ -44,7 +44,7 @@ Based on the React routes in `website/src/App.tsx`, the dashboard exposes:
 - `/dashboard/audit`
 
 For source-run Vite development, the same React routes are mounted at `http://localhost:5173/`.
-Outside Docker, production builds default to `/decision-engine/` with API traffic under `/decision-engine/api/*`. Production hosts must proxy that API prefix to the backend. Set `VITE_DASHBOARD_BASE_PATH` and `VITE_API_BASE_PATH` at build time to use different paths.
+Outside Docker, production builds default to `/decision-engine/` with API traffic under `/decision-engine/api/*`. Production hosts must proxy that API prefix to the backend. Set `VITE_DASHBOARD_BASE_PATH` and `VITE_API_BASE_PATH` at build time to use different paths. The dashboard path's first segment must not be `assets`, `index.html`, `version.json`, or a name copied from `website/public` (such as `images`, `logo`, or `favicon.svg`). These names are reserved for the frontend build output.
 
 ## Decision Flow
 
