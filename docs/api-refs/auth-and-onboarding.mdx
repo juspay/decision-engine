@@ -41,6 +41,19 @@ Response contains a dashboard JWT:
 }
 ```
 
+Returns `403` where `user_auth.password_login_enabled` is `false`; sign in with a magic link instead.
+
+## Magic Link
+
+Public. Emails a single-use sign-in link (15 minutes); an email with no account gets an invite-only notice instead. Same response either way.
+
+```bash
+curl --location "$BASE_URL/auth/magic-link" --header "Content-Type: application/json" \
+  --data '{ "email": "operator@example.com" }'
+```
+
+The link opens `/magic-link?token=…`, which calls `POST /auth/magic-link/verify` with `{ "token": "…" }`. It returns a Login session, or a 2FA challenge (`next_step` `setup_totp` or `verify_totp`) where 2FA is required, which it always is with password sign-in off.
+
 ## Current User
 
 ```bash

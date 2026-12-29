@@ -180,6 +180,7 @@ export default function App() {
         {signupEnabled ? <Route path="signup" element={<AuthPage />} /> : null}
         <Route path="verify-email" element={<VerifyEmailPage />} />
         <Route path="two-factor/verify-email" element={<TwoFactorVerifyEmailPage />} />
+        <Route path="magic-link" element={<TwoFactorVerifyEmailPage endpoint="/auth/magic-link/verify" />} />
         <Route path="forgot-password" element={<ForgotPasswordPage />} />
         <Route path="reset-password" element={<ResetPasswordPage />} />
         <Route element={<AuthGuard />}>

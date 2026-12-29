@@ -8,6 +8,7 @@ import { ErrorMessage } from '../components/ui/ErrorMessage'
 import { TwoFactorSettings } from '../components/auth/TwoFactorSettings'
 
 import { PageHeading } from '../components/ui/PageHeading'
+import { usePasswordLoginEnabled } from '../lib/authOptions'
 function getPasswordPolicyError(password: string): string | null {
   if (password.length < 10) return 'Use at least 10 characters.'
   if (!/[A-Z]/.test(password)) return 'Add at least one uppercase letter.'
@@ -18,6 +19,7 @@ function getPasswordPolicyError(password: string): string | null {
 }
 
 export function AccountPage() {
+  const passwordLoginEnabled = usePasswordLoginEnabled()
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
@@ -68,6 +70,7 @@ export function AccountPage() {
         </div>
       </div>
 
+      {passwordLoginEnabled ? (
       <Card>
         <CardHeader>Change password</CardHeader>
         <CardBody>
@@ -109,6 +112,7 @@ export function AccountPage() {
           </form>
         </CardBody>
       </Card>
+      ) : null}
 
       <TwoFactorSettings />
     </div>

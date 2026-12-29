@@ -24,7 +24,8 @@ import {
   TwoFactorChallenge,
   TwoFactorFlow,
 } from '../components/auth/TwoFactorFlow'
-import { signupEnabled } from '../lib/appConfig'
+import { signupEnabled as signupBuildEnabled } from '../lib/appConfig'
+import { usePasswordLoginEnabled } from '../lib/authOptions'
 import { getResolvedThemePreference, persistThemePreference } from '../lib/theme'
 import { SurfaceLabel } from '../components/ui/Card'
 import { ErrorMessage } from '../components/ui/ErrorMessage'
@@ -45,7 +46,7 @@ interface AuthLocationState {
 }
 
 function getTabFromPath(pathname: string): Tab {
-  if (!signupEnabled) return 'login'
+  if (!signupBuildEnabled) return 'login'
   return pathname.endsWith('/signup') ? 'signup' : 'login'
 }
 
@@ -88,6 +89,9 @@ export function AuthPage() {
 
   const [isDark, setIsDark] = useState(() => getResolvedThemePreference() === 'dark')
   const [tab, setTab] = useState<Tab>(() => getTabFromPath(location.pathname))
+  const passwordLoginEnabled = usePasswordLoginEnabled()
+  // Signup sets a password, so it goes wherever passwords do.
+  const signupEnabled = signupBuildEnabled && passwordLoginEnabled
   const [email, setEmail] = useState(locationState?.email ?? '')
   const [password, setPassword] = useState('')
   const [merchantName, setMerchantName] = useState('')
@@ -109,6 +113,10 @@ export function AuthPage() {
     // headed rather than to the overview.
     navigate(takeDashboardRoute() ?? '/', { replace: true })
   }, [challenge, hasHydrated, loading, navigate, token])
+
+  useEffect(() => {
+    if (!signupEnabled && tab === 'signup') setTab('login')
+  }, [signupEnabled, tab])
 
   useEffect(() => {
     setTab(getTabFromPath(location.pathname))
@@ -143,6 +151,24 @@ export function AuthPage() {
     setError(null)
     setNotice(null)
     navigate(nextTab === 'login' ? '/login' : '/signup')
+  }
+
+  async function handleMagicLink(e: React.FormEvent) {
+    e.preventDefault()
+    setError(null)
+    setNotice(null)
+    setLoading(true)
+    try {
+      const res = await apiFetch<{ message: string }>('/auth/magic-link', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      })
+      setNotice(res.message)
+    } catch (err) {
+      setError(apiErrorMessage(err))
+    } finally {
+      setLoading(false)
+    }
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -313,7 +339,7 @@ export function AuthPage() {
                   </div>
 
                   <div className="mt-10 border-t border-slate-200 pt-10 dark:border-[#1d1d23]">
-                    <form onSubmit={handleSubmit} className="space-y-5">
+                    <form onSubmit={passwordLoginEnabled ? handleSubmit : handleMagicLink} className="space-y-5">
                       <Field label="Email">
                         <FieldInput
                           type="email"
@@ -341,6 +367,7 @@ export function AuthPage() {
                         </Field>
                       ) : null}
 
+                      {passwordLoginEnabled ? (
                       <Field
                         label="Password"
                         footer={
@@ -370,8 +397,9 @@ export function AuthPage() {
                           </button>
                         </div>
                       </Field>
+                      ) : null}
 
-                      {tab === 'login' ? (
+                      {tab === 'login' && passwordLoginEnabled ? (
                         <div className="-mt-1 flex justify-end">
                           <Link
                             to="/forgot-password"
@@ -393,6 +421,7 @@ export function AuthPage() {
                       <ErrorMessage error={error} />
                       {notice ? (
                         <div className="rounded-lg border border-sky-500/30 bg-sky-50 px-4 py-3 text-sm text-sky-700 dark:border-sky-500/20 dark:bg-sky-500/8 dark:text-sky-300">
+                          {passwordLoginEnabled ? null : <p className="font-semibold">Please check your inbox</p>}
                           {notice}
                         </div>
                       ) : null}
@@ -405,11 +434,11 @@ export function AuthPage() {
                         {loading ? (
                           <>
                             <Loader2 size={16} className="animate-spin" />
-                            Authenticating
+                            {passwordLoginEnabled ? 'Authenticating' : 'Sending link'}
                           </>
                         ) : (
                           <>
-                            {tab === 'login' ? 'Enter dashboard' : 'Create account'}
+                            {tab === 'signup' ? 'Create account' : passwordLoginEnabled ? 'Enter dashboard' : 'Email me a sign-in link'}
                             <ArrowRight
                               size={16}
                               className="transition-transform duration-200 group-hover:translate-x-0.5"

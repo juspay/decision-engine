@@ -346,6 +346,10 @@ pub enum UserAuthError {
     InvalidTwoFactorFlow,
     #[error("An email was sent moments ago. Wait a minute before asking for another")]
     EmailRecentlySent,
+    #[error("Password sign-in is disabled. Sign in with a link sent to your email")]
+    PasswordLoginDisabled,
+    #[error("Invalid or expired sign-in link")]
+    InvalidMagicLink,
 }
 
 impl axum::response::IntoResponse for UserAuthError {
@@ -373,7 +377,10 @@ impl axum::response::IntoResponse for UserAuthError {
             Self::EmailSendFailed => (hyper::StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
             Self::InvalidVerificationToken => (hyper::StatusCode::BAD_REQUEST, self.to_string()),
             Self::UnsupportedOperation => (hyper::StatusCode::FORBIDDEN, self.to_string()),
-            Self::InvalidResetToken => (hyper::StatusCode::BAD_REQUEST, self.to_string()),
+            Self::InvalidResetToken | Self::InvalidMagicLink => {
+                (hyper::StatusCode::BAD_REQUEST, self.to_string())
+            }
+            Self::PasswordLoginDisabled => (hyper::StatusCode::FORBIDDEN, self.to_string()),
             Self::InvalidSubMerchantParent => (hyper::StatusCode::BAD_REQUEST, self.to_string()),
             Self::TwoFactorDisabled => (hyper::StatusCode::NOT_FOUND, self.to_string()),
             Self::TwoFactorAlreadyEnrolled => (hyper::StatusCode::CONFLICT, self.to_string()),
