@@ -5,6 +5,7 @@ import { merchantLabel, useMerchantScope } from '../lib/merchantScope'
 import { ErrorMessage } from '../components/ui/ErrorMessage'
 
 import { PageHeading } from '../components/ui/PageHeading'
+import { usePasswordLoginEnabled } from '../lib/authOptions'
 interface MemberInfo {
   user_id: string
   email: string
@@ -58,6 +59,7 @@ export function MembersPage() {
   // Members belong to the merchant and reach all of its sub-merchants; from a sub-merchant, this page shows
   // its merchant's members and an invite lands there.
   const { merchant, isSubMerchant, isAdmin } = useMerchantScope()
+  const passwordLoginEnabled = usePasswordLoginEnabled()
   const merchantName = merchantLabel(merchant, 'this merchant')
   const [members, setMembers] = useState<MemberInfo[]>([])
   const [loadingMembers, setLoadingMembers] = useState(true)
@@ -166,7 +168,9 @@ export function MembersPage() {
           <div className={`mt-4 rounded-xl border p-4 ${inviteResult.is_new_user ? 'border-amber-200 bg-amber-50 dark:border-amber-900/40 dark:bg-amber-950/20' : 'border-green-200 bg-green-50 dark:border-green-900/40 dark:bg-green-950/20'}`}>
             {inviteResult.is_new_user && !inviteResult.password ? (
               <p className="text-sm text-amber-800 dark:text-amber-300">
-                Account created for <span className="font-semibold">{inviteResult.email}</span> — their sign-in details have been emailed to them.
+                Account created for <span className="font-semibold">{inviteResult.email}</span> — {passwordLoginEnabled
+                  ? 'their sign-in details have been emailed to them.'
+                  : 'they can sign in with an email link from the login page.'}
               </p>
             ) : inviteResult.is_new_user ? (
               <>

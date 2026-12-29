@@ -1119,6 +1119,7 @@ jwt_expiry_seconds = 86400
 # migration testing off that loop. Staging and production keep the default.
 hs_redirect_jwt_expiry_seconds = 28800
 email_verification_enabled = false
+password_login_enabled = true
 signup_requires_admin_secret = false
 # Local default keeps logout immediate; raise it to skip the denylist read per request.
 jwt_revocation_cache_ttl_ms = 0

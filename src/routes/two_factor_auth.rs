@@ -172,6 +172,36 @@ pub(crate) async fn login_challenge(
     Ok(Some(challenge))
 }
 
+/// A second-factor step a magic-link sign-in still has to pass.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum MagicLinkChallenge {
+    Verify(TwoFactorChallenge),
+    Setup(TotpSetupChallenge),
+}
+
+/// The link already proved the mailbox, so an unenrolled user goes straight to setup.
+pub(crate) async fn magic_link_challenge(
+    app_state: &TenantAppState,
+    global_config: &GlobalConfig,
+    user: &User,
+) -> Result<Option<MagicLinkChallenge>> {
+    match login_step(
+        global_config.user_auth.two_factor_auth.mode,
+        user.totp_secret.is_some(),
+    ) {
+        None => Ok(None),
+        Some(TwoFactorStep::VerifyTotp) => {
+            start_flow(app_state, user, TwoFactorStep::VerifyTotp, None)
+                .await
+                .map(|verify| Some(MagicLinkChallenge::Verify(verify)))
+        }
+        Some(_) => setup_challenge(app_state, global_config, user)
+            .await
+            .map(|setup| Some(MagicLinkChallenge::Setup(setup))),
+    }
+}
+
 /// The first step a password login is held at, or `None` when the password is enough. Off means
 /// off even for an enrolled user.
 fn login_step(mode: TwoFactorMode, enrolled: bool) -> Option<TwoFactorStep> {
@@ -224,22 +254,33 @@ pub async fn confirm_email(
     .await
     .change_context(UserAuthError::StorageError)?;
 
-    let totp = two_factor::totp(None, issuer(&global_config), &user.email)
+    setup_challenge(&app_state, &global_config, &user)
+        .await
+        .map(Json)
+}
+
+/// Opens the `setup_totp` step with a fresh secret to scan.
+async fn setup_challenge(
+    app_state: &TenantAppState,
+    global_config: &GlobalConfig,
+    user: &User,
+) -> Result<TotpSetupChallenge> {
+    let totp = two_factor::totp(None, issuer(global_config), &user.email)
         .change_context(UserAuthError::StorageError)?;
     let secret = totp.get_secret_base32();
     let challenge = start_flow(
-        &app_state,
-        &user,
+        app_state,
+        user,
         TwoFactorStep::SetupTotp,
         Some(Secret::new(secret.clone())),
     )
     .await?;
 
-    Ok(Json(TotpSetupChallenge {
+    Ok(TotpSetupChallenge {
         challenge,
         secret: Secret::new(secret),
         otpauth_url: Secret::new(totp.get_url()),
-    }))
+    })
 }
 
 /// Confirms a code from the new secret, stores it, and finishes sign-in with recovery codes.

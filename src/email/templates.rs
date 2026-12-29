@@ -237,10 +237,72 @@ impl PasswordResetTemplate {
     }
 }
 
+pub struct MagicLinkTemplate {
+    pub user_email: String,
+    pub sign_in_url: String,
+}
+
+impl MagicLinkTemplate {
+    pub fn into_message(self) -> EmailMessage {
+        let content = format!(
+            r#"              <h1 style="margin:0 0 14px;font-size:20px;font-weight:600;color:#111827;line-height:1.3;">Sign in to Decision Engine</h1>
+              <p style="margin:0 0 28px;font-size:15px;line-height:1.6;color:#374151;">
+                Use the button below to sign in to your Juspay Decision Engine account.
+              </p>
+{button}
+              <p style="margin:28px 0 0;font-size:13px;line-height:1.6;color:#6b7280;">
+                This link works once and expires in 15 minutes. If you did not ask to sign in, you can ignore this email.
+              </p>
+{fallback}"#,
+            button = primary_button(&self.sign_in_url, "Sign in"),
+            fallback = fallback_link(&self.sign_in_url),
+        );
+
+        EmailMessage {
+            to: self.user_email,
+            subject: "Your Decision Engine sign-in link".to_string(),
+            html_body: render_layout("Your sign-in link for Juspay Decision Engine.", &content),
+        }
+    }
+}
+
+// shortcut: one support address for all deployments, move to `[email]` config if self-hosters need theirs.
+const SUPPORT_EMAIL: &str = "support.global@juspay.io";
+
+/// Sent instead of a sign-in link to an email with no account.
+pub struct InviteOnlySignupTemplate {
+    pub user_email: String,
+}
+
+impl InviteOnlySignupTemplate {
+    pub fn into_message(self) -> EmailMessage {
+        let content = format!(
+            r#"              <h1 style="margin:0 0 14px;font-size:20px;font-weight:600;color:#111827;line-height:1.3;">Sign up for Decision Engine</h1>
+              <p style="margin:0 0 28px;font-size:15px;line-height:1.6;color:#374151;">
+                Signup for Juspay Decision Engine is invite-only. To activate your account, please email <a href="mailto:{support}" style="color:#0561E2;">{support}</a>.
+              </p>
+              <p style="margin:28px 0 0;font-size:13px;line-height:1.6;color:#6b7280;">
+                If you didn't request this, you can ignore this email.
+              </p>"#,
+            support = SUPPORT_EMAIL,
+        );
+
+        EmailMessage {
+            to: self.user_email,
+            subject: "Sign up for Decision Engine".to_string(),
+            html_body: render_layout(
+                "Signup for Juspay Decision Engine is invite-only.",
+                &content,
+            ),
+        }
+    }
+}
+
 pub struct InviteUserTemplate {
     pub user_email: String,
     pub merchant_name: String,
-    pub temporary_password: String,
+    /// `None` where password sign-in is disabled: the member signs in with an emailed link.
+    pub temporary_password: Option<String>,
     pub base_url: String,
 }
 
@@ -248,15 +310,11 @@ impl InviteUserTemplate {
     pub fn into_message(self) -> EmailMessage {
         let merchant = escape_html(&self.merchant_name);
         let email = escape_html(&self.user_email);
-        let password = escape_html(&self.temporary_password);
-        let login_url = format!("{}/login", self.base_url);
-        let content = format!(
-            r#"              <h1 style="margin:0 0 14px;font-size:20px;font-weight:600;color:#111827;line-height:1.3;">You have been invited to {merchant}</h1>
-              <p style="margin:0 0 28px;font-size:15px;line-height:1.6;color:#374151;">
-                You have been added to <strong style="color:#111827;">{merchant}</strong> on Juspay Decision Engine. Sign in with the credentials below, then change your password from your account settings.
-              </p>
-
-              <table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="background-color:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;margin:0 0 28px;">
+        let (instructions, credentials, footer) = match self.temporary_password.as_deref() {
+            Some(password) => (
+                "Sign in with the credentials below, then change your password from your account settings.".to_string(),
+                format!(
+                    r#"              <table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="background-color:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;margin:0 0 28px;">
                 <tr>
                   <td style="padding:16px 20px 12px;">
                     <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:0.05em;">Email</p>
@@ -270,15 +328,28 @@ impl InviteUserTemplate {
                   </td>
                 </tr>
               </table>
-
+"#,
+                    password = escape_html(password),
+                ),
+                "For security, change your password after your first sign-in. ",
+            ),
+            None => (
+                format!(r#"Sign in with <strong style="color:#111827;">{email}</strong> and we will email you a sign-in link."#),
+                String::new(),
+                "",
+            ),
+        };
+        let content = format!(
+            r#"              <h1 style="margin:0 0 14px;font-size:20px;font-weight:600;color:#111827;line-height:1.3;">You have been invited to {merchant}</h1>
+              <p style="margin:0 0 28px;font-size:15px;line-height:1.6;color:#374151;">
+                You have been added to <strong style="color:#111827;">{merchant}</strong> on Juspay Decision Engine. {instructions}
+              </p>
+{credentials}
 {button}
               <p style="margin:28px 0 0;font-size:13px;line-height:1.6;color:#6b7280;">
-                For security, change your password after your first sign-in. If you were not expecting this invitation, please contact your account administrator.
+                {footer}If you were not expecting this invitation, please contact your account administrator.
               </p>"#,
-            merchant = merchant,
-            email = email,
-            password = password,
-            button = primary_button(&login_url, "Sign in"),
+            button = primary_button(&format!("{}/login", self.base_url), "Sign in"),
         );
 
         EmailMessage {
@@ -292,5 +363,41 @@ impl InviteUserTemplate {
                 &content,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invite_carries_a_password_only_when_one_is_given() {
+        let invite = |temporary_password: Option<&str>| {
+            InviteUserTemplate {
+                user_email: "member@x.com".to_string(),
+                merchant_name: "Acme".to_string(),
+                temporary_password: temporary_password.map(str::to_string),
+                base_url: "https://de.example".to_string(),
+            }
+            .into_message()
+            .html_body
+        };
+        let with = invite(Some("Tmp-Pass-123"));
+        assert!(with.contains("Tmp-Pass-123") && with.contains("Temporary password"));
+        let without = invite(None);
+        assert!(!without.contains("Temporary password"));
+        assert!(without.contains("https://de.example/login"));
+    }
+
+    #[test]
+    fn an_unknown_email_is_told_signup_is_invite_only() {
+        let message = InviteOnlySignupTemplate {
+            user_email: "new@x.com".to_string(),
+        }
+        .into_message();
+        assert_eq!(message.to, "new@x.com");
+        assert!(message.html_body.contains("invite-only"));
+        assert!(message.html_body.contains(SUPPORT_EMAIL));
+        assert!(!message.html_body.contains("magic-link"));
     }
 }

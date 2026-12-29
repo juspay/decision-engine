@@ -286,10 +286,20 @@ A Redis that lost its data looks like every score is absent, so routing runs on 
 jwt_secret = "change_me_in_production_use_32chars!!"
 jwt_expiry_seconds = 86400
 email_verification_enabled = false
+password_login_enabled = true
 jwt_revocation_cache_ttl_ms = 0
 ```
 
 Use a strong, random `jwt_secret` — 32+ characters recommended. Set `email_verification_enabled = true` if you've wired an email provider.
+
+`password_login_enabled` off means the dashboard signs in only by an emailed magic link
+(`POST /auth/magic-link`), and `/auth/login`, `/auth/forgot-password`, `/auth/reset-password` and
+`/auth/change-password` return `403`. Magic links need an email backend. With passwords off,
+two-factor authentication is **always required** (whatever `two_factor_auth.mode` says): a link
+leads into authenticator setup the first time and a code every time after, so startup needs
+`two_factor_auth.secret_key` too. It defaults to `true`; turn it off per environment with
+`DECISION_ENGINE__USER_AUTH__PASSWORD_LOGIN_ENABLED=false`. The dashboard reads the setting from
+`GET /auth/options` and hides its password fields when it is off.
 
 `jwt_revocation_cache_ttl_ms` caches "this token is not revoked" in memory, so authenticated
 requests skip the revocation reads in Redis for that many milliseconds. A logout, password change

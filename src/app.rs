@@ -747,6 +747,18 @@ fn public_routes() -> axum::Router<Arc<GlobalAppState>> {
             metered!(post, routes::user_auth::invite_member),
         )
         .route(
+            "/auth/options",
+            metered!(get, routes::user_auth::auth_options),
+        )
+        .route(
+            "/auth/magic-link",
+            metered!(post, routes::user_auth::send_magic_link),
+        )
+        .route(
+            "/auth/magic-link/verify",
+            metered!(post, routes::user_auth::verify_magic_link),
+        )
+        .route(
             "/auth/verify-email",
             metered!(get, routes::user_auth::verify_email),
         )

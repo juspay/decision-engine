@@ -218,6 +218,9 @@ pub struct UserAuthConfig {
     /// Send verification email on signup; block login until verified
     #[serde(default)]
     pub email_verification_enabled: bool,
+    /// Password sign-in, reset and change; off means magic-link sign-in only.
+    #[serde(default = "default_true")]
+    pub password_login_enabled: bool,
     #[serde(default = "default_true")]
     pub signup_requires_admin_secret: bool,
     /// Emails granted platform super-admin: they may enter any merchant's dashboard by pasting its
@@ -386,6 +389,22 @@ impl UserAuthConfig {
     pub fn is_default_jwt_secret(&self) -> bool {
         self.jwt_secret.peek() == DEFAULT_JWT_SECRET
     }
+
+    /// Refuses the password flows (login, reset, change) where only magic-link sign-in is allowed.
+    pub fn require_password_login(&self) -> Result<(), error::UserAuthError> {
+        if self.password_login_enabled {
+            Ok(())
+        } else {
+            Err(error::UserAuthError::PasswordLoginDisabled)
+        }
+    }
+
+    /// Without passwords the mailbox would be the only factor, so two-factor becomes required.
+    pub fn enforce_two_factor_without_passwords(&mut self) {
+        if !self.password_login_enabled {
+            self.two_factor_auth.mode = TwoFactorMode::Required;
+        }
+    }
 }
 
 impl Default for UserAuthConfig {
@@ -396,6 +415,7 @@ impl Default for UserAuthConfig {
             jwt_expiry_seconds: default_jwt_expiry(),
             hs_redirect_jwt_expiry_seconds: default_hs_redirect_jwt_expiry(),
             email_verification_enabled: false,
+            password_login_enabled: true,
             signup_requires_admin_secret: true,
             super_admin_emails: Vec::new(),
             require_explicit_permissions: false,
@@ -1243,6 +1263,9 @@ impl GlobalConfig {
                 .map(|routing_config| TomlConfig {
                     keys: routing_config.keys.with_payment_method_keys(),
                 });
+        global_config
+            .user_auth
+            .enforce_two_factor_without_passwords();
         Ok(global_config)
     }
 
@@ -1579,6 +1602,20 @@ mod tests {
 
         config.user_auth.two_factor_auth.mode = TwoFactorMode::Off;
         config.validate().expect("off needs no email backend");
+    }
+
+    #[test]
+    fn turning_passwords_off_requires_two_factor_authentication() {
+        let mut user_auth = UserAuthConfig {
+            password_login_enabled: true,
+            ..UserAuthConfig::default()
+        };
+        user_auth.enforce_two_factor_without_passwords();
+        assert_eq!(user_auth.two_factor_auth.mode, TwoFactorMode::Off);
+
+        user_auth.password_login_enabled = false;
+        user_auth.enforce_two_factor_without_passwords();
+        assert_eq!(user_auth.two_factor_auth.mode, TwoFactorMode::Required);
     }
 
     #[test]

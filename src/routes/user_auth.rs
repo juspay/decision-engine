@@ -155,6 +155,8 @@ const PENDING_SIGNUP_PREFIX: &str = "pending_signup:";
 const PENDING_SIGNUP_TTL_SECONDS: i64 = 300; // 5 minutes
 const PASSWORD_RESET_PREFIX: &str = "password_reset:";
 const PASSWORD_RESET_TTL_SECONDS: i64 = 3600; // 1 hour
+const MAGIC_LINK_PREFIX: &str = "magic_link:";
+const MAGIC_LINK_TTL_SECONDS: i64 = 900; // 15 minutes
 
 #[axum::debug_handler]
 pub async fn signup(
@@ -409,6 +411,7 @@ pub async fn login(
         .get()
         .map(|s| s.global_config.clone())
         .ok_or(UserAuthError::StorageError)?;
+    global_config.user_auth.require_password_login()?;
 
     let mut users = User::find_all(&app_state.db, lower(dsl::email).eq(payload.email.clone()))
         .await
@@ -764,6 +767,7 @@ pub async fn change_password(
         .get()
         .map(|s| s.global_config.clone())
         .ok_or(UserAuthError::StorageError)?;
+    global_config.user_auth.require_password_login()?;
 
     let claims = verify_jwt_not_revoked(token, global_config.user_auth.jwt_secret.peek()).await?;
 
@@ -1046,7 +1050,10 @@ pub async fn invite_member(
             let email_msg = crate::email::templates::InviteUserTemplate {
                 user_email: payload.email.clone(),
                 merchant_name: merchant_name.clone(),
-                temporary_password: generated_password.clone(),
+                temporary_password: global_config
+                    .user_auth
+                    .password_login_enabled
+                    .then(|| generated_password.clone()),
                 base_url: email_config.base_url.clone(),
             }
             .into_message();
@@ -1073,7 +1080,8 @@ pub async fn invite_member(
             Json(InviteMemberResponse {
                 email: payload.email,
                 is_new_user: true,
-                password: (!emailed).then(|| Secret::new(generated_password)),
+                password: (!emailed && global_config.user_auth.password_login_enabled)
+                    .then(|| Secret::new(generated_password)),
                 role,
             }),
         ))
@@ -1507,6 +1515,7 @@ pub async fn forgot_password(
         .get()
         .map(|s| s.global_config.clone())
         .ok_or(UserAuthError::StorageError)?;
+    global_config.user_auth.require_password_login()?;
 
     // Without a configured email backend there is no way to deliver the reset link,
     // so short-circuit — but still return the generic response to avoid leaking that.
@@ -1575,6 +1584,11 @@ pub async fn reset_password(
     Json(payload): Json<ResetPasswordRequest>,
 ) -> Result<Json<MessageResponse>, error::ContainerError<UserAuthError>> {
     let app_state = get_tenant_app_state().await;
+    let global_config = APP_STATE
+        .get()
+        .map(|s| s.global_config.clone())
+        .ok_or(UserAuthError::StorageError)?;
+    global_config.user_auth.require_password_login()?;
 
     let redis_key = format!("{}{}", PASSWORD_RESET_PREFIX, payload.token.peek());
 
@@ -1594,11 +1608,6 @@ pub async fn reset_password(
         .change_context(UserAuthError::StorageError)?
         .filter(|user_id| !user_id.is_empty())
         .ok_or(UserAuthError::InvalidResetToken)?;
-
-    let global_config = APP_STATE
-        .get()
-        .map(|s| s.global_config.clone())
-        .ok_or(UserAuthError::StorageError)?;
 
     // A reset is how a compromised account is recovered, so it ends every existing session
     revoke_user_sessions(&app_state, &global_config, &user_id).await?;
@@ -1672,6 +1681,153 @@ pub async fn verify_email(
     Ok(Json(VerifyEmailResponse {
         message: "Email verified successfully. You can now log in.".to_string(),
     }))
+}
+
+/// Lets the dashboard show the right sign-in form whatever it was built as.
+#[derive(Debug, Serialize)]
+pub struct AuthOptionsResponse {
+    pub password_login_enabled: bool,
+}
+
+#[axum::debug_handler]
+pub async fn auth_options(
+) -> Result<Json<AuthOptionsResponse>, error::ContainerError<UserAuthError>> {
+    let global_config = APP_STATE
+        .get()
+        .map(|s| s.global_config.clone())
+        .ok_or(UserAuthError::StorageError)?;
+    Ok(Json(AuthOptionsResponse {
+        password_login_enabled: global_config.user_auth.password_login_enabled,
+    }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MagicLinkRequest {
+    #[serde(deserialize_with = "deserialize_email")]
+    pub email: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MagicLinkVerifyRequest {
+    pub token: Secret<String>,
+}
+
+/// A magic link's answer: a session, or the second factor it still needs.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum MagicLinkResponse {
+    Authenticated(AuthResponse),
+    TwoFactorRequired(super::two_factor_auth::MagicLinkChallenge),
+}
+
+/// Same answer whether or not the account exists, so the endpoint cannot be used to find accounts.
+#[axum::debug_handler]
+pub async fn send_magic_link(
+    Json(payload): Json<MagicLinkRequest>,
+) -> Result<Json<MessageResponse>, error::ContainerError<UserAuthError>> {
+    let (global_config, email_client) = APP_STATE
+        .get()
+        .map(|s| (s.global_config.clone(), s.email_client.clone()))
+        .ok_or(UserAuthError::StorageError)?;
+    let app_state = get_tenant_app_state().await;
+
+    let message = format!("A magic link has been sent to {}", payload.email);
+    let user = User::find_all(&app_state.db, lower(dsl::email).eq(payload.email.clone()))
+        .await
+        .change_error(UserAuthError::StorageError)?
+        .pop();
+
+    match user {
+        None => email_client
+            .send_email(
+                crate::email::templates::InviteOnlySignupTemplate {
+                    user_email: payload.email,
+                }
+                .into_message(),
+            )
+            .await
+            .change_context(UserAuthError::EmailSendFailed)?,
+        Some(user) if user.is_active() => {
+            let token = uuid::Uuid::new_v4().to_string();
+            let redis_key = format!("{MAGIC_LINK_PREFIX}{token}");
+            app_state
+                .redis_conn
+                .set_key_with_ttl(&redis_key, &user.user_id, MAGIC_LINK_TTL_SECONDS)
+                .await
+                .change_context(UserAuthError::StorageError)?;
+
+            let sent = email_client
+                .send_email(
+                    crate::email::templates::MagicLinkTemplate {
+                        user_email: user.email,
+                        sign_in_url: format!(
+                            "{}/magic-link?token={token}",
+                            global_config.email.base_url
+                        ),
+                    }
+                    .into_message(),
+                )
+                .await;
+            if sent.is_err() {
+                // A link that never arrived should not stay redeemable.
+                let _ = app_state.redis_conn.delete_key(&redis_key).await;
+            }
+            sent.change_context(UserAuthError::EmailSendFailed)?
+        }
+        Some(_) => {}
+    }
+
+    Ok(Json(MessageResponse { message }))
+}
+
+/// Opening the link proves the mailbox, so it also verifies the email.
+#[axum::debug_handler]
+pub async fn verify_magic_link(
+    Json(payload): Json<MagicLinkVerifyRequest>,
+) -> Result<Json<MagicLinkResponse>, error::ContainerError<UserAuthError>> {
+    let app_state = get_tenant_app_state().await;
+    let global_config = APP_STATE
+        .get()
+        .map(|s| s.global_config.clone())
+        .ok_or(UserAuthError::StorageError)?;
+
+    // Single-use: GETDEL so two requests carrying one link cannot both sign in.
+    let user_id = app_state
+        .redis_conn
+        .get_and_delete_key_string(&format!("{MAGIC_LINK_PREFIX}{}", payload.token.peek()))
+        .await
+        .change_context(UserAuthError::StorageError)?
+        .filter(|user_id| !user_id.is_empty())
+        .ok_or(UserAuthError::InvalidMagicLink)?;
+
+    // An account deactivated after the link was sent gets the same answer as a stale link.
+    let user = User::find_all(&app_state.db, dsl::user_id.eq(user_id.clone()))
+        .await
+        .change_error(UserAuthError::StorageError)?
+        .pop()
+        .filter(User::is_active)
+        .ok_or(UserAuthError::InvalidMagicLink)?;
+
+    User::update_where(
+        &app_state.db,
+        dsl::user_id.eq(user_id),
+        UserEmailVerifiedUpdate {
+            email_verified: db_bool(true),
+        },
+    )
+    .await
+    .change_context(UserAuthError::StorageError)?;
+
+    let response =
+        match super::two_factor_auth::magic_link_challenge(&app_state, &global_config, &user)
+            .await?
+        {
+            Some(challenge) => MagicLinkResponse::TwoFactorRequired(challenge),
+            None => MagicLinkResponse::Authenticated(
+                issue_session(&app_state, &global_config, user).await?,
+            ),
+        };
+    Ok(Json(response))
 }
 
 pub(crate) fn extract_bearer_token(
@@ -2431,6 +2587,8 @@ crate::impl_api_event_payload!(
     ForgotPasswordRequest,
     InviteMemberRequest,
     LookupRequest,
+    MagicLinkRequest,
+    MagicLinkVerifyRequest,
     ResetPasswordRequest,
     SignupRequest,
     SwitchMerchantRequest
@@ -2566,6 +2724,9 @@ mod tests {
         let forgot: ForgotPasswordRequest =
             serde_json::from_str(r#"{"email":"Member@X.com"}"#).expect("request");
         assert_eq!(forgot.email, "member@x.com");
+        let magic: MagicLinkRequest =
+            serde_json::from_str(r#"{"email":"Member@X.com"}"#).expect("request");
+        assert_eq!(magic.email, "member@x.com");
     }
 
     #[test]
