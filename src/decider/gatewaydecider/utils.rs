@@ -27,6 +27,7 @@ use crate::{feedback, logger};
 use fred::prelude::{KeysInterface, ListInterface};
 use masking::PeekInterface;
 use masking::Secret;
+use rand::seq::SliceRandom;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{from_slice, from_str, Value};
@@ -1226,14 +1227,7 @@ pub fn random_gateway_selection_for_same_score(
                 .filter(|(_, &score)| score == value)
                 .map(|(gw, _)| gw.clone())
                 .collect::<Vec<_>>();
-            if gws.is_empty() {
-                None
-            } else {
-                // #TODO: Implement shuffle
-                Some(gws[0].clone())
-                // todo!()
-                // EList::shuffle(gws).map(|shuffled_gws| shuffled_gws.into_iter().next())
-            }
+            gws.choose(&mut rand::thread_rng()).cloned()
         }
         None => None,
     }
@@ -3160,5 +3154,40 @@ mod reset_eligibility_tests {
             0.5,
             low_score_reset_at(9_500)
         ));
+    }
+}
+
+#[cfg(test)]
+mod same_score_selection_tests {
+    use super::*;
+
+    fn scores(entries: &[(&str, f64)]) -> GatewayScoreMap {
+        entries
+            .iter()
+            .map(|(gateway, score)| (gateway.to_string(), *score))
+            .collect()
+    }
+
+    #[test]
+    fn every_tied_gateway_can_be_selected() {
+        let map = scores(&[("A", 1.0), ("B", 1.0), ("C", 1.0), ("LOW", 0.5)]);
+
+        let selected: HashSet<String> = (0..1000)
+            .filter_map(|_| random_gateway_selection_for_same_score(&map, Some(1.0)))
+            .collect();
+
+        let expected: HashSet<String> = ["A", "B", "C"].iter().map(|gw| gw.to_string()).collect();
+        assert_eq!(selected, expected);
+    }
+
+    #[test]
+    fn returns_none_without_a_matching_score() {
+        let map = scores(&[("A", 1.0)]);
+
+        assert_eq!(random_gateway_selection_for_same_score(&map, None), None);
+        assert_eq!(
+            random_gateway_selection_for_same_score(&map, Some(0.5)),
+            None
+        );
     }
 }
