@@ -23,7 +23,6 @@ import { TimeRangeFilter } from '../ui/TimeRangeFilter'
 import {
   TimeWindow,
   customWindowFrom,
-  fromDateTimeInputValue,
   parseRange,
   presetWindow,
   toDateTimeInputValue,
@@ -1084,16 +1083,7 @@ export function PaymentAuditPage() {
   function updateRange(nextRange: AnalyticsRangeValue) {
     const nextPage = 1
     const nextCustomWindow =
-      nextRange === 'custom'
-        ? (() => {
-            const start_ms = fromDateTimeInputValue(customStart)
-            const end_ms = fromDateTimeInputValue(customEnd)
-            const now = Date.now()
-            return start_ms !== null && end_ms !== null && end_ms > start_ms && start_ms <= now && end_ms <= now
-              ? { start_ms, end_ms }
-              : undefined
-          })()
-        : undefined
+      nextRange === 'custom' ? customWindowFrom(customStart, customEnd) : undefined
     setRange(nextRange)
     setPage(nextPage)
     setTrailFocused(false)

@@ -16,6 +16,15 @@ export const RANGE_OPTIONS: { value: AnalyticsRangeValue; label: string }[] = [
   { value: 'custom', label: 'Custom window' },
 ]
 
+/** How far back any analytics window may reach, matching the other analytics surfaces. */
+export const MAX_LOOKBACK_DAYS = 180
+const MAX_LOOKBACK_MS = MAX_LOOKBACK_DAYS * 24 * 60 * 60 * 1000
+
+/** The oldest instant a window may start at. */
+export function earliestWindowStart(now: number = Date.now()) {
+  return now - MAX_LOOKBACK_MS
+}
+
 const RANGE_DURATION_MS: Record<AnalyticsRange, number> = {
   '15m': 15 * 60 * 1000,
   '1h': 60 * 60 * 1000,
@@ -49,7 +58,9 @@ export function fromDateTimeInputValue(value: string) {
 
 /**
  * The window a pair of datetime-local strings describes, or `undefined` when the pair is not a
- * usable window: unparsable, reversed, or reaching into the future.
+ * usable window: unparsable, reversed, reaching into the future, or ending before the lookback
+ * limit. A start older than the limit is pulled up to it, so a stale link still reads the window
+ * it can rather than nothing at all.
  */
 export function customWindowFrom(start: string, end: string): TimeWindow | undefined {
   const start_ms = fromDateTimeInputValue(start)
@@ -57,7 +68,9 @@ export function customWindowFrom(start: string, end: string): TimeWindow | undef
   const now = Date.now()
   if (start_ms === null || end_ms === null) return undefined
   if (end_ms <= start_ms || start_ms > now || end_ms > now) return undefined
-  return { start_ms, end_ms }
+  const earliest = earliestWindowStart(now)
+  if (end_ms <= earliest) return undefined
+  return { start_ms: Math.max(start_ms, earliest), end_ms }
 }
 
 export function formatWindowBound(timestampMs: number) {
