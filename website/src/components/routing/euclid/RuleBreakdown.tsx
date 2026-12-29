@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { RoutingAlgorithm, EuclidAlgorithmData, EuclidCondition, EuclidStatement } from '../../../types/api'
 import { toLabel, formatOp } from '../../../features/routing/euclid/state'
 import { gatewayLabel, normalizeRuleOutput } from '../../../features/routing/euclid/summarize'
@@ -113,20 +114,64 @@ export function RuleBreakdown({ algo }: { algo: RoutingAlgorithm }) {
   )
 }
 
+/** Values of a list shown before the rest are counted, so a 500-BIN rule stays a few lines. */
+const MAX_CHIP_VALUES = 12
+
+/**
+ * A condition's value as text. A list is capped and counted rather than printed whole: String()
+ * on a 500-BIN array gives one comma run with nowhere to wrap, which stretches the row sideways.
+ */
+/** A list condition's values, already labelled; null when the value is not a list. */
+function listValues(value: EuclidCondition['value']): string[] | null {
+  const raw = value?.value
+  if (value?.type === 'metadata_variant') return null
+  return Array.isArray(raw) ? (raw as unknown[]).map((v) => toLabel(String(v))) : null
+}
+
+function valueText(value: EuclidCondition['value']): string {
+  const raw = value?.value
+  if (value?.type === 'metadata_variant' && raw && typeof raw === 'object') {
+    const meta = raw as { key?: string; value?: string }
+    return `{ "${meta.key ?? ''}" : "${meta.value ?? ''}" }`
+  }
+  const list: unknown[] | null = Array.isArray(raw) ? (raw as unknown[]) : null
+  if (list) {
+    const shown = list.slice(0, MAX_CHIP_VALUES).map((v) => toLabel(String(v))).join(', ')
+    const hidden = list.length - MAX_CHIP_VALUES
+    return hidden > 0 ? `${shown} +${hidden} more` : shown
+  }
+  return toLabel(String(raw ?? ''))
+}
+
 /** One condition chip: `Payment Method = Card`, preceded by the operator that joins it. */
 function ConditionChip({ cond, op }: { cond: EuclidCondition; op: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const values = listValues(cond.value)
+  const hidden = values ? values.length - MAX_CHIP_VALUES : 0
+
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs">
-      <span className="select-none text-[11px] font-bold text-slate-500 dark:text-[#78849a] leading-4">
+    <span className="inline-flex max-w-full items-start gap-1.5 text-xs">
+      <span className="mt-1 shrink-0 select-none text-[11px] font-bold text-slate-500 dark:text-[#78849a] leading-4">
         {op}
       </span>
-      <span className="rounded-md bg-slate-100 px-2 py-1 text-slate-700 dark:bg-[#1a1f2a] dark:text-[#c8d0de]">
+      <span className="min-w-0 rounded-md bg-slate-100 px-2 py-1 break-words whitespace-normal text-slate-700 dark:bg-[#1a1f2a] dark:text-[#c8d0de]">
         {toLabel(String(cond.lhs ?? ''))}{' '}
         <span className="font-mono text-slate-500 dark:text-[#78849a]">{formatOp(String(cond.comparison ?? ''))}</span>{' '}
         <span className="font-medium">
-          {cond.value?.type === 'metadata_variant' && cond.value.value && typeof cond.value.value === 'object'
-            ? `{ "${(cond.value.value as { key?: string }).key ?? ''}" : "${(cond.value.value as { value?: string }).value ?? ''}" }`
-            : toLabel(String(cond.value?.value ?? ''))}
+          {values && hidden > 0 ? (
+            <>
+              {(expanded ? values : values.slice(0, MAX_CHIP_VALUES)).join(', ')}{' '}
+              <button
+                type="button"
+                onClick={() => setExpanded(!expanded)}
+                className="font-normal text-brand-500 underline-offset-2 hover:underline"
+              >
+                {expanded ? 'Show fewer' : `+${hidden} more`}
+              </button>
+            </>
+          ) : (
+            valueText(cond.value)
+          )}
         </span>
       </span>
     </span>
