@@ -33,10 +33,14 @@ const INSERT_TIMEOUT: Duration = Duration::from_secs(60);
 /// safe: each bucket is still written exactly once.
 const INSERT_CHUNK_ROWS: usize = 25_000;
 
-/// Columns we provide; `ingested_at` is intentionally omitted so ClickHouse applies its DEFAULT.
+/// Every column of the table. It has no DEFAULTs and ClickHouse fills a left-out column with the
+/// type's zero value, so each one is written explicitly.
 const COLUMNS: &str =
-    "connector,account,merchant_id,txn_date,ingestion_id,card_network,variant,funding,\
-issuer_country,currency,ic_category,card_product,channel,band,n,sx,sy,sxx,sxy,syy,su,suu,suy,suuy,syyuu";
+    "connector,account,merchant_id,transaction_date,ingestion_id,card_network,variant,funding,\
+issuer_country,currency,interchange_category,payment_method,payment_method_type,bank,\
+payment_method_product,channel,amount_band,transaction_count,gross_amount_sum,fee_amount_sum,\
+gross_amount_squared_sum,gross_times_fee_sum,fee_amount_squared_sum,inverse_gross_sum,\
+inverse_gross_squared_sum,fee_rate_sum,fee_over_gross_squared_sum,fee_rate_squared_sum,ingested_at";
 
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -44,12 +48,12 @@ fn client() -> &'static reqwest::Client {
 }
 
 /// Bulk-insert one report's aggregated per-day buckets into `cost_daily_stats`, stamped with the
-/// ingestion context. Each bucket's `txn_date` is a transaction (booking) day. `ingestion_id` ties
-/// every bucket to its `cost_ingestion` job so an ingestion can later be deleted. A day re-delivered
-/// by a later report collapses onto the same key — the latest `ingested_at` wins (see the table's
-/// `ReplacingMergeTree` in `035_cost_model.sh`). The buckets are sent in bounded chunks (see
-/// [`INSERT_CHUNK_ROWS`]) so a large report stays within the request budget. Returns the number of
-/// buckets written.
+/// ingestion context. Each bucket's `transaction_date` is a transaction (booking) day.
+/// `ingestion_id` ties every bucket to its `cost_ingestion` job so an ingestion can later be
+/// deleted. A day re-delivered by a later report collapses onto the same key — the latest
+/// `ingested_at` wins (see the table's `ReplacingMergeTree` in `035_cost_model.sh`). The buckets
+/// are sent in bounded chunks (see [`INSERT_CHUNK_ROWS`]) so a large report stays within the
+/// request budget. Returns the number of buckets written.
 pub async fn insert_daily_stats(
     cfg: &ClickHouseAnalyticsConfig,
     connector: &str,
@@ -65,8 +69,19 @@ pub async fn insert_daily_stats(
     // Split into bounded requests so one big report can't exceed the proxy/ClickHouse request budget
     // (see [`INSERT_CHUNK_ROWS`]). Any chunk failing aborts the whole insert; the buckets already
     // written are harmless — a re-run overwrites them via the `ReplacingMergeTree` key.
+    // One version stamp for the whole report, as unix seconds so the server timezone can't shift it
+    let ingested_at = chrono::Utc::now().timestamp();
     for chunk in rows.chunks(INSERT_CHUNK_ROWS) {
-        insert_chunk(cfg, connector, account, merchant_id, ingestion_id, chunk).await?;
+        insert_chunk(
+            cfg,
+            connector,
+            account,
+            merchant_id,
+            ingestion_id,
+            ingested_at,
+            chunk,
+        )
+        .await?;
     }
     Ok(rows.len())
 }
@@ -78,6 +93,7 @@ async fn insert_chunk(
     account: &str,
     merchant_id: &str,
     ingestion_id: &str,
+    ingested_at: i64,
     rows: &[DailyStatRow],
 ) -> Result<(), IngestError> {
     let mut body = String::with_capacity(rows.len() * 256);
@@ -86,28 +102,32 @@ async fn insert_chunk(
             "connector": connector,
             "account": account,
             "merchant_id": merchant_id,
-            "txn_date": r.txn_date.to_string(),
+            "transaction_date": r.transaction_date.to_string(),
             "ingestion_id": ingestion_id,
             "card_network": r.card_network,
             "variant": r.variant,
             "funding": r.funding,
             "issuer_country": r.issuer_country,
             "currency": r.currency,
-            "ic_category": r.ic_category,
-            "card_product": r.card_product,
+            "interchange_category": r.interchange_category,
+            "payment_method": r.payment_method,
+            "payment_method_type": r.payment_method_type,
+            "bank": r.bank,
+            "payment_method_product": r.payment_method_product,
             "channel": r.channel,
-            "band": r.band,
-            "n": r.n,
-            "sx": r.sx,
-            "sy": r.sy,
-            "sxx": r.sxx,
-            "sxy": r.sxy,
-            "syy": r.syy,
-            "su": r.su,
-            "suu": r.suu,
-            "suy": r.suy,
-            "suuy": r.suuy,
-            "syyuu": r.syyuu,
+            "amount_band": r.amount_band,
+            "transaction_count": r.transaction_count,
+            "gross_amount_sum": r.gross_amount_sum,
+            "fee_amount_sum": r.fee_amount_sum,
+            "gross_amount_squared_sum": r.gross_amount_squared_sum,
+            "gross_times_fee_sum": r.gross_times_fee_sum,
+            "fee_amount_squared_sum": r.fee_amount_squared_sum,
+            "inverse_gross_sum": r.inverse_gross_sum,
+            "inverse_gross_squared_sum": r.inverse_gross_squared_sum,
+            "fee_rate_sum": r.fee_rate_sum,
+            "fee_over_gross_squared_sum": r.fee_over_gross_squared_sum,
+            "fee_rate_squared_sum": r.fee_rate_squared_sum,
+            "ingested_at": ingested_at,
         });
         body.push_str(
             &serde_json::to_string(&obj).map_err(|e| IngestError::Storage(e.to_string()))?,
@@ -141,13 +161,14 @@ async fn insert_chunk(
 }
 
 /// Column list for the global BIN → card-product table.
-const BIN_COLUMNS: &str = "bin,card_network,issuer_country,funding,card_product,support_n";
+const BIN_COLUMNS: &str =
+    "bin,card_network,issuer_country,funding,payment_method_product,transaction_count";
 
 /// Insert this report's per-BIN card-product observations into the GLOBAL `cost_bin_product` map.
 /// Unlike `cost_daily_stats`, this carries no (connector, account, merchant): a card's product is
-/// universal (architecture §7), so every report's BINs merge into one global aggregate. The table is
-/// a `SummingMergeTree(support_n)`, so re-inserting the same (bin, network, country, funding)
-/// key simply accumulates support — there is no delete/replace to reconcile per ingestion.
+/// universal (architecture §7), so every report's BINs merge into one global aggregate. The table
+/// is a `SummingMergeTree(transaction_count)`, so re-inserting the same (bin, network, country,
+/// funding) key simply accumulates support — there is no delete/replace to reconcile per ingestion.
 pub async fn insert_bin_product(
     cfg: &ClickHouseAnalyticsConfig,
     rows: &[BinProductRow],
@@ -172,8 +193,8 @@ async fn insert_bin_chunk(
             "card_network": r.card_network,
             "issuer_country": r.issuer_country,
             "funding": r.funding,
-            "card_product": r.card_product,
-            "support_n": r.support_n,
+            "payment_method_product": r.payment_method_product,
+            "transaction_count": r.transaction_count,
         });
         body.push_str(
             &serde_json::to_string(&obj).map_err(|e| IngestError::Storage(e.to_string()))?,
@@ -212,13 +233,14 @@ async fn insert_bin_chunk(
 /// universal). Returned as a shared `Arc` so it clones cheaply into the streaming accumulator.
 const LOAD_BIN_PRODUCT_SQL: &str = "\
 SELECT bin, argMax(cp, s) FROM (\
-  SELECT bin, card_product AS cp, sum(support_n) AS s \
-  FROM {db}.cost_bin_product WHERE card_product != '' GROUP BY bin, card_product\
+  SELECT bin, payment_method_product AS cp, sum(transaction_count) AS s \
+  FROM {db}.cost_bin_product WHERE payment_method_product != '' \
+  GROUP BY bin, payment_method_product\
 ) GROUP BY bin FORMAT TSV";
 
-/// Load the global BIN → dominant-`card_product` map. Empty map on any failure or on a cold table —
-/// the caller (rollup / serving) then falls back to per-row rate / coarse blend, so this never blocks
-/// ingest or decide.
+/// Load the global BIN → dominant-`payment_method_product` map. Empty map on any failure or on a
+/// cold table — the caller (rollup / serving) then falls back to per-row rate / coarse blend, so
+/// this never blocks ingest or decide.
 pub async fn load_bin_product(cfg: &ClickHouseAnalyticsConfig) -> BinProductMap {
     let sql = LOAD_BIN_PRODUCT_SQL.replace("{db}", &cfg.database);
     let mut req = super::ch_http::post(client(), &cfg.url).body(sql);

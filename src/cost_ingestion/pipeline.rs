@@ -140,10 +140,10 @@ pub async fn ingest_report_reader(
     let mut period_end: Option<NaiveDate> = None;
     let mut total_gross = 0.0_f64;
 
-    // Load the global BIN → dominant-`card_product` map once, before the report streams, so the
-    // rollup can stamp each row's fan-separating cluster `card_product` from the card's BIN. Empty on
-    // a cold start (first ever ingest) or any load failure — the rollup then falls back to each row's
-    // own published rate, so the fan still splits.
+    // Load the global BIN → dominant-`payment_method_product` map once, before the report streams,
+    // so the rollup can stamp each row's fan-separating cluster `payment_method_product` from the
+    // card's BIN. Empty on a cold start (first ever ingest) or any load failure — the rollup then
+    // falls back to each row's own published rate, so the fan still splits.
     let bin_product = sink::load_bin_product(clickhouse).await;
 
     // The report is aggregated into per-day sufficient statistics as it streams (never stored

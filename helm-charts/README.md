@@ -498,8 +498,9 @@ analytics:
 - `bitnamilegacy/*` images are frozen and receive no security updates. Use your own PostgreSQL and
   Redis for anything beyond evaluation.
 - The ClickHouse scripts no longer drop the data tables. A later change to their columns is not
-  picked up by `CREATE TABLE IF NOT EXISTS` and ships as its own `ALTER` script, as
-  `038_cost_card_product.sh` does.
+  picked up by `CREATE TABLE IF NOT EXISTS`, so the old table is dropped by hand before the upgrade.
+  For the new `035_cost_model.sh`, drop `cost_daily_stats`, `cost_bin_product`, `cost_fee_model` and
+  `cost_fee_model_segment`, then re-ingest the settlement reports.
 
 ### To 1.0.0
 

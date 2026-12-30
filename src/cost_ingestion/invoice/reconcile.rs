@@ -1,14 +1,15 @@
 //! Invoice reconciliation (the accuracy proof, architecture doc "Step 2").
 //!
 //! Ties the stored add-on back to the bill: compare the invoice subtotal (true all-in cost) against
-//! what the model now predicts for the same settled book — the four fee columns the OLS fit captures
-//! (`Σ total_fee` = `Σ sy` in `cost_daily_stats`) **plus** the add-on applied to volume and count.
-//! The residual is the remaining, unexplained gap; `coverage_after` is the share of the true cost
-//! the model captures once the add-on is in. This turns "we think we're accurate" into a measured
-//! number, and — over time — lets the flat add-on be recalibrated from the bill instead of assumed.
+//! what the model now predicts for the same settled book — the four fee columns the OLS fit
+//! captures (`Σ total_fee` = `fee_amount_sum` in `cost_daily_stats`) **plus** the add-on applied to
+//! volume and count. The residual is the remaining, unexplained gap; `coverage_after` is the share
+//! of the true cost the model captures once the add-on is in. This turns "we think we're accurate"
+//! into a measured number, and — over time — lets the flat add-on be recalibrated from the bill
+//! instead of assumed.
 
 use crate::config::ClickHouseAnalyticsConfig;
-use crate::cost_ingestion::types::IngestError;
+use crate::cost_ingestion::types::{with_minor_unit_scale, IngestError};
 
 use super::pipeline::exec;
 use super::store;
@@ -48,13 +49,16 @@ pub async fn reconcile_merchant(
             continue;
         };
 
-        // The settled book the model priced: Σ sy = captured fee cost, Σ sx = turnover, Σ n = count.
-        let sql = format!(
-            "SELECT sum(sy), sum(sx), sum(n) FROM {db}.cost_daily_stats FINAL \
+        // The settled book the model priced, captured fee cost, turnover and count. Stored minor
+        // units go back to major per row to compare with the invoice.
+        let sql = with_minor_unit_scale(&format!(
+            "SELECT sum(fee_amount_sum / {{minor_unit_scale}}), \
+                    sum(gross_amount_sum / {{minor_unit_scale}}), sum(transaction_count) \
+             FROM {db}.cost_daily_stats FINAL \
              WHERE connector = {{connector:String}} AND merchant_id = {{merchant_id:String}} \
              FORMAT TSV",
             db = cfg.database,
-        );
+        ));
         let params = [
             ("connector", connector.clone()),
             ("merchant_id", merchant_id.to_string()),

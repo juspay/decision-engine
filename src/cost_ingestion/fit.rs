@@ -4,9 +4,10 @@
 //! `cost_daily_stats` already holds, per (cluster × day × band × channel), the additive sums an OLS
 //! fit needs (`Σx, Σy, Σxx, Σxy, Σyy` and reciprocal terms). The fit sums those buckets over the
 //! window — first collapsing band/channel, then across days — to reconstruct the exact per-cluster
-//! sums it would get from raw transactions, and computes `pct_bps = slope·10⁴`, `fixed = intercept`,
-//! and a per-transaction `bps_rmse`. Clusters are graded `GOOD` / `NON_LINEAR` / `THIN` by the §10
-//! rule (`n ≥ 200 AND bps_rmse ≤ 15`). The €5 micro-amount floor was already applied at aggregation.
+//! sums it would get from raw transactions, and computes `percentage_fee_bps = slope·10⁴`,
+//! `fixed_fee_amount = intercept` and a per-transaction `root_mean_squared_error_bps`. Clusters are
+//! graded `GOOD` / `NON_LINEAR` / `THIN` by the §10 rule (`n ≥ 200 AND rmse ≤ 15 bps`). The stored
+//! sums are in minor units, so the fixed fee and amount bounds it writes are too.
 //!
 //! Runs entirely in ClickHouse: one `INSERT … SELECT` writes the snapshot, then a summary query
 //! reports coverage for the validation gate. See `scratch/inhouse-cost-architecture.md` §3, §7 and
@@ -53,55 +54,77 @@ fn client() -> &'static reqwest::Client {
 }
 
 /// The OLS fit as nested aggregation. `__DB__` is replaced with the configured database (the
-/// `{name:Type}` placeholders are ClickHouse query parameters, bound over HTTP).
+/// `{name:Type}` placeholders are ClickHouse query parameters, bound over HTTP). Every column is
+/// written, including the segment-only ones as `0` and NULL, because the table has no DEFAULTs and
+/// a left-out column would get the type's zero value.
 const FIT_SQL: &str = r#"
-INSERT INTO __DB__.cost_fee_model
-    (report_date, connector, account, merchant_id, card_network, variant, funding,
-     issuer_country, currency, ic_category, card_product,
-     pct_bps, fixed, n, bps_rmse, r2, gross_sum, verdict)
+INSERT INTO __DB__.cost_model
+    (model_type, report_date, connector, account, merchant_id, card_network, variant, funding,
+     issuer_country, currency, interchange_category, payment_method, payment_method_type, bank,
+     payment_method_product, segment_index, amount_lower_bound, amount_upper_bound,
+     percentage_fee_bps, fixed_fee_amount, transaction_count, root_mean_squared_error_bps, r_squared,
+     gross_amount_sum, verdict, fitted_at)
 WITH
--- Deduped per-(cluster, day, LOG-amount-band) buckets over the max window. We keep `band` (a
+-- Deduped per-(cluster, day, LOG-amount-band) buckets over the max window. We keep `amount_band` (a
 -- base-10 log bucket, 10/decade) so the fit can later resolve each cluster's a* crossover; FINAL
--- dedups the ReplacingMergeTree so a re-delivered day is counted once.
+-- dedups the ReplacingMergeTree so a re-delivered day is counted once. The sums are aliased to the
+-- usual regression symbols for the math below, x = gross, y = fee, u = 1/gross, all in minor units.
 day_band AS (
-    SELECT card_network, variant, funding, issuer_country, currency, ic_category, card_product, band, txn_date,
-        sum(n) AS n, sum(sx) AS sx, sum(sy) AS sy, sum(sxx) AS sxx, sum(sxy) AS sxy,
-        sum(syy) AS syy, sum(su) AS su, sum(suu) AS suu, sum(suy) AS suy,
-        sum(suuy) AS suuy, sum(syyuu) AS syyuu
+    SELECT card_network, variant, funding, issuer_country, currency, interchange_category,
+        payment_method, payment_method_type, bank, payment_method_product,
+        amount_band, transaction_date,
+        sum(transaction_count) AS n, sum(gross_amount_sum) AS sx, sum(fee_amount_sum) AS sy,
+        sum(gross_amount_squared_sum) AS sxx, sum(gross_times_fee_sum) AS sxy,
+        sum(fee_amount_squared_sum) AS syy, sum(inverse_gross_sum) AS su,
+        sum(inverse_gross_squared_sum) AS suu, sum(fee_rate_sum) AS suy,
+        sum(fee_over_gross_squared_sum) AS suuy, sum(fee_rate_squared_sum) AS syyuu
     FROM __DB__.cost_daily_stats FINAL
     WHERE connector = {connector:String} AND account = {account:String}
-      AND merchant_id = {merchant_id:String} AND txn_date >= {max_window_start:Date}
-    GROUP BY card_network, variant, funding, issuer_country, currency, ic_category, card_product, band, txn_date
+      AND merchant_id = {merchant_id:String} AND transaction_date >= {max_window_start:Date}
+    GROUP BY card_network, variant, funding, issuer_country, currency, interchange_category,
+        payment_method, payment_method_type, bank, payment_method_product, amount_band,
+        transaction_date
 ),
 -- Adaptive per-cluster window at DAY granularity (band-independent): keep the base window plus older
 -- days until the running txn count reaches MIN_SAMPLES, so thin clusters can cross the sample gate.
 windowed_days AS (
-    SELECT card_network, variant, funding, issuer_country, currency, ic_category, card_product, txn_date
+    SELECT card_network, variant, funding, issuer_country, currency, interchange_category,
+        payment_method, payment_method_type, bank, payment_method_product, transaction_date
     FROM (
-        SELECT card_network, variant, funding, issuer_country, currency, ic_category, card_product, txn_date,
+        SELECT card_network, variant, funding, issuer_country, currency, interchange_category,
+            payment_method, payment_method_type, bank, payment_method_product, transaction_date,
             sum(dn) OVER (
-                PARTITION BY card_network, variant, funding, issuer_country, currency, ic_category, card_product
-                ORDER BY txn_date DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                PARTITION BY card_network, variant, funding, issuer_country, currency,
+                    interchange_category, payment_method, payment_method_type, bank,
+                    payment_method_product
+                ORDER BY transaction_date DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
             ) AS cum_n_before
         FROM (
-            SELECT card_network, variant, funding, issuer_country, currency, ic_category, card_product, txn_date,
+            SELECT card_network, variant, funding, issuer_country, currency, interchange_category,
+                payment_method, payment_method_type, bank, payment_method_product, transaction_date,
                 sum(n) AS dn
             FROM day_band
-            GROUP BY card_network, variant, funding, issuer_country, currency, ic_category, card_product, txn_date
+            GROUP BY card_network, variant, funding, issuer_country, currency, interchange_category,
+                payment_method, payment_method_type, bank, payment_method_product, transaction_date
         )
     )
-    WHERE txn_date >= {base_window_start:Date} OR coalesce(cum_n_before, 0) < {min_samples:UInt32}
+    WHERE transaction_date >= {base_window_start:Date}
+        OR coalesce(cum_n_before, 0) < {min_samples:UInt32}
 ),
 -- Per-(cluster, band) sufficient stats over the in-window days, with each bucket's amount range.
 per_band AS (
-    SELECT card_network, variant, funding, issuer_country, currency, ic_category, card_product, band,
+    SELECT card_network, variant, funding, issuer_country, currency, interchange_category,
+        payment_method, payment_method_type, bank, payment_method_product, amount_band,
         sum(n) AS n, sum(sx) AS sx, sum(sy) AS sy, sum(sxx) AS sxx, sum(sxy) AS sxy,
         sum(syy) AS syy, sum(su) AS su, sum(suu) AS suu, sum(suy) AS suy,
         sum(suuy) AS suuy, sum(syyuu) AS syyuu,
-        pow(10, (toFloat64(band) + 1) / 10) AS band_hi   -- bucket's upper amount bound
+        pow(10, (toFloat64(amount_band) + 1) / 10) AS band_hi   -- bucket's upper amount bound
     FROM day_band
-    INNER JOIN windowed_days USING (card_network, variant, funding, issuer_country, currency, ic_category, card_product, txn_date)
-    GROUP BY card_network, variant, funding, issuer_country, currency, ic_category, card_product, band
+    INNER JOIN windowed_days USING (card_network, variant, funding, issuer_country, currency,
+        interchange_category, payment_method, payment_method_type, bank, payment_method_product,
+        transaction_date)
+    GROUP BY card_network, variant, funding, issuer_country, currency, interchange_category,
+        payment_method, payment_method_type, bank, payment_method_product, amount_band
 ),
 -- Whole-cluster OLS fit → slope, intercept, and the a* = fixed/rate crossover (0 when there is no
 -- positive fixed fee, which makes the a* grade fall back to the whole cluster).
@@ -121,10 +144,12 @@ whole AS (
            1.96 * sqrt(greatest(0.0, syy - intercept * sy - slope * sxy) / (n - 2) * n / denom) * 10000,
            999999.0) AS ci_bps
     FROM (
-        SELECT card_network, variant, funding, issuer_country, currency, ic_category, card_product,
+        SELECT card_network, variant, funding, issuer_country, currency, interchange_category,
+            payment_method, payment_method_type, bank, payment_method_product,
             sum(n) AS n, sum(sx) AS sx, sum(sy) AS sy, sum(sxx) AS sxx, sum(sxy) AS sxy, sum(syy) AS syy
         FROM per_band
-        GROUP BY card_network, variant, funding, issuer_country, currency, ic_category, card_product
+        GROUP BY card_network, variant, funding, issuer_country, currency, interchange_category,
+            payment_method, payment_method_type, bank, payment_method_product
     )
 ),
 -- Proportional-error sufficient stats over the buckets AT/ABOVE a* (upper bound past a*), i.e. the
@@ -132,38 +157,51 @@ whole AS (
 -- grade — no data deleted, no hardcoded threshold; a* comes from each cluster's own fit.
 above AS (
     SELECT pb.card_network AS card_network, pb.variant AS variant, pb.funding AS funding,
-        pb.issuer_country AS issuer_country, pb.currency AS currency, pb.ic_category AS ic_category,
-        pb.card_product AS card_product,
+        pb.issuer_country AS issuer_country, pb.currency AS currency,
+        pb.interchange_category AS interchange_category,
+        pb.payment_method AS payment_method, pb.payment_method_type AS payment_method_type,
+        pb.bank AS bank, pb.payment_method_product AS payment_method_product,
         sum(pb.n) AS n_above, sum(pb.su) AS su, sum(pb.suu) AS suu, sum(pb.suy) AS suy,
         sum(pb.suuy) AS suuy, sum(pb.syyuu) AS syyuu
     FROM per_band AS pb
-    INNER JOIN whole AS w USING (card_network, variant, funding, issuer_country, currency, ic_category, card_product)
+    INNER JOIN whole AS w USING (card_network, variant, funding, issuer_country, currency,
+        interchange_category, payment_method, payment_method_type, bank, payment_method_product)
     WHERE pb.band_hi > w.a_star
-    GROUP BY pb.card_network, pb.variant, pb.funding, pb.issuer_country, pb.currency, pb.ic_category, pb.card_product
+    GROUP BY pb.card_network, pb.variant, pb.funding, pb.issuer_country, pb.currency,
+        pb.interchange_category, pb.payment_method, pb.payment_method_type, pb.bank,
+        pb.payment_method_product
 )
 SELECT
-    report_date, connector, account, merchant_id, card_network, variant, funding,
-    issuer_country, currency, ic_category, card_product,
-    pct_bps, fixed, n, bps_rmse, r2, gross_sum,
+    'FEE_MODEL' AS model_type, report_date, connector, account, merchant_id, card_network, variant,
+    funding, issuer_country, currency, interchange_category, payment_method, payment_method_type,
+    bank, payment_method_product, 0 AS segment_index, NULL AS amount_lower_bound,
+    NULL AS amount_upper_bound, percentage_fee_bps, fixed_fee_amount, transaction_count,
+    root_mean_squared_error_bps, r_squared, gross_amount_sum,
     -- Verdict with the L2 reliability gate. A poor fit is NON_LINEAR only with enough data to say so
     -- (else THIN). A good fit is GOOD with >=200 txns OR — the L2 promotion — with >=30 txns and a
     -- tight slope CI (the rate is well-pinned despite few samples). Otherwise THIN (safe fallback).
     multiIf(
-        (n_above = 0 OR isNaN(bps_rmse) OR bps_rmse > 15) AND n >= 200, 'NON_LINEAR',
-        n_above = 0 OR isNaN(bps_rmse) OR bps_rmse > 15, 'THIN',
-        n >= 200, 'GOOD',
-        n >= 30 AND ci_bps <= 15, 'GOOD',
+        (n_above = 0 OR isNaN(root_mean_squared_error_bps) OR root_mean_squared_error_bps > 15)
+            AND transaction_count >= 200, 'NON_LINEAR',
+        n_above = 0 OR isNaN(root_mean_squared_error_bps) OR root_mean_squared_error_bps > 15,
+            'THIN',
+        transaction_count >= 200, 'GOOD',
+        transaction_count >= 30 AND ci_bps <= 15, 'GOOD',
         'THIN'
-    ) AS verdict
+    ) AS verdict,
+    {fitted_at:DateTime} AS fitted_at
 FROM
 (
     SELECT
         {report_date:Date} AS report_date, {connector:String} AS connector,
         {account:String} AS account, {merchant_id:String} AS merchant_id,
         w.card_network AS card_network, w.variant AS variant, w.funding AS funding,
-        w.issuer_country AS issuer_country, w.currency AS currency, w.ic_category AS ic_category,
-        w.card_product AS card_product,
-        w.slope * 10000 AS pct_bps, w.intercept AS fixed, w.n AS n, w.r2 AS r2, w.sx AS gross_sum,
+        w.issuer_country AS issuer_country, w.currency AS currency,
+        w.interchange_category AS interchange_category,
+        w.payment_method AS payment_method, w.payment_method_type AS payment_method_type,
+        w.bank AS bank, w.payment_method_product AS payment_method_product,
+        w.slope * 10000 AS percentage_fee_bps, w.intercept AS fixed_fee_amount,
+        w.n AS transaction_count, w.r2 AS r_squared, w.sx AS gross_amount_sum,
         w.ci_bps AS ci_bps,
         -- A cluster with no bucket above a* (fully fixed-fee-dominated) has no proportional region;
         -- coalesce keeps the row and grades it NON_LINEAR rather than emitting a null.
@@ -174,16 +212,17 @@ FROM
                + coalesce(a.syyuu, 0.0) - 2 * w.intercept * coalesce(a.suuy, 0.0)
                - 2 * w.slope * coalesce(a.suy, 0.0) + 2 * w.intercept * w.slope * coalesce(a.su, 0.0)
            ) / n_above) * 10000
-        ) AS bps_rmse
+        ) AS root_mean_squared_error_bps
     FROM whole AS w
-    LEFT JOIN above AS a USING (card_network, variant, funding, issuer_country, currency, ic_category, card_product)
+    LEFT JOIN above AS a USING (card_network, variant, funding, issuer_country, currency,
+        interchange_category, payment_method, payment_method_type, bank, payment_method_product)
 )
 "#;
 
 const SUMMARY_SQL: &str = r#"
 SELECT count() AS total, countIf(verdict = 'GOOD') AS good
-FROM __DB__.cost_fee_model
-WHERE connector = {connector:String} AND account = {account:String}
+FROM __DB__.cost_model
+WHERE model_type = 'FEE_MODEL' AND connector = {connector:String} AND account = {account:String}
   AND merchant_id = {merchant_id:String} AND report_date = {report_date:Date}
 FORMAT TSV
 "#;
@@ -196,12 +235,13 @@ FORMAT TSV
 /// window's model, which is not what the merchant just uploaded.
 const INGESTED_SUMMARY_SQL: &str = r#"
 SELECT count() AS total, countIf(verdict = 'GOOD') AS good
-FROM __DB__.cost_fee_model
-WHERE connector = {connector:String} AND account = {account:String}
+FROM __DB__.cost_model
+WHERE model_type = 'FEE_MODEL' AND connector = {connector:String} AND account = {account:String}
   AND merchant_id = {merchant_id:String} AND report_date = {report_date:Date}
-  AND (card_network, variant, funding, issuer_country, currency, ic_category, card_product) IN (
-      SELECT DISTINCT card_network, variant, funding, issuer_country, currency, ic_category,
-          card_product
+  AND (card_network, variant, funding, issuer_country, currency, interchange_category,
+      payment_method, payment_method_type, bank, payment_method_product) IN (
+      SELECT DISTINCT card_network, variant, funding, issuer_country, currency,
+          interchange_category, payment_method, payment_method_type, bank, payment_method_product
       FROM __DB__.cost_daily_stats FINAL
       WHERE connector = {connector:String} AND account = {account:String}
         AND merchant_id = {merchant_id:String} AND ingestion_id = {ingestion_id:String}
@@ -212,20 +252,22 @@ FORMAT TSV
 // Clear this (connector, account, report_date) snapshot before the fit re-inserts it, so a refit is
 // a clean REPLACE, not an append. Without this, a refit after a delete (or a same-day re-ingest)
 // would leave stale clusters the new fit no longer produces — including the whole snapshot when the
-// new fit is empty (an INSERT of nothing can't overwrite the old rows).
+// new fit is empty (an INSERT of nothing can't overwrite the old rows). No model_type filter, so
+// the snapshot's FEE_SEGMENT rows go with it and the segmenter re-inserts them after the fit.
 const CLEAR_SNAPSHOT_SQL: &str = r#"
-DELETE FROM __DB__.cost_fee_model
+DELETE FROM __DB__.cost_model
 WHERE connector = {connector:String} AND account = {account:String}
   AND merchant_id = {merchant_id:String} AND report_date = {report_date:Date}
 "#;
 
 /// When a refit yields an empty snapshot — the data behind this `(connector, account)` is gone
-/// (e.g. its last ingestion was deleted) — drop ALL of its prior `cost_fee_model` snapshots too.
-/// Coverage and serving read the *latest* snapshot by `report_date`; without this, an empty refit
-/// (which inserts no rows for today) leaves an older non-empty snapshot as the max, so the dashboard
-/// and the router keep showing / routing on models that no longer have any supporting data.
+/// (e.g. its last ingestion was deleted) — drop ALL of its prior `cost_model` snapshots too,
+/// segments included. Coverage and serving read the *latest* snapshot by `report_date`; without
+/// this, an empty refit (which inserts no rows for today) leaves an older non-empty snapshot as the
+/// max, so the dashboard and the router keep showing / routing on models that no longer have any
+/// supporting data.
 const PURGE_MODEL_SQL: &str = r#"
-DELETE FROM __DB__.cost_fee_model
+DELETE FROM __DB__.cost_model
 WHERE connector = {connector:String} AND account = {account:String}
   AND merchant_id = {merchant_id:String}
 "#;
@@ -235,25 +277,21 @@ WHERE connector = {connector:String} AND account = {account:String}
 /// and writes the resulting segments. The base window (not the adaptive one) is used deliberately:
 /// segmentation is a display aid over a cluster's recent shape, not the thin-cluster sample gate.
 const SEGMENT_STATS_SQL: &str = r#"
-SELECT card_network, variant, funding, issuer_country, currency, ic_category, card_product, band,
-    sum(n), sum(sx), sum(sy), sum(sxx), sum(sxy), sum(syy),
-    sum(su), sum(suu), sum(suy), sum(suuy), sum(syyuu)
+SELECT card_network, variant, funding, issuer_country, currency, interchange_category,
+    payment_method, payment_method_type, bank, payment_method_product, amount_band,
+    sum(transaction_count), sum(gross_amount_sum), sum(fee_amount_sum),
+    sum(gross_amount_squared_sum), sum(gross_times_fee_sum), sum(fee_amount_squared_sum),
+    sum(inverse_gross_sum), sum(inverse_gross_squared_sum), sum(fee_rate_sum),
+    sum(fee_over_gross_squared_sum), sum(fee_rate_squared_sum)
 FROM __DB__.cost_daily_stats FINAL
 WHERE connector = {connector:String} AND account = {account:String}
-  AND merchant_id = {merchant_id:String} AND txn_date >= {base_window_start:Date}
-GROUP BY card_network, variant, funding, issuer_country, currency, ic_category, card_product, band
+  AND merchant_id = {merchant_id:String} AND transaction_date >= {base_window_start:Date}
+GROUP BY card_network, variant, funding, issuer_country, currency, interchange_category,
+    payment_method, payment_method_type, bank, payment_method_product, amount_band
 FORMAT TSV
 "#;
 
-/// Clear this snapshot's segments before re-inserting, so a refit is a clean REPLACE (mirrors
-/// `CLEAR_SNAPSHOT_SQL` for the model). Segmentation is best-effort, so the clear is too.
-const CLEAR_SEGMENTS_SQL: &str = r#"
-DELETE FROM __DB__.cost_fee_model_segment
-WHERE connector = {connector:String} AND account = {account:String}
-  AND merchant_id = {merchant_id:String} AND report_date = {report_date:Date}
-"#;
-
-/// The six cluster-key fields identifying a fitted cluster (matches `cost_fee_model` / overrides).
+/// The cluster-key fields identifying a fitted cluster (matches `cost_model`).
 #[derive(Clone, PartialEq, Eq, Hash, Default, Debug)]
 struct SegKey {
     card_network: String,
@@ -262,12 +300,15 @@ struct SegKey {
     issuer_country: String,
     currency: String,
     ic_category: String,
-    card_product: String,
+    payment_method: String,
+    payment_method_type: String,
+    bank: String,
+    payment_method_product: String,
 }
 
 /// Parse the band-stats TSV and return, for each cluster the L1 segmenter splits into MORE THAN ONE
 /// piece, its ordered segments. GOOD/linear clusters (a single piece) are omitted — their
-/// whole-cluster `cost_fee_model` row already prices them. Pure over its input, so it is unit-tested
+/// whole-cluster `FEE_MODEL` row already prices them. Pure over its input, so it is unit-tested
 /// offline without ClickHouse.
 fn segment_clusters_from_tsv(tsv: &str) -> Vec<(SegKey, Vec<segment::Segment>)> {
     use std::collections::HashMap;
@@ -277,11 +318,11 @@ fn segment_clusters_from_tsv(tsv: &str) -> Vec<(SegKey, Vec<segment::Segment>)> 
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        // 7 key fields (…, ic_category, card_product) + band + 11 sums.
-        if f.len() < 19 {
+        // 10 key fields (…, interchange_category … payment_method_product) + band + 11 sums.
+        if f.len() < 22 {
             continue;
         }
-        let Ok(band) = f[7].parse::<i64>() else {
+        let Ok(band) = f[10].parse::<i64>() else {
             continue;
         };
         let p = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
@@ -292,20 +333,23 @@ fn segment_clusters_from_tsv(tsv: &str) -> Vec<(SegKey, Vec<segment::Segment>)> 
             issuer_country: f[3].to_string(),
             currency: f[4].to_string(),
             ic_category: f[5].to_string(),
-            card_product: f[6].to_string(),
+            payment_method: f[6].to_string(),
+            payment_method_type: f[7].to_string(),
+            bank: f[8].to_string(),
+            payment_method_product: f[9].to_string(),
         };
         let st = SuffStats {
-            n: p(8),
-            sx: p(9),
-            sy: p(10),
-            sxx: p(11),
-            sxy: p(12),
-            syy: p(13),
-            su: p(14),
-            suu: p(15),
-            suy: p(16),
-            suuy: p(17),
-            syyuu: p(18),
+            n: p(11),
+            sx: p(12),
+            sy: p(13),
+            sxx: p(14),
+            sxy: p(15),
+            syy: p(16),
+            su: p(17),
+            suu: p(18),
+            suy: p(19),
+            suuy: p(20),
+            syyuu: p(21),
         };
         by_cluster.entry(key).or_default().push((band, st));
     }
@@ -330,7 +374,8 @@ fn segment_clusters_from_tsv(tsv: &str) -> Vec<(SegKey, Vec<segment::Segment>)> 
 
 /// Compute and store the piecewise (L1) segments for this snapshot. Best-effort: any failure is
 /// logged and swallowed — segmentation is a display enrichment and must never fail the fit or the
-/// ingestion. Always clears the snapshot's prior segments first (so an empty result also cleans up).
+/// ingestion. The snapshot's prior segments were already removed by `CLEAR_SNAPSHOT_SQL`, so an
+/// empty result leaves none behind.
 async fn refresh_segments(
     cfg: &ClickHouseAnalyticsConfig,
     connector: &str,
@@ -338,6 +383,7 @@ async fn refresh_segments(
     merchant_id: &str,
     report_date: &str,
     base_window_start: &str,
+    fitted_at: i64,
 ) {
     let seg_params = [
         ("connector", connector.to_string()),
@@ -346,18 +392,6 @@ async fn refresh_segments(
         ("report_date", report_date.to_string()),
         ("base_window_start", base_window_start.to_string()),
     ];
-
-    // Clear first so a refit that now yields no segments doesn't leave stale ones.
-    if let Err(e) = exec(
-        cfg,
-        &CLEAR_SEGMENTS_SQL.replace("__DB__", &cfg.database),
-        &seg_params,
-    )
-    .await
-    {
-        crate::logger::warn!(tag = "cost_fit", "segment clear failed: {e}");
-        return;
-    }
 
     let tsv = match exec(
         cfg,
@@ -377,27 +411,38 @@ async fn refresh_segments(
     if clusters.is_empty() {
         return;
     }
-    if let Err(e) =
-        insert_segments(cfg, connector, account, merchant_id, report_date, &clusters).await
+    if let Err(e) = insert_segments(
+        cfg,
+        connector,
+        account,
+        merchant_id,
+        report_date,
+        fitted_at,
+        &clusters,
+    )
+    .await
     {
         crate::logger::warn!(tag = "cost_fit", "segment insert failed: {e}");
     }
 }
 
 /// Bulk-insert the recovered segments as `FORMAT JSONEachRow` (mirrors `sink.rs`). One row per
-/// segment; `pct_bps`/`fixed`/`bps_rmse` are Nullable so an unfittable piece serializes as null.
+/// segment, every column written. The fee and error columns are Nullable so an unfittable piece
+/// serializes as null, and `r_squared` is always null on a segment.
 async fn insert_segments(
     cfg: &ClickHouseAnalyticsConfig,
     connector: &str,
     account: &str,
     merchant_id: &str,
     report_date: &str,
+    fitted_at: i64,
     clusters: &[(SegKey, Vec<segment::Segment>)],
 ) -> Result<(), IngestError> {
     let mut body = String::new();
     for (key, segs) in clusters {
         for (idx, s) in segs.iter().enumerate() {
             let obj = json!({
+                "model_type": "FEE_SEGMENT",
                 "report_date": report_date,
                 "connector": connector,
                 "account": account,
@@ -407,17 +452,22 @@ async fn insert_segments(
                 "funding": key.funding,
                 "issuer_country": key.issuer_country,
                 "currency": key.currency,
-                "ic_category": key.ic_category,
-                "card_product": key.card_product,
-                "seg_idx": idx as u8,
-                "lo": s.lo,
-                "hi": s.hi,
-                "pct_bps": s.pct_bps,
-                "fixed": s.fixed,
-                "bps_rmse": s.bps_rmse,
-                "n": s.n,
-                "gross_sum": s.vol,
+                "interchange_category": key.ic_category,
+                "payment_method": key.payment_method,
+                "payment_method_type": key.payment_method_type,
+                "bank": key.bank,
+                "payment_method_product": key.payment_method_product,
+                "segment_index": idx as u8,
+                "amount_lower_bound": s.lo,
+                "amount_upper_bound": s.hi,
+                "percentage_fee_bps": s.pct_bps,
+                "fixed_fee_amount": s.fixed,
+                "root_mean_squared_error_bps": s.bps_rmse,
+                "transaction_count": s.n,
+                "gross_amount_sum": s.vol,
+                "r_squared": null,
                 "verdict": s.verdict.as_str(),
+                "fitted_at": fitted_at,
             });
             body.push_str(
                 &serde_json::to_string(&obj).map_err(|e| IngestError::Storage(e.to_string()))?,
@@ -426,10 +476,7 @@ async fn insert_segments(
         }
     }
 
-    let query = format!(
-        "INSERT INTO {}.cost_fee_model_segment FORMAT JSONEachRow",
-        cfg.database
-    );
+    let query = format!("INSERT INTO {}.cost_model FORMAT JSONEachRow", cfg.database);
     let mut req = super::ch_http::post(client(), &cfg.url)
         .query(&[("query", query.as_str())])
         .body(body);
@@ -477,7 +524,7 @@ fn should_purge_empty(
 }
 
 /// Fit `(connector, account, merchant_id)` from the last `BASE_WINDOW_DAYS` of `cost_daily_stats`
-/// (by transaction date) into a `cost_fee_model` snapshot stamped `report_date` (the fit-run date),
+/// (by transaction date) into a `cost_model` snapshot stamped `report_date` (the fit-run date),
 /// and return the resulting coverage.
 pub async fn fit_snapshot(
     cfg: &ClickHouseAnalyticsConfig,
@@ -496,8 +543,8 @@ pub async fn fit_snapshot(
     // Window bounds are relative to the *latest transaction in the data*, not the wall clock — so a
     // backfill of older reports (or any ingestion cadence) fits correctly regardless of upload time.
     let bounds_sql = format!(
-        "SELECT toString(max(txn_date) - toIntervalDay({BASE_WINDOW_DAYS})), \
-                toString(max(txn_date) - toIntervalDay({MAX_WINDOW_DAYS})) \
+        "SELECT toString(max(transaction_date) - toIntervalDay({BASE_WINDOW_DAYS})), \
+                toString(max(transaction_date) - toIntervalDay({MAX_WINDOW_DAYS})) \
          FROM {}.cost_daily_stats FINAL \
          WHERE connector = {{connector:String}} AND account = {{account:String}} \
          AND merchant_id = {{merchant_id:String}} FORMAT TSV",
@@ -517,6 +564,9 @@ pub async fn fit_snapshot(
     let base_window_start = clean(cols.next().unwrap_or(""));
     let max_window_start = clean(cols.next().unwrap_or(""));
 
+    // One version stamp for the model rows and their segments, as unix seconds so the server
+    // timezone can't shift it
+    let fitted_at = chrono::Utc::now().timestamp();
     let params = [
         ("connector", connector.to_string()),
         ("account", account.to_string()),
@@ -525,6 +575,7 @@ pub async fn fit_snapshot(
         ("base_window_start", base_window_start.clone()),
         ("max_window_start", max_window_start),
         ("min_samples", MIN_SAMPLES.to_string()),
+        ("fitted_at", fitted_at.to_string()),
     ];
 
     // Idempotent snapshot: clear then re-insert, so the result exactly reflects current staging.
@@ -568,6 +619,7 @@ pub async fn fit_snapshot(
         merchant_id,
         report_date,
         &base_window_start,
+        fitted_at,
     )
     .await;
 
@@ -684,12 +736,13 @@ mod tests {
             lin.entry(segment::band_of(g)).or_default().add(g, linear);
         }
 
-        // Serialize both to the 19-column TSV the fetch query returns: network, variant, funding,
-        // issuer, currency, ic_category(""), card_product(""), band, then the 11 sums.
+        // Serialize both to the 22-column TSV the fetch query returns: network, variant, funding,
+        // issuer, currency, then ic_category, payment_method, payment_method_type, bank and
+        // payment_method_product (all ""), band, then the 11 sums.
         fn emit(tsv: &mut String, var: &str, m: &BTreeMap<i64, SuffStats>) {
             for (b, s) in m {
                 tsv.push_str(&format!(
-                    "visa\t{var}\tdebit\tAE\tAED\t\t\t{b}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "visa\t{var}\tdebit\tAE\tAED\t\t\t\t\t\t{b}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     s.n, s.sx, s.sy, s.sxx, s.sxy, s.syy, s.su, s.suu, s.suy, s.suuy, s.syyuu
                 ));
             }
@@ -714,9 +767,9 @@ mod tests {
     #[test]
     fn segment_clusters_from_tsv_ignores_malformed_lines() {
         use super::segment_clusters_from_tsv;
-        // Too-few columns and a non-numeric band (f[7]) are skipped without panicking.
+        // Too-few columns and a non-numeric band (f[10]) are skipped without panicking.
         let tsv = "visa\tvisadebit\tdebit\tAE\tAED\n\
-                   visa\tvisadebit\tdebit\tAE\tAED\t\t135\tNOTNUM\t1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t11\n";
+                   visa\tvisadebit\tdebit\tAE\tAED\t\t\t\t\t135\tNOTNUM\t1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t11\n";
         assert!(segment_clusters_from_tsv(tsv).is_empty());
     }
 

@@ -494,7 +494,7 @@ async fn sign_in(cfg: &HypersenseConfig) -> Option<SigninResponse> {
 /// PSP; the algorithm treats a missing PSP as "no cost data" and leaves it unranked.
 ///
 /// **Source precedence: our own ingested data first.** Each PSP is priced from the in-house
-/// serving view of the fitted `cost_fee_model` when a GOOD model covers its decide-time key;
+/// serving view of the fitted `cost_model` when a GOOD model covers its decide-time key;
 /// anything not covered there falls back to the configured seed / live-Hypersense source. In-house
 /// coverage is money-weighted (see the coverage card), so the tail legitimately relies on fallback.
 pub async fn lookup_costs(
@@ -532,7 +532,7 @@ fn inhouse_costs(
     psps: &[String],
 ) -> HashMap<String, PspCost> {
     let network = cluster.card_network.as_deref().unwrap_or("");
-    let funding = cluster.payment_method_type.as_deref().unwrap_or("");
+    let funding = cluster.card_funding.as_deref().unwrap_or("");
     let program = cluster.card_type.as_deref().unwrap_or("");
     let currency = cluster.transaction_currency.as_deref().unwrap_or("");
     let issuer = cluster.card_issuing_country_raw.as_deref().unwrap_or("");
@@ -542,6 +542,9 @@ fn inhouse_costs(
     // BIN resolves the card's product tier (the fan-separating dimension) at decide time — the same
     // value the fit stamped at ingest. Absent ⇒ "" ⇒ fine falls back to the coarse blend.
     let bin = cluster.card_bin.map(|b| b.to_string()).unwrap_or_default();
+    let payment_method = cluster.payment_method.as_deref().unwrap_or("");
+    let payment_method_type = cluster.payment_method_type.as_deref().unwrap_or("");
+    let bank = cluster.card_issuing_bank.as_deref().unwrap_or("");
     let amount = cluster.amount.unwrap_or(0.0);
 
     let mut out = HashMap::new();
@@ -558,6 +561,9 @@ fn inhouse_costs(
             channel,
             wallet,
             &bin,
+            payment_method,
+            payment_method_type,
+            bank,
             amount,
         ) {
             out.insert(

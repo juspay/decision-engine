@@ -32,12 +32,12 @@ pub struct SettledFeeRow {
     pub ic_category: String,
     /// The published interchange **rate** for this transaction, as an integer-bps string (e.g.
     /// `"135"`), or `""` when the report carries none (blended/bundled connectors). NOT itself a
-    /// cluster key — it is the *training signal* for the per-BIN `card_product`: the rollup folds
-    /// each (BIN, rate) observation into the global `cost_bin_product` map, and the cluster is keyed
-    /// on the BIN's DOMINANT rate (resolved from that map), not on this per-row value. That
-    /// indirection is what makes the fan-separating key reproducible at decide time, where the rate
-    /// is unknown but the BIN is not. On a cold BIN (not yet in the map) this per-row rate is the
-    /// fallback, so the fan still splits on the very first ingest.
+    /// cluster key — it is the *training signal* for the per-BIN `payment_method_product`: the
+    /// rollup folds each (BIN, rate) observation into the global `cost_bin_product` map, and the
+    /// cluster is keyed on the BIN's DOMINANT rate (resolved from that map), not on this per-row
+    /// value. That indirection is what makes the fan-separating key reproducible at decide time,
+    /// where the rate is unknown but the BIN is not. On a cold BIN (not yet in the map) this
+    /// per-row rate is the fallback, so the fan still splits on the very first ingest.
     pub ic_bps: String,
     /// Transaction (booking) date, when the report carries one. Not staged into ClickHouse — used
     /// only to compute the ingested report's period (min/max) for the history record.
@@ -46,9 +46,11 @@ pub struct SettledFeeRow {
     /// (none). Not a fit dimension — a *predictor* feature that resolves the POS/online category
     /// ambiguity at decide time (see §8/§9).
     pub channel: String,
-    /// Gross settlement value (`payable + total_fee`) — the regression's `x`.
+    /// Gross settlement value (`payable + total_fee`) — the regression's `x`. In major units as the
+    /// report states it, the rollup converts it to minor units before anything is stored.
     pub gross: f64,
-    /// Total fee charged (`interchange + scheme + markup + commission`) — the regression's `y`.
+    /// Total fee charged (`interchange + scheme + markup + commission`) — the regression's `y`. In
+    /// major units like `gross`.
     pub total_fee: f64,
     /// Fee components, kept split so the shared-interchange vs per-connector-markup model
     /// (§3.3) is computable later without re-ingesting.
@@ -56,26 +58,65 @@ pub struct SettledFeeRow {
     pub scheme_fee: f64,
     pub markup: f64,
     pub commission: f64,
-    /// Issuer BIN (leading PAN digits) when the report carries the card number, else `""`. Seeds the
-    /// global `cost_bin_product` map and, canonicalised to 6 digits via [`SettledFeeRow::bin_key`],
-    /// is the lookup key that resolves this row's `card_product` (the BIN's dominant interchange
-    /// rate). Never itself a fit dimension — it is high-cardinality and would shatter clusters.
+    /// Issuer BIN (leading PAN digits) when the report carries the card number, else `""`. Seeds
+    /// the global `cost_bin_product` map and, canonicalised to 6 digits via
+    /// [`SettledFeeRow::bin_key`], is the lookup key that resolves this row's
+    /// `payment_method_product` (the BIN's dominant interchange rate). Never itself a fit dimension
+    /// — it is high-cardinality and would shatter clusters.
     pub bin: String,
+    /// Payment method (`card`, `wallet`, …), `""` until the connector mapping fills it. A cluster
+    /// key, matched at decide time against the request's payment method.
+    pub payment_method: String,
+    /// Payment method type (`credit`, `apple_pay`, `ideal`, …), `""` until mapped. A cluster key.
+    pub payment_method_type: String,
+    /// Issuing bank, `""` until mapped. A cluster key.
+    pub bank: String,
 }
 
-/// Base-10 **log** amount bucket ([`BUCKETS_PER_DECADE`] per decade), as a string. This replaces the
-/// old fixed-unit bands (`20/50/100/250`), which were currency-BLIND and too coarse for the fit's
-/// `a*` crossover: a €2 `a*` sat inside one band, and a HUF cluster put all real volume in one band.
-/// A log bucket is a fixed *ratio*, so `a*` resolves at the same relative precision in any currency.
-/// Shared by the rollup (stamps each txn) and the decide-time predictor lookup in `serving.rs`, so
-/// the two can never drift. Bucket `k` spans `[10^(k/10), 10^((k+1)/10))`; the fit recovers a
-/// bucket's lower amount as `pow(10, k/10)` to decide which buckets lie above `a*`.
+/// Base-10 **log** amount bucket ([`BUCKETS_PER_DECADE`] per decade), as a string. This replaces
+/// the old fixed-unit bands (`20/50/100/250`), which were currency-BLIND and too coarse for the
+/// fit's `a*` crossover: a €2 `a*` sat inside one band, and a HUF cluster put all real volume in
+/// one band. A log bucket is a fixed *ratio*, so `a*` resolves at the same relative precision in
+/// any currency. Shared by the rollup (stamps each txn) and the decide-time predictor lookup in
+/// `serving.rs`, so the two can never drift. Both pass a minor-unit amount, which is what the
+/// stored band means. Bucket `k` spans `[10^(k/10), 10^((k+1)/10))`; the fit recovers a bucket's
+/// lower amount as `pow(10, k/10)` to decide which buckets lie above `a*`.
 pub const BUCKETS_PER_DECADE: f64 = 10.0;
 pub fn amount_band(amount: f64) -> String {
     if amount <= 0.0 {
         return "0".to_string();
     }
     ((amount.log10() * BUCKETS_PER_DECADE).floor() as i64).to_string()
+}
+
+/// Multiplier from a currency's major unit to its minor unit, `100` for EUR and `1` for JPY.
+pub fn minor_unit_scale(currency: &str) -> f64 {
+    10f64.powi(crate::types::currency::minor_unit_exponent_of(currency) as i32)
+}
+
+/// The ClickHouse form of [`minor_unit_scale`] over the row's `currency` column, built from the
+/// same code lists so the two can't drift.
+static MINOR_UNIT_SCALE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use crate::types::currency::{THREE_DECIMAL_CURRENCIES, ZERO_DECIMAL_CURRENCIES};
+    let list = |codes: &[&str]| {
+        codes
+            .iter()
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "multiIf(upper(currency) IN ({}), 1, upper(currency) IN ({}), 1000, 100)",
+        list(ZERO_DECIMAL_CURRENCIES),
+        list(THREE_DECIMAL_CURRENCIES)
+    )
+});
+
+/// Expand `{minor_unit_scale}` in a cost query. Readers divide stored minor-unit amounts by it so
+/// the rest of the app keeps working in major units. The expression reads an unqualified
+/// `currency`, so use it only where that column is unambiguous.
+pub fn with_minor_unit_scale(sql: &str) -> String {
+    sql.replace("{minor_unit_scale}", &MINOR_UNIT_SCALE_SQL)
 }
 
 impl SettledFeeRow {
@@ -116,8 +157,9 @@ impl SettledFeeRow {
 
     /// Normalize an optional published interchange rate into the [`SettledFeeRow::ic_bps`] training
     /// string: rounded to whole bps (`Some(135.0)` → `"135"`), or `""` when absent or non-positive
-    /// (blended / no-interchange rows). This per-row rate feeds the per-BIN `card_product` map and is
-    /// the cold-BIN fallback for the cluster key; it is not itself the cluster key.
+    /// (blended / no-interchange rows). This per-row rate feeds the per-BIN
+    /// `payment_method_product` map and is the cold-BIN fallback for the cluster key; it is not
+    /// itself the cluster key.
     pub fn ic_bps_key(bps: Option<f64>) -> String {
         match bps {
             Some(b) if b > 0.0 => (b.round() as i64).to_string(),
@@ -137,12 +179,13 @@ impl SettledFeeRow {
             .collect()
     }
 
-    /// Canonical `cost_bin_product` key: the BIN's leading (up to) 6 digits. Both sides of the map —
-    /// the ingest observation (from the report PAN) and the decide-time lookup (from `card_isin`) —
-    /// must reduce to the same key or the resolved `card_product` can never match. 6 is the classic
-    /// issuer BIN length that both sources reliably carry (the report PAN may expose 8, the request
-    /// `card_isin` often only 6), so we truncate to the common denominator. Non-digits and short
-    /// inputs pass through as-is (`""` stays `""` → no map entry, graceful coarse fallback).
+    /// Canonical `cost_bin_product` key: the BIN's leading (up to) 6 digits. Both sides of the map
+    /// — the ingest observation (from the report PAN) and the decide-time lookup (from `card_isin`)
+    /// — must reduce to the same key or the resolved `payment_method_product` can never match. 6 is
+    /// the classic issuer BIN length that both sources reliably carry (the report PAN may expose 8,
+    /// the request `card_isin` often only 6), so we truncate to the common denominator. Non-digits
+    /// and short inputs pass through as-is (`""` stays `""` → no map entry, graceful coarse
+    /// fallback).
     pub fn bin_key(bin: &str) -> String {
         bin.chars()
             .take_while(|c| c.is_ascii_digit())
@@ -248,5 +291,30 @@ impl IngestError {
             Self::Crypto(_) => "credential decryption failed".to_string(),
             Self::Storage(_) => "internal storage error".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minor_unit_scale_follows_the_currency_exponent() {
+        assert_eq!(minor_unit_scale("EUR"), 100.0);
+        assert_eq!(minor_unit_scale("jpy"), 1.0);
+        assert_eq!(minor_unit_scale("KWD"), 1000.0);
+        assert_eq!(
+            minor_unit_scale(""),
+            100.0,
+            "unknown codes default to two decimals"
+        );
+    }
+
+    #[test]
+    fn minor_unit_scale_sql_uses_the_same_code_lists() {
+        let sql = with_minor_unit_scale("SELECT gross_amount_sum / {minor_unit_scale}");
+        assert!(!sql.contains("{minor_unit_scale}"));
+        assert!(sql.contains("'JPY'") && sql.contains("'KWD'"));
+        assert!(sql.ends_with(", 1000, 100)"));
     }
 }

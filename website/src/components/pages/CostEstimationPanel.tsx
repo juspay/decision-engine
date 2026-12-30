@@ -242,11 +242,12 @@ function IngestedDataSection({ merchantId }: { merchantId?: string }) {
         subtitle="What your settlement reports taught us: how much volume we can cost accurately, and — inside each report below — the fee learned for every segment."
       />
 
-      {/* "Clusters whose price moved" is hidden for now. Its query (`detect.rs CHANGES_SQL`) ranks
-          each cluster's two most recent fits with a `row_number()` partition that omits
-          `card_product`, so two card products under one display key can be ranked rn=1/rn=2 *within
-          a single snapshot* — reporting a standing rate difference between two card programs as a
-          fresh price change on every refit. Re-enable once that partition covers the full fit key. */}
+      {/* "Clusters whose price moved" is hidden for now. Its query (`detect.rs CHANGES_SQL`) used to
+          rank each cluster's two most recent fits with a `row_number()` partition that omitted
+          the product tier, so two card products under one display key could be ranked rn=1/rn=2
+          *within a single snapshot* — reporting a standing rate difference between two card
+          programs as a fresh price change on every refit. The partition now covers the full fit
+          key, so this can be re-enabled once checked against real data. */}
       {false && <PriceChanges merchantId={merchantId} />}
 
       <Card>

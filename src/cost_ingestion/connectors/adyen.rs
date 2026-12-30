@@ -24,6 +24,7 @@ use crate::cost_ingestion::source::SettlementReportSource;
 use crate::cost_ingestion::types::{
     ConnectorCreds, IngestError, ReportNotification, SettledFeeRow,
 };
+use crate::types::payment_instrument::{PaymentMethod, PaymentMethodType};
 
 /// Adyen record types that actually carry settlement fees; everything else (Authorised,
 /// Received, Refused, …) has empty fee columns and would pollute the fit.
@@ -257,6 +258,9 @@ impl SettlementReportSource for AdyenReportSource {
                 }
                 .to_string();
 
+                let card_network = row.get(c.brand).to_lowercase();
+                let (payment_method, payment_method_type) =
+                    payment_method_of(&variant, &card_network, &funding);
                 let icsf = row.get(c.icsf);
                 let bin = c
                     .card_number
@@ -265,7 +269,7 @@ impl SettlementReportSource for AdyenReportSource {
 
                 Ok(Some(SettledFeeRow {
                     txn_ref: row.get(c.psp).to_string(),
-                    card_network: row.get(c.brand).to_lowercase(),
+                    card_network,
                     variant,
                     funding,
                     issuer_country: row.get(c.issuer).to_string(),
@@ -281,6 +285,10 @@ impl SettlementReportSource for AdyenReportSource {
                     markup,
                     commission,
                     bin,
+                    payment_method,
+                    payment_method_type,
+                    // The report names no issuing bank
+                    bank: String::new(),
                 }))
             },
             on_row,
@@ -534,6 +542,96 @@ fn ic_bps(raw: &str) -> Option<f64> {
         .and_then(|e| e.get("bps").and_then(Value::as_f64))
 }
 
+/// Card variants that can arrive with the `Global Card Brand` column empty.
+const CARD_VARIANT_PREFIXES: [&str; 14] = [
+    "visa",
+    "mc",
+    "maestro",
+    "amex",
+    "cartebancaire",
+    "girocard",
+    "eftpos",
+    "electron",
+    "vpay",
+    "cup",
+    "diners",
+    "discover",
+    "jcb",
+    "dankort",
+];
+
+/// Map Adyen's `Payment Method Variant` (lowercased) onto the payment method and type a decide
+/// request carries, as the engine's lowercase names (`card` / `debit`, `wallet` / `apple_pay`).
+/// The decide side lowercases the request's codes, so both produce the same strings and the
+/// cluster's exact key can match. The category of a non-card type comes from the engine's own
+/// type-to-category table. A variant this doesn't know stays empty and is priced through the
+/// blanked keys at serving time.
+fn payment_method_of(variant: &str, card_network: &str, funding: &str) -> (String, String) {
+    let typed = |t: PaymentMethodType| {
+        let method = t
+            .payment_methods()
+            .first()
+            .copied()
+            .unwrap_or(PaymentMethod::Unknown);
+        (method.name(), t.name().to_string())
+    };
+    // A wallet variant is the card scheme plus the wallet, `visa_applepay`
+    if variant.ends_with("applepay") {
+        return typed(PaymentMethodType::ApplePay);
+    }
+    if variant.contains("googlepay") || variant.contains("paywithgoogle") {
+        return typed(PaymentMethodType::GooglePay);
+    }
+    if variant.contains("samsungpay") {
+        return typed(PaymentMethodType::SamsungPay);
+    }
+    let alternative = match variant {
+        "ideal" => Some(PaymentMethodType::Ideal),
+        "directebanking" => Some(PaymentMethodType::Sofort),
+        "paypal" => Some(PaymentMethodType::Paypal),
+        "sepadirectdebit" => Some(PaymentMethodType::Sepa),
+        "bcmc" | "bcmc_mobile" => Some(PaymentMethodType::BancontactCard),
+        "twint" => Some(PaymentMethodType::Twint),
+        "trustly" => Some(PaymentMethodType::Trustly),
+        "blik" => Some(PaymentMethodType::Blik),
+        "eps" => Some(PaymentMethodType::Eps),
+        "giropay" => Some(PaymentMethodType::Giropay),
+        "swish" => Some(PaymentMethodType::Swish),
+        "mbway" => Some(PaymentMethodType::MbWay),
+        "mobilepay" => Some(PaymentMethodType::MobilePay),
+        "vipps" => Some(PaymentMethodType::Vipps),
+        "multibanco" => Some(PaymentMethodType::Multibanco),
+        "paysafecard" => Some(PaymentMethodType::PaySafeCard),
+        "affirm" => Some(PaymentMethodType::Affirm),
+        "amazonpay" => Some(PaymentMethodType::AmazonPay),
+        "cashapp" => Some(PaymentMethodType::Cashapp),
+        "alipay_hk" => Some(PaymentMethodType::AliPayHk),
+        _ if variant.starts_with("alipay") => Some(PaymentMethodType::AliPay),
+        _ if variant.starts_with("klarna") => Some(PaymentMethodType::Klarna),
+        _ if variant.starts_with("wechatpay") => Some(PaymentMethodType::WeChatPay),
+        _ => None,
+    };
+    if let Some(t) = alternative {
+        return typed(t);
+    }
+    if variant.contains("giftcard") {
+        return (PaymentMethod::GiftCard.name(), String::new());
+    }
+    let is_card = !card_network.is_empty()
+        || CARD_VARIANT_PREFIXES
+            .iter()
+            .any(|prefix| variant.starts_with(prefix));
+    if is_card {
+        let card_type = match funding {
+            "credit" => PaymentMethodType::Credit.name(),
+            "debit" => PaymentMethodType::Debit.name(),
+            _ => "",
+        };
+        return (PaymentMethod::Card.name(), card_type.to_string());
+    }
+    (String::new(), String::new())
+}
+
 /// Parse Adyen's `Booking Date` (`"2026-01-16 00:00:53"`, optional timezone column) to a date.
 /// Only the date part matters for the report period; a blank/odd value yields `None`.
 fn parse_booking_date(s: &str) -> Option<chrono::NaiveDate> {
@@ -587,6 +685,79 @@ ref2,Settled,visastandarddebit,visa,FR,EUR,100.00,0.05,0.00,0.02,0.20,\"[{\"\"t\
         assert!((r.total_fee - 0.27).abs() < 1e-9, "0.05+0.00+0.02+0.20");
         assert!((r.gross - 100.27).abs() < 1e-9, "payable + total_fee");
         assert!(r.txn_date.is_none(), "no Booking Date column -> None");
+    }
+
+    /// Variants seen in a real Adyen export, mapped onto the codes a decide request lowercases.
+    #[test]
+    fn payment_method_follows_the_variant() {
+        let pm = payment_method_of;
+        let pair = |m: &str, t: &str| (m.to_string(), t.to_string());
+        assert_eq!(
+            pm("visastandarddebit", "visa", "debit"),
+            pair("card", "debit")
+        );
+        assert_eq!(
+            pm("mcpremiumcredit", "mc", "credit"),
+            pair("card", "credit")
+        );
+        assert_eq!(
+            pm("visastandarddebit", "", "debit"),
+            pair("card", "debit"),
+            "a card variant whose brand column is empty"
+        );
+        assert_eq!(
+            pm("cartebancaire", "visa", "commercial"),
+            pair("card", ""),
+            "commercial is not a card type a request sends"
+        );
+        assert_eq!(pm("eftpos_australia_sav", "", ""), pair("card", ""));
+        assert_eq!(pm("visa_applepay", "visa", ""), pair("wallet", "apple_pay"));
+        assert_eq!(
+            pm("maestro_applepay", "mc", ""),
+            pair("wallet", "apple_pay")
+        );
+        assert_eq!(pm("mc_googlepay", "mc", ""), pair("wallet", "google_pay"));
+        assert_eq!(pm("ideal", "", ""), pair("bank_redirect", "ideal"));
+        assert_eq!(pm("klarna_account_fr", "", ""), pair("pay_later", "klarna"));
+        assert_eq!(
+            pm("directebanking", "", ""),
+            pair("bank_redirect", "sofort")
+        );
+        assert_eq!(
+            pm("bcmc", "mc", "debit"),
+            pair("bank_redirect", "bancontact_card"),
+            "Bancontact settles on a scheme rail but is its own method"
+        );
+        assert_eq!(pm("wechatpay_pos", "", ""), pair("wallet", "we_chat_pay"));
+        assert_eq!(pm("alipay", "", ""), pair("wallet", "ali_pay"));
+        assert_eq!(pm("genericgiftcard", "", ""), pair("gift_card", ""));
+        assert_eq!(pm("love2shop", "", ""), pair("", ""), "unknown stays empty");
+    }
+
+    /// The parser stamps the mapped method on each row and leaves the bank empty.
+    #[test]
+    fn parsed_rows_carry_the_payment_method() {
+        let csv = "\
+Psp Reference,Record Type,Payment Method Variant,Global Card Brand,Issuer Country,Settlement Currency,Payable (SC),Commission (SC),Markup (SC),Scheme Fees (SC),Interchange (SC),ICSF details\n\
+ref1,Settled,visastandarddebit,visa,FR,EUR,40.01,0.00,0.04,0.06,0.08,\n\
+ref2,Settled,mc_applepay,mc,FR,EUR,40.01,0.00,0.04,0.06,0.08,\n";
+        let rows = AdyenReportSource::new()
+            .parse_report(csv.as_bytes())
+            .unwrap();
+        let got: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.payment_method.as_str(),
+                    r.payment_method_type.as_str(),
+                    r.bank.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![("card", "debit", ""), ("wallet", "apple_pay", "")]
+        );
     }
 
     #[test]

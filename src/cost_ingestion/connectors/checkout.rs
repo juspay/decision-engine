@@ -209,6 +209,9 @@ impl PaymentAcc {
             commission: self.commission,
             // Checkout's blended report carries no PAN, so no BIN observation.
             bin: String::new(),
+            payment_method: String::new(),
+            payment_method_type: String::new(),
+            bank: String::new(),
         })
     }
 }

@@ -380,12 +380,7 @@ fn parse_tolerance(s: &str) -> Result<u64, String> {
 }
 
 pub fn minor_unit_exponent(currency: &Currency) -> u32 {
-    match currency.to_string().as_str() {
-        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX"
-        | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
-        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
-        _ => 2,
-    }
+    crate::types::currency::minor_unit_exponent_of(&currency.to_string())
 }
 
 pub fn canonicalize(config: &mut VolumeContractConfig) -> Result<(), Vec<ValidationErrorDetails>> {

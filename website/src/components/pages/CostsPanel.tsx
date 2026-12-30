@@ -1126,7 +1126,7 @@ function SegmentRow({
               />
               <Fact label="Txns" value={c.n.toLocaleString()} />
               <Fact label="Volume" value={formatCompact(c.gross_sum)} />
-              <Fact label="Program" value={programRate(c.card_product)} />
+              <Fact label="Program" value={programRate(c.payment_method_product)} />
               <div className="min-w-0">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#8d96aa] leading-4">
                   Fit

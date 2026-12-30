@@ -270,7 +270,7 @@ pub async fn simulate_seed_costs(
     let cluster = ClusterKey {
         amount: Some(body.amount),
         transaction_currency: norm(body.transaction_currency),
-        payment_method_type: norm(body.payment_method_type),
+        card_funding: norm(body.payment_method_type),
         card_type: norm(body.card_type),
         card_network: norm(body.card_network),
         card_issuing_country: norm(body.card_issuing_country),

@@ -204,6 +204,9 @@ impl SettlementReportSource for StripeReportSource {
                 commission: 0.0,
                 // Stripe's aggregated report carries no PAN, so no BIN observation.
                 bin: String::new(),
+                payment_method: String::new(),
+                payment_method_type: String::new(),
+                bank: String::new(),
             })?;
         }
         Ok(())

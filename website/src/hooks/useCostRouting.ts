@@ -218,7 +218,7 @@ export interface ClusterFee {
    * Card-program proxy: the issuer BIN's dominant interchange rate as integer bps (`'115'`), or `''`
    * when the report carried no PAN. Within one network+funding+country the rate tier is the program.
    */
-  card_product: string
+  payment_method_product: string
   /**
    * Recovered per-segment rates for a capped/tiered cluster; empty for an ordinary single-line
    * cluster. Display-only for now — the decide path is not yet segment-aware.

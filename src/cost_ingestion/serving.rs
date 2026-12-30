@@ -20,9 +20,9 @@ use masking::PeekInterface;
 use crate::config::ClickHouseAnalyticsConfig;
 use crate::decider::gatewaydecider::multi_objective::cluster_key::issuer_region;
 use crate::logger;
-// Shared with the rollup aggregator so decide-time bucketing and the stored `band` column (which is
-// stamped by the same thresholds at ingestion) can never diverge.
-use super::types::amount_band;
+// Shared with the rollup aggregator so decide-time bucketing and the stored `amount_band` column
+// (which is stamped by the same thresholds at ingestion) can never diverge.
+use super::types::{amount_band, minor_unit_scale, with_minor_unit_scale};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -89,10 +89,11 @@ enum MemberCost {
 /// Every card product under one display key, with the settled volume behind each — the fallback for
 /// when the card product **cannot be resolved**.
 ///
-/// `fine` and `segmented` are keyed by display-key + `card_product`, and `card_product` comes from the
-/// issuer BIN. A decide request without a BIN (`cardIsin: null`) resolves it to `""`, so those exact
-/// lookups miss even when the display key is a perfect match, and the request fell all the way to the
-/// coarse regional blend — or, when the coarse table had nothing either, to the seed table.
+/// `fine` and `segmented` are keyed by the model key, whose `payment_method_product` comes from the
+/// issuer BIN. A decide request without a BIN (`cardIsin: null`) resolves it to `""`, so those
+/// exact lookups miss even when the display key is a perfect match, and the request fell all the
+/// way to the coarse regional blend — or, when the coarse table had nothing either, to the seed
+/// table.
 ///
 /// Blending across products is amount-aware rather than a single averaged line: a display key can
 /// hold a GOOD product and a capped one at once, and averaging a tiered product's *headline* would
@@ -170,9 +171,13 @@ struct MerchantModels {
     /// from `fine` by construction: the segmenter only runs on clusters the whole-cluster fit graded
     /// non-GOOD, and `fine` carries only GOOD ones.
     segmented: HashMap<String, SegmentedCost>,
-    /// Display key (NO `card_product`) → every product under it, volume-weighted. Serves a request
-    /// whose card product can't be resolved — no BIN, or a BIN not yet in the map.
+    /// Display key (no payment-method dims) → every product under it, volume-weighted. Serves a
+    /// request whose card product can't be resolved — no BIN, or a BIN not yet in the map.
     fine_blend: HashMap<String, FineBlend>,
+    /// Fallback model key → every cluster under it, volume-weighted (see [`fallback_model_keys`]).
+    /// Serves a request whose payment method, type or bank doesn't match a stored cluster, while
+    /// still pricing it on its own product tier.
+    model_blend: HashMap<String, FineBlend>,
     /// Predictor back-off levels (most specific first): level-key → modal `ic_category`.
     predictor: Vec<HashMap<String, String>>,
     /// Manual per-connector blended-fee overrides (lowercase connector → flat cost). When present
@@ -199,6 +204,7 @@ impl MerchantModels {
             && self.fine.is_empty()
             && self.segmented.is_empty()
             && self.fine_blend.is_empty()
+            && self.model_blend.is_empty()
             && self.predictor.iter().all(|l| l.is_empty())
             && self.overrides.is_empty()
             && self.cluster_overrides.is_empty()
@@ -227,9 +233,10 @@ fn cache() -> &'static RwLock<Arc<Snapshot>> {
     CACHE.get_or_init(|| RwLock::new(Arc::new(HashMap::new())))
 }
 
-/// Global BIN → dominant-`card_product` map (canonical 6-digit BIN → interchange-rate tier), shared
-/// across all merchants — a card's product is universal. Refreshed alongside the per-merchant models
-/// so the decide-time key resolves the same `card_product` the fit stamped at ingest.
+/// Global BIN → dominant-`payment_method_product` map (canonical 6-digit BIN → interchange-rate
+/// tier), shared across all merchants — a card's product is universal. Refreshed alongside the
+/// per-merchant models so the decide-time key resolves the same `payment_method_product` the fit
+/// stamped at ingest.
 fn bin_cache() -> &'static RwLock<Arc<HashMap<String, String>>> {
     static BIN_CACHE: OnceLock<RwLock<Arc<HashMap<String, String>>>> = OnceLock::new();
     BIN_CACHE.get_or_init(|| RwLock::new(Arc::new(HashMap::new())))
@@ -242,9 +249,10 @@ fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
     REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Resolve a card's `card_product` tier from its BIN, canonicalised to the same 6-digit key the
-/// ingest side stored. `""` when the BIN is empty or unmapped — the fine lookup then only matches
-/// blended (`card_product = ""`) clusters and otherwise falls through to the coarse blend.
+/// Resolve a card's `payment_method_product` tier from its BIN, canonicalised to the same 6-digit
+/// key the ingest side stored. `""` when the BIN is empty or unmapped — the fine lookup then only
+/// matches blended (`payment_method_product = ""`) clusters and otherwise falls through to the
+/// coarse blend.
 fn resolve_bin_product(bin: &str) -> String {
     if bin.is_empty() {
         return String::new();
@@ -298,12 +306,66 @@ fn fine_key(
     )
 }
 
-/// The learned-model fine key: the display [`fine_key`] plus the fan-separating `card_product` tier.
-/// The learned per-category cost table keys on this (so 135 and 180 stay distinct), while the manual
-/// cluster overrides stay on the card_product-less display key (a merchant sets one fee for the whole
-/// displayed cluster, across its sub-products).
-fn fine_key_model(display_key: &str, card_product: &str) -> String {
-    format!("{}|{}", display_key, card_product.to_lowercase())
+/// The learned-model fine key: the display [`fine_key`] plus the payment-method dimensions and the
+/// fan-separating `payment_method_product` tier. The learned per-category cost table keys on this
+/// (so 135 and 180 stay distinct), while the manual cluster overrides stay on the display key (a
+/// merchant sets one fee for the whole displayed cluster, across its sub-products).
+fn fine_key_model(
+    display_key: &str,
+    payment_method: &str,
+    payment_method_type: &str,
+    bank: &str,
+    payment_method_product: &str,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        display_key,
+        payment_method.to_lowercase(),
+        payment_method_type.to_lowercase(),
+        bank.to_lowercase(),
+        payment_method_product.to_lowercase(),
+    )
+}
+
+/// The keys a request tries after its exact model key, most specific first, and that every cluster
+/// is blended under. First the bank blanked, then payment method, type and bank blanked. Both keep
+/// the `payment_method_product` tier, so a request still lands on its fan tier rather than the
+/// display-key blend.
+///
+/// Ingest knows no bank, and a connector without a mapping knows no payment method either, while
+/// decide time sends the request's real values, which may also be spelled differently (a legacy
+/// request names the card brand as its type). These keys are where the two meet.
+fn fallback_model_keys(
+    display_key: &str,
+    payment_method: &str,
+    payment_method_type: &str,
+    payment_method_product: &str,
+) -> Vec<String> {
+    let by_method = fine_key_model(
+        display_key,
+        payment_method,
+        payment_method_type,
+        "",
+        payment_method_product,
+    );
+    let blanked = fine_key_model(display_key, "", "", "", payment_method_product);
+    if by_method == blanked {
+        vec![blanked]
+    } else {
+        vec![by_method, blanked]
+    }
+}
+
+/// A model key's display key and its four trailing dims (payment method, type, bank, product).
+/// Split from the right so a `|` inside `ic_category` stays part of the display key.
+fn split_model_key(model_key: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    let mut parts = model_key.rsplitn(5, '|');
+    let product = parts.next()?;
+    let bank = parts.next()?;
+    let payment_method_type = parts.next()?;
+    let payment_method = parts.next()?;
+    let display = parts.next()?;
+    Some((display, payment_method, payment_method_type, bank, product))
 }
 
 /// The same display key with the `variant` field blanked — `adyen|visa||debit|ae|aed|…`.
@@ -388,6 +450,12 @@ pub struct InhouseMatch {
     pub ic_category: Option<String>,
 }
 
+/// The predictor band for a decide-time `amount` in major units. Stored bands bucket the minor-unit
+/// amount, so it is scaled first.
+fn decide_band(amount: f64, currency: &str) -> String {
+    amount_band(amount * minor_unit_scale(currency))
+}
+
 /// Look up an in-house cost at decide time. Tries the fine, category-predicted cluster first, then
 /// the coarse region blend; returns `None` when neither covers the key (caller falls back to
 /// seed/hypersense). `issuer` is the raw ISO country when known (for the fine path); `region` is the
@@ -405,6 +473,9 @@ pub fn lookup(
     channel: &str,
     wallet: &str,
     bin: &str,
+    payment_method: &str,
+    payment_method_type: &str,
+    bank: &str,
     amount: f64,
 ) -> Option<InhouseMatch> {
     let snapshot = cache().read().ok()?.clone();
@@ -413,16 +484,17 @@ pub fn lookup(
     // Resolve the card's product tier from its BIN (the fan-separating dimension) — the same value
     // the fit stamped at ingest. `""` when the BIN is unknown/unmapped, which limits the fine match
     // to blended clusters and otherwise degrades to the coarse blend.
-    let card_product = resolve_bin_product(bin);
+    let payment_method_product = resolve_bin_product(bin);
 
     // Resolve the fine cluster key once (needs a raw issuer + a predicted interchange category).
     // Reused for both the highest-precedence cluster-override check (display key) and the learned
-    // fine-model lookup (display key + card_product), so the two can never disagree on the cluster.
+    // fine-model lookup (display key + payment-method dims), so the two can never disagree on the
+    // cluster.
     let fine = if issuer.is_empty() {
         None
     } else {
         let variant = reconstruct_variant(network, program, funding, wallet);
-        let band = amount_band(amount);
+        let band = decide_band(amount, currency);
         predict_category(m, network, &variant, funding, issuer, &band, channel).map(|cat| {
             let key = fine_key(
                 connector, network, &variant, funding, issuer, currency, &cat,
@@ -468,16 +540,20 @@ pub fn lookup(
     // below — never onto the overrides above, which are already all-in contract rates.
     let addon = m.addons.get(&connector.to_lowercase());
 
-    // Both learned tables key on display-key + card_product. Build that key ONCE: `lookup` runs per
-    // candidate PSP on the decide path, so formatting it per table would allocate a String per PSP
-    // per decision for nothing.
+    // Both learned tables key on the model key: the display key plus the payment-method dims.
     if let Some((key, variant, cat)) = &fine {
-        let model_key = fine_key_model(key, &card_product);
-
+        let model_key = fine_key_model(
+            key,
+            payment_method,
+            payment_method_type,
+            bank,
+            &payment_method_product,
+        );
         // 3. Amount-aware tiers: a capped/tiered cluster is priced by the piece this AMOUNT falls
         //    in, not by one line across the whole range. Checked before the flat fine model because
-        //    it is the more specific answer for the same key (in practice the two are disjoint — the
-        //    segmenter only runs where the whole-cluster fit was not GOOD, and `fine` is GOOD-only).
+        //    it is the more specific answer for the same key (in practice the two are disjoint —
+        //    the segmenter only runs where the whole-cluster fit was not GOOD, and `fine` is
+        //    GOOD-only).
         if let Some(seg) = m.segmented.get(&model_key) {
             let cost = seg.for_amount(amount).with_addon(addon);
             return Some(InhouseMatch {
@@ -492,8 +568,8 @@ pub fn lookup(
             });
         }
 
-        // 4. Learned fine model: the specific fitted cluster (display key + card_product, so the
-        //    fan's 135/180 tiers resolve to their own rate), plus the invoice add-on.
+        // 4. Learned fine model: the specific fitted cluster (the model key carries the product
+        //    tier, so the fan's 135/180 tiers resolve to their own rate), plus the invoice add-on.
         if let Some(cost) = m.fine.get(&model_key) {
             let cost = cost.with_addon(addon);
             return Some(InhouseMatch {
@@ -506,6 +582,30 @@ pub fn lookup(
                 issuer: Some(issuer.to_uppercase()),
                 ic_category: Some(cat.clone()),
             });
+        }
+
+        // 4b. Payment-method dims don't match exactly: blend the clusters on the same product tier,
+        //     first those sharing the request's method and type, then all of them, each priced at
+        //     THIS amount.
+        for fallback in fallback_model_keys(
+            key,
+            payment_method,
+            payment_method_type,
+            &payment_method_product,
+        ) {
+            if let Some(blend) = m.model_blend.get(&fallback) {
+                let cost = blend.for_amount(amount).with_addon(addon);
+                return Some(InhouseMatch {
+                    effective_bps: cost.effective_cost_bps(amount),
+                    pct_bps: cost.pct_bps,
+                    fixed: cost.fixed,
+                    brand: network_key(network),
+                    currency: currency.to_uppercase(),
+                    variant: Some(variant.clone()),
+                    issuer: Some(issuer.to_uppercase()),
+                    ic_category: Some(cat.clone()),
+                });
+            }
         }
 
         // 5. Card product unresolved: price the display key by blending every product under it,
@@ -600,20 +700,24 @@ pub fn spawn(clickhouse: ClickHouseAnalyticsConfig) {
 /// `{merchant_filter}` / `{merchant_filter_sub}` are replaced with a `merchant_id = {merchant:String}`
 /// predicate for a single-merchant refresh (cheap, scans only that merchant — including the
 /// `max(report_date)` subquery), or with `""` for the periodic global rebuild.
+///
+/// Stored amounts are minor units, and every amount is divided by `{minor_unit_scale}` here so the
+/// served models stay in major units, the unit of the decide-time amount.
 const COST_SQL: &str = r#"
 SELECT
-    merchant_id, connector, card_network, variant, funding, issuer_country, currency, ic_category,
-    card_product,
-    sum(pct_bps * gross_sum) AS pct_num,
-    sum(fixed * gross_sum)   AS fixed_num,
-    sum(gross_sum)           AS w
-FROM __DB__.cost_fee_model FINAL
-WHERE verdict = 'GOOD' AND gross_sum > 0{merchant_filter}
+    merchant_id, connector, card_network, variant, funding, issuer_country, currency,
+    interchange_category, payment_method, payment_method_type, bank, payment_method_product,
+    sum(percentage_fee_bps * gross_amount_sum / {minor_unit_scale}) AS pct_num,
+    sum(fixed_fee_amount / {minor_unit_scale} * gross_amount_sum / {minor_unit_scale}) AS fixed_num,
+    sum(gross_amount_sum / {minor_unit_scale}) AS w
+FROM __DB__.cost_model FINAL
+WHERE model_type = 'FEE_MODEL' AND verdict = 'GOOD' AND gross_amount_sum > 0{merchant_filter}
   AND (merchant_id, connector, account, report_date) IN (
       SELECT merchant_id, connector, account, max(report_date)
-      FROM __DB__.cost_fee_model{merchant_filter_sub} GROUP BY merchant_id, connector, account)
-GROUP BY merchant_id, connector, card_network, variant, funding, issuer_country, currency, ic_category,
-    card_product
+      FROM __DB__.cost_model WHERE model_type = 'FEE_MODEL'{merchant_filter_sub}
+      GROUP BY merchant_id, connector, account)
+GROUP BY merchant_id, connector, card_network, variant, funding, issuer_country, currency,
+    interchange_category, payment_method, payment_method_type, bank, payment_method_product
 FORMAT TSV
 "#;
 
@@ -624,53 +728,69 @@ FORMAT TSV
 /// averaged the way flat rates are; the ladder carrying the most settled volume is the one the
 /// cluster's money actually rode on. (Same rule the dashboard applies — see `blended::SEGMENTS_SQL`.)
 ///
-/// `{merchant_filter}` / `{merchant_filter_sub}` mirror `COST_SQL`: a predicate for a single-merchant
-/// refresh, or `""` for the periodic global rebuild.
+/// The latest snapshot is chosen from `FEE_MODEL` rows, the same snapshot `COST_SQL` serves, so a
+/// refit that recovers no tiers retires the older ladder instead of leaving it served.
+///
+/// `{merchant_filter}` / `{merchant_filter_sub}` mirror `COST_SQL`: a predicate for a
+/// single-merchant refresh, or `""` for the periodic global rebuild. Amounts come back in major
+/// units like `COST_SQL`.
 const SEGMENT_SQL: &str = r#"
 WITH latest AS (
     SELECT merchant_id, connector, account, card_network, variant, funding, issuer_country, currency,
-           ic_category, card_product, seg_idx, lo, hi, pct_bps, fixed, gross_sum, verdict
-    FROM __DB__.cost_fee_model_segment FINAL
-    WHERE gross_sum > 0{merchant_filter}
+           interchange_category, payment_method, payment_method_type, bank, payment_method_product,
+           segment_index,
+           amount_lower_bound / {minor_unit_scale} AS lower_bound,
+           amount_upper_bound / {minor_unit_scale} AS upper_bound,
+           percentage_fee_bps,
+           fixed_fee_amount / {minor_unit_scale} AS fixed_fee,
+           gross_amount_sum / {minor_unit_scale} AS gross_amount,
+           verdict
+    FROM __DB__.cost_model FINAL
+    WHERE model_type = 'FEE_SEGMENT' AND gross_amount_sum > 0{merchant_filter}
       AND (merchant_id, connector, account, report_date) IN (
           SELECT merchant_id, connector, account, max(report_date)
-          FROM __DB__.cost_fee_model_segment{merchant_filter_sub}
+          FROM __DB__.cost_model WHERE model_type = 'FEE_MODEL'{merchant_filter_sub}
           GROUP BY merchant_id, connector, account)
 ),
 ranked AS (
-    SELECT *, sum(gross_sum) OVER (
+    SELECT *, sum(gross_amount) OVER (
         PARTITION BY merchant_id, connector, card_network, variant, funding, issuer_country,
-                     currency, ic_category, card_product, account) AS ladder_vol
+                     currency, interchange_category, payment_method, payment_method_type, bank,
+                     payment_method_product, account) AS ladder_vol
     FROM latest
 ),
 topped AS (
     SELECT *, max(ladder_vol) OVER (
         PARTITION BY merchant_id, connector, card_network, variant, funding, issuer_country,
-                     currency, ic_category, card_product) AS top_vol
+                     currency, interchange_category, payment_method, payment_method_type, bank,
+                     payment_method_product) AS top_vol
     FROM ranked
 )
 SELECT merchant_id, connector, card_network, variant, funding, issuer_country, currency,
-       ic_category, card_product, seg_idx, lo, hi, pct_bps, fixed, gross_sum, verdict
+       interchange_category, payment_method, payment_method_type, bank, payment_method_product,
+       segment_index, lower_bound, upper_bound, percentage_fee_bps, fixed_fee, gross_amount, verdict
 FROM topped
 WHERE ladder_vol = top_vol
 ORDER BY merchant_id, connector, card_network, variant, funding, issuer_country, currency,
-         ic_category, card_product, seg_idx
+         interchange_category, payment_method, payment_method_type, bank, payment_method_product,
+         segment_index
 FORMAT TSV
 "#;
 
 /// Per-(merchant, network, variant, funding, issuer, band, channel) category counts, for the
 /// predictor. `channel` (pos/ecom) is the strongest disambiguator between in-person and online
-/// interchange categories. `band` is a stored column of the rollup (stamped at ingestion by the same
-/// `amount_band` thresholds this file uses at decide time); the €5 floor was applied at aggregation.
+/// interchange categories. `amount_band` is a stored column of the rollup (stamped at ingestion by
+/// the same `amount_band` thresholds this file uses at decide time, over the minor-unit amount).
 /// `{merchant_filter}` is a `WHERE merchant_id = {merchant:String}` for a single-merchant refresh,
 /// or `""` for the global rebuild.
 const PREDICTOR_SQL: &str = r#"
 SELECT
-    merchant_id, card_network, variant, funding, issuer_country, band, channel, ic_category,
-    sum(n) AS c
+    merchant_id, card_network, variant, funding, issuer_country, amount_band, channel,
+    interchange_category, sum(transaction_count) AS c
 FROM __DB__.cost_daily_stats FINAL
 {merchant_filter}
-GROUP BY merchant_id, card_network, variant, funding, issuer_country, band, channel, ic_category
+GROUP BY merchant_id, card_network, variant, funding, issuer_country, amount_band, channel,
+    interchange_category
 FORMAT TSV
 "#;
 
@@ -712,9 +832,10 @@ async fn refresh_inner(
 ) -> Result<usize, String> {
     let _serialized = refresh_lock().lock().await;
 
-    // Refresh the GLOBAL BIN → dominant-card_product map (shared across all merchants — a card's
-    // product is universal). A single small read, done on every refresh so decide-time resolution
-    // tracks BINs as new reports land. Empty on failure ⇒ card_product resolves to "" ⇒ coarse blend.
+    // Refresh the GLOBAL BIN → dominant-payment_method_product map (shared across all merchants — a
+    // card's product is universal). A single small read, done on every refresh so decide-time
+    // resolution tracks BINs as new reports land. Empty on failure ⇒ the product resolves to "" ⇒
+    // coarse blend.
     let bin_map = super::sink::load_bin_product(cfg).await;
     if let Ok(mut guard) = bin_cache().write() {
         *guard = bin_map;
@@ -727,14 +848,14 @@ async fn refresh_inner(
                 .replace("{merchant_filter}", " AND merchant_id = {merchant:String}")
                 .replace(
                     "{merchant_filter_sub}",
-                    " WHERE merchant_id = {merchant:String}",
+                    " AND merchant_id = {merchant:String}",
                 ),
             PREDICTOR_SQL.replace("{merchant_filter}", "WHERE merchant_id = {merchant:String}"),
             SEGMENT_SQL
                 .replace("{merchant_filter}", " AND merchant_id = {merchant:String}")
                 .replace(
                     "{merchant_filter_sub}",
-                    " WHERE merchant_id = {merchant:String}",
+                    " AND merchant_id = {merchant:String}",
                 ),
         ),
         None => (
@@ -767,19 +888,22 @@ async fn refresh_inner(
     let mut fine_acc: HashMap<String, HashMap<String, (f64, f64, f64)>> = HashMap::new();
     for line in cost_rows.lines() {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 12 {
+        if f.len() < 15 {
             continue;
         }
-        let (merchant, connector, network, variant, funding, issuer, currency, ic, card_product) =
-            (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]);
-        let pct_num: f64 = f[9].trim().parse().unwrap_or(0.0);
-        let fix_num: f64 = f[10].trim().parse().unwrap_or(0.0);
-        let w: f64 = f[11].trim().parse().unwrap_or(0.0);
+        let (merchant, connector, network, variant, funding, issuer, currency, ic) =
+            (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        let (payment_method, payment_method_type, bank, payment_method_product) =
+            (f[8], f[9], f[10], f[11]);
+        let pct_num: f64 = f[12].trim().parse().unwrap_or(0.0);
+        let fix_num: f64 = f[13].trim().parse().unwrap_or(0.0);
+        let w: f64 = f[14].trim().parse().unwrap_or(0.0);
         if w <= 0.0 {
             continue;
         }
-        // Coarse blend deliberately drops card_product (and variant/issuer): it is the fallback that
-        // averages a connector's whole region, so the fan's tiers merge back into one number here.
+        // Coarse blend deliberately drops the product tier (and variant/issuer): it is the fallback
+        // that averages a connector's whole region, so the fan's tiers merge back into one number
+        // here.
         let region = issuer_region(issuer);
         let ck = coarse_key(connector, network, funding, currency, &region);
         accumulate(
@@ -789,10 +913,13 @@ async fn refresh_inner(
             fix_num,
             w,
         );
-        // Fine table keeps the tiers distinct — display key + card_product.
+        // Fine table keeps the tiers distinct — the full model key.
         let fk = fine_key_model(
             &fine_key(connector, network, variant, funding, issuer, currency, ic),
-            card_product,
+            payment_method,
+            payment_method_type,
+            bank,
+            payment_method_product,
         );
         accumulate(
             fine_acc.entry(merchant.to_string()).or_default(),
@@ -827,58 +954,9 @@ async fn refresh_inner(
         snap.entry(merchant).or_default().segmented = ladders;
     }
 
-    // 1c. Per-display-key blend across card products, for requests whose product can't be resolved
-    //     (no BIN, or an unmapped one). Members come from BOTH tables and they are disjoint by
-    //     construction: `fine` holds only GOOD clusters, and the segmenter only runs on non-GOOD
-    //     ones, so no cluster is counted twice.
+    // 1c. The volume-weighted blends for requests that can't match a model key exactly.
     for (merchant, models) in snap.iter_mut() {
-        let mut members: HashMap<String, Vec<(f64, MemberCost)>> = HashMap::new();
-        // Every member is indexed under BOTH its display key and the variant-blanked one, so the
-        // variant-agnostic rung is a plain lookup rather than a scan. The blanked bucket therefore
-        // spans a cluster's card programs, weighted by the volume actually seen in each.
-        // Scoped so the closure's mutable borrow of `members` ends before it is consumed below.
-        {
-            let mut push = |display: &str, w: f64, cost: MemberCost| {
-                if w <= 0.0 {
-                    return;
-                }
-                if let Some(k) = without_variant(display) {
-                    members.entry(k).or_default().push((w, cost.clone()));
-                }
-                members
-                    .entry(display.to_string())
-                    .or_default()
-                    .push((w, cost));
-            };
-            if let Some(weights) = fine_weight.get(merchant) {
-                for (model_key, cost) in &models.fine {
-                    let Some((display, _)) = model_key.rsplit_once('|') else {
-                        continue;
-                    };
-                    let w = weights.get(model_key).copied().unwrap_or(0.0);
-                    push(display, w, MemberCost::Flat(*cost));
-                }
-            }
-            for (model_key, ladder) in &models.segmented {
-                let Some((display, _)) = model_key.rsplit_once('|') else {
-                    continue;
-                };
-                push(display, ladder.weight, MemberCost::Tiered(ladder.clone()));
-            }
-        }
-        models.fine_blend = members
-            .into_iter()
-            .map(|(k, members)| {
-                let total_weight = members.iter().map(|(w, _)| w).sum();
-                (
-                    k,
-                    FineBlend {
-                        members,
-                        total_weight,
-                    },
-                )
-            })
-            .collect();
+        build_blends(models, fine_weight.get(merchant));
     }
 
     // 2. Predictor tables: accumulate category counts per back-off level, keep the modal category
@@ -1091,6 +1169,74 @@ async fn load_overlays_into(snap: &mut Snapshot, merchant_id: &str) {
     }
 }
 
+/// Build the blends for requests that can't match a model key exactly, from `fine` and `segmented`.
+/// Members come from BOTH tables and they are disjoint by construction: `fine` holds only GOOD
+/// clusters, and the segmenter only runs on non-GOOD ones, so no cluster is counted twice.
+///
+/// - `fine_blend`, per display key, across card products, for a request whose product can't be
+///   resolved (no BIN, or an unmapped one). Every member is also indexed under the variant-blanked
+///   display key, so the variant-agnostic rung is a plain lookup rather than a scan, and that
+///   bucket spans a cluster's card programs weighted by the volume actually seen in each.
+/// - `model_blend`, per fallback model key (see [`fallback_model_keys`]), across payment methods,
+///   types and banks, for a request whose payment-method dims don't match a stored cluster while
+///   its product tier still does.
+///
+/// `weights` is the settled volume behind each `fine` key, before `finalize` divided it away.
+fn build_blends(models: &mut MerchantModels, weights: Option<&HashMap<String, f64>>) {
+    let mut by_display: HashMap<String, Vec<(f64, MemberCost)>> = HashMap::new();
+    let mut by_model: HashMap<String, Vec<(f64, MemberCost)>> = HashMap::new();
+    // Scoped so the closure's mutable borrows end before the maps are consumed below.
+    {
+        let mut push = |model_key: &str, w: f64, cost: MemberCost| {
+            let Some((display, payment_method, payment_method_type, _, product)) =
+                split_model_key(model_key)
+            else {
+                return;
+            };
+            if w <= 0.0 {
+                return;
+            }
+            for key in fallback_model_keys(display, payment_method, payment_method_type, product) {
+                by_model.entry(key).or_default().push((w, cost.clone()));
+            }
+            if let Some(k) = without_variant(display) {
+                by_display.entry(k).or_default().push((w, cost.clone()));
+            }
+            by_display
+                .entry(display.to_string())
+                .or_default()
+                .push((w, cost));
+        };
+        if let Some(weights) = weights {
+            for (model_key, cost) in &models.fine {
+                let w = weights.get(model_key).copied().unwrap_or(0.0);
+                push(model_key, w, MemberCost::Flat(*cost));
+            }
+        }
+        for (model_key, ladder) in &models.segmented {
+            push(model_key, ladder.weight, MemberCost::Tiered(ladder.clone()));
+        }
+    }
+    models.fine_blend = into_blends(by_display);
+    models.model_blend = into_blends(by_model);
+}
+
+fn into_blends(members: HashMap<String, Vec<(f64, MemberCost)>>) -> HashMap<String, FineBlend> {
+    members
+        .into_iter()
+        .map(|(k, members)| {
+            let total_weight = members.iter().map(|(w, _)| w).sum();
+            (
+                k,
+                FineBlend {
+                    members,
+                    total_weight,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Build each merchant's amount-tier ladders from [`SEGMENT_SQL`]'s TSV.
 ///
 /// Pure over its input so the whole decode path — including the Nullable and verdict handling — is
@@ -1104,26 +1250,31 @@ fn segments_from_tsv(rows: &str) -> HashMap<String, HashMap<String, SegmentedCos
 
     for line in rows.lines() {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 16 {
+        if f.len() < 19 {
             continue;
         }
-        let (merchant, connector, network, variant, funding, issuer, currency, ic, card_product) =
-            (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]);
-        let (Ok(lo), Ok(hi)) = (f[10].trim().parse::<f64>(), f[11].trim().parse::<f64>()) else {
+        let (merchant, connector, network, variant, funding, issuer, currency, ic) =
+            (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        let (payment_method, payment_method_type, bank, payment_method_product) =
+            (f[8], f[9], f[10], f[11]);
+        let (Ok(lo), Ok(hi)) = (f[13].trim().parse::<f64>(), f[14].trim().parse::<f64>()) else {
             continue;
         };
         // `pct_bps`/`fixed` are Nullable — an unfittable piece (no amount spread) arrives as `\N`.
         // Such a piece can never price anything, so it is dropped from the ladder entirely; the
         // neighbouring tier then covers its amounts through the clamp in `for_amount`.
-        let (Ok(pct_bps), Ok(fixed)) = (f[12].trim().parse::<f64>(), f[13].trim().parse::<f64>())
+        let (Ok(pct_bps), Ok(fixed)) = (f[15].trim().parse::<f64>(), f[16].trim().parse::<f64>())
         else {
             continue;
         };
-        let gross: f64 = f[14].trim().parse().unwrap_or(0.0);
-        let good = f[15].trim().eq_ignore_ascii_case("GOOD");
+        let gross: f64 = f[17].trim().parse().unwrap_or(0.0);
+        let good = f[18].trim().eq_ignore_ascii_case("GOOD");
         let key = fine_key_model(
             &fine_key(connector, network, variant, funding, issuer, currency, ic),
-            card_product,
+            payment_method,
+            payment_method_type,
+            bank,
+            payment_method_product,
         );
         acc.entry(merchant.to_string())
             .or_default()
@@ -1163,8 +1314,9 @@ fn segments_from_tsv(rows: &str) -> HashMap<String, HashMap<String, SegmentedCos
             let Some(&blend) = blends.get(&key) else {
                 continue;
             };
-            // SQL already orders by seg_idx; sorting makes the invariant `for_amount` relies on
-            // (ascending, contiguous) local to this function rather than a property of the query.
+            // SQL already orders by segment_index; sorting makes the invariant `for_amount` relies
+            // on (ascending, contiguous) local to this function rather than a property of the
+            // query.
             segments.sort_by(|a, b| a.lo.total_cmp(&b.lo));
             let weight = blends_w.get(&key).copied().unwrap_or(0.0);
             entry.insert(
@@ -1213,7 +1365,7 @@ async fn query(
     sql: &str,
     merchant: Option<&str>,
 ) -> Result<String, String> {
-    let sql = sql.replace("__DB__", &cfg.database);
+    let sql = with_minor_unit_scale(sql).replace("__DB__", &cfg.database);
     let mut req = super::ch_http::post(client(), &cfg.url).body(sql);
     // Bound as `param_merchant` for the `{merchant:String}` placeholder in a single-merchant refresh.
     if let Some(m) = merchant {
@@ -1341,10 +1493,10 @@ mod tests {
     #[test]
     fn real_clickhouse_segment_rows_decode_and_price() {
         let tsv = "\
-merchant_a10515216087\tadyen\tmada\tmadadebit\tdebit\tSA\tSAR\tmada Domestic Debit\t50\t0\t19.952623149688797\t7943.282347242814\t120.00676737830256\t0.41410296285395265\t741432.7033999999\tGOOD\n\
-merchant_a10515216087\tadyen\tmada\tmadadebit\tdebit\tSA\tSAR\tmada Domestic Debit\t50\t1\t7943.282347242814\t31622.776601683792\t69.34584552758952\t41.326093066911476\t2186293.9519\tGOOD\n\
-merchant_a10515216087\tadyen\tmc\tmcdebit\tdebit\tAE\tAED\tMastercard UAE Consumer Debit\t100\t0\t19.952623149688797\t5011.872336272725\t170.0619336742149\t0.41785428151799975\t514795.7669\tGOOD\n\
-merchant_a10515216087\tadyen\tmc\tmcdebit\tdebit\tAE\tAED\tMastercard UAE Consumer Debit\t100\t1\t5011.872336272725\t25118.864315095823\t69.70785186034963\t50.715018957304224\t1558739.5159999996\tGOOD\n";
+merchant_a10515216087\tadyen\tmada\tmadadebit\tdebit\tSA\tSAR\tmada Domestic Debit\t\t\t\t50\t0\t19.952623149688797\t7943.282347242814\t120.00676737830256\t0.41410296285395265\t741432.7033999999\tGOOD\n\
+merchant_a10515216087\tadyen\tmada\tmadadebit\tdebit\tSA\tSAR\tmada Domestic Debit\t\t\t\t50\t1\t7943.282347242814\t31622.776601683792\t69.34584552758952\t41.326093066911476\t2186293.9519\tGOOD\n\
+merchant_a10515216087\tadyen\tmc\tmcdebit\tdebit\tAE\tAED\tMastercard UAE Consumer Debit\t\t\t\t100\t0\t19.952623149688797\t5011.872336272725\t170.0619336742149\t0.41785428151799975\t514795.7669\tGOOD\n\
+merchant_a10515216087\tadyen\tmc\tmcdebit\tdebit\tAE\tAED\tMastercard UAE Consumer Debit\t\t\t\t100\t1\t5011.872336272725\t25118.864315095823\t69.70785186034963\t50.715018957304224\t1558739.5159999996\tGOOD\n";
 
         let out = segments_from_tsv(tsv);
         let m = out.get("merchant_a10515216087").expect("merchant present");
@@ -1361,6 +1513,9 @@ merchant_a10515216087\tadyen\tmc\tmcdebit\tdebit\tAE\tAED\tMastercard UAE Consum
                     "SAR",
                     "mada Domestic Debit",
                 ),
+                "",
+                "",
+                "",
                 "50",
             ))
             .expect("mada ladder keyed exactly as lookup builds it");
@@ -1385,8 +1540,8 @@ merchant_a10515216087\tadyen\tmc\tmcdebit\tdebit\tAE\tAED\tMastercard UAE Consum
     #[test]
     fn null_rate_pieces_are_dropped_not_read_as_zero() {
         let tsv = "\
-m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t0\t20\t5000\t\\N\t\\N\t900\tTHIN\n\
-m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t1\t5000\t25000\t70.0\t50.0\t1000\tGOOD\n";
+m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t\t\t\t100\t0\t20\t5000\t\\N\t\\N\t900\tTHIN\n\
+m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t\t\t\t100\t1\t5000\t25000\t70.0\t50.0\t1000\tGOOD\n";
         let out = segments_from_tsv(tsv);
         let ladder = out
             .get("m1")
@@ -1401,7 +1556,7 @@ m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t1\t500
     #[test]
     fn a_ladder_with_no_good_piece_is_not_served() {
         let tsv = "\
-m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t0\t20\t5000\t170.0\t0.4\t900\tTHIN\n";
+m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t\t\t\t100\t0\t20\t5000\t170.0\t0.4\t900\tTHIN\n";
         assert!(segments_from_tsv(tsv)
             .get("m1")
             .is_none_or(|m| m.is_empty()));
@@ -1411,7 +1566,7 @@ m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t0\t20\
     /// BOTH at the actual amount and then weighting — not by averaging the tiered product's headline,
     /// which would smuggle the flat-rate error back in.
     #[test]
-    fn unresolved_card_product_blends_members_at_the_request_amount() {
+    fn unresolved_payment_method_product_blends_members_at_the_request_amount() {
         let blend = FineBlend {
             members: vec![
                 // 1M of a plain 200 bps product.
@@ -1434,9 +1589,9 @@ m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t0\t20\
         assert!((blend.for_amount(20_000.0).pct_bps - 134.85).abs() < 0.01);
     }
 
-    /// The reported case: a 6,046 AED Visa debit with `cardIsin: null`. The stored cluster sits under
-    /// `card_product = "100"`, so the exact key misses; the blend must still price it from the tier
-    /// the amount lands in rather than abstaining to the seed table.
+    /// The reported case: a 6,046 AED Visa debit with `cardIsin: null`. The stored cluster sits
+    /// under `payment_method_product = "100"`, so the exact key misses; the blend must still price
+    /// it from the tier the amount lands in rather than abstaining to the seed table.
     #[test]
     fn missing_bin_still_prices_a_capped_cluster() {
         let blend = FineBlend {
@@ -1551,7 +1706,7 @@ m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t0\t20\
     }
 
     #[test]
-    fn fine_model_key_extends_the_display_override_key_with_card_product() {
+    fn fine_model_key_extends_the_display_override_key_with_the_product_tier() {
         let display = fine_key(
             "adyen",
             "mc",
@@ -1561,15 +1716,119 @@ m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t0\t20\
             "EUR",
             "Intra EEA Enhanced Electronic",
         );
-        let k135 = fine_key_model(&display, "135");
-        let k180 = fine_key_model(&display, "180");
+        let k135 = fine_key_model(&display, "", "", "", "135");
+        let k180 = fine_key_model(&display, "", "", "", "180");
         // The fan's two tiers get distinct learned keys, but both extend the one display key a
         // cluster override is set on — so an override still covers the whole displayed cluster.
         assert_ne!(k135, k180);
         assert!(k135.starts_with(&display));
         assert!(k180.starts_with(&display));
-        // An unresolved BIN (card_product "") yields the blended-cluster key, not a fan tier.
-        assert_eq!(fine_key_model(&display, ""), format!("{display}|"));
+        // An unresolved BIN (no product) yields the blended-cluster key, not a fan tier.
+        assert_eq!(
+            fine_key_model(&display, "", "", "", ""),
+            format!("{display}||||")
+        );
+        assert_eq!(
+            split_model_key(&k135).map(|parts| parts.0),
+            Some(display.as_str())
+        );
+    }
+
+    /// Ingest knows no bank, and decide time may spell the method differently or send none. The
+    /// fallbacks drop the bank first, then every payment-method dim, and both keep the product tier
+    /// so a fan still resolves to its own rate.
+    #[test]
+    fn fallback_keys_blank_the_bank_then_every_payment_method_dim() {
+        let display = fine_key("adyen", "visa", "visadebit", "debit", "AE", "AED", "cat");
+        assert_eq!(
+            fallback_model_keys(&display, "CARD", "DEBIT", "100"),
+            vec![
+                fine_key_model(&display, "card", "debit", "", "100"),
+                fine_key_model(&display, "", "", "", "100"),
+            ]
+        );
+        // Nothing to blank means a single candidate, not the same key twice.
+        assert_eq!(
+            fallback_model_keys(&display, "", "", "100"),
+            vec![fine_key_model(&display, "", "", "", "100")]
+        );
+    }
+
+    /// The dims are found from the right, so a `|` inside `ic_category` survives.
+    #[test]
+    fn split_model_key_keeps_separators_inside_the_category() {
+        let display = fine_key(
+            "adyen",
+            "visa",
+            "visadebit",
+            "debit",
+            "AE",
+            "AED",
+            "odd|cat",
+        );
+        let key = fine_key_model(&display, "card", "debit", "bank", "100");
+        assert_eq!(
+            split_model_key(&key),
+            Some((display.as_str(), "card", "debit", "bank", "100"))
+        );
+        assert!(split_model_key("too|few").is_none());
+    }
+
+    /// Clusters split by payment method are blended back per product tier, so a request whose
+    /// method doesn't match (a legacy request names the card brand as its type) still prices on
+    /// its own tier rather than the display-key blend across tiers.
+    #[test]
+    fn model_blend_pools_payment_methods_within_a_product_tier() {
+        let display = fine_key("adyen", "visa", "visadebit", "debit", "FR", "EUR", "cat");
+        let card_135 = fine_key_model(&display, "card", "debit", "", "135");
+        let wallet_135 = fine_key_model(&display, "wallet", "apple_pay", "", "135");
+        let card_180 = fine_key_model(&display, "card", "debit", "", "180");
+        let flat = |pct_bps: f64, fixed: f64| ServingCost { pct_bps, fixed };
+        let mut models = MerchantModels::default();
+        models.fine.insert(card_135.clone(), flat(100.0, 0.10));
+        models.fine.insert(wallet_135.clone(), flat(140.0, 0.30));
+        models.fine.insert(card_180.clone(), flat(180.0, 0.20));
+        let weights = HashMap::from([
+            (card_135.clone(), 10.0),
+            (wallet_135.clone(), 30.0),
+            (card_180.clone(), 5.0),
+        ]);
+        build_blends(&mut models, Some(&weights));
+
+        let tier_135 = &models.model_blend[&fine_key_model(&display, "", "", "", "135")];
+        assert_eq!(
+            tier_135.members.len(),
+            2,
+            "card and wallet share the 135 tier"
+        );
+        let cost = tier_135.for_amount(100.0);
+        assert!(
+            (cost.pct_bps - 130.0).abs() < 1e-9,
+            "(100·10 + 140·30) / 40"
+        );
+        assert!((cost.fixed - 0.25).abs() < 1e-9);
+        assert_eq!(
+            models.model_blend[&card_135].members.len(),
+            1,
+            "the method key holds only its own method"
+        );
+        assert_eq!(
+            models.model_blend[&fine_key_model(&display, "", "", "", "180")]
+                .members
+                .len(),
+            1
+        );
+        assert_eq!(
+            models.fine_blend[&display].members.len(),
+            3,
+            "the display-key blend still spans every tier"
+        );
+
+        // A legacy request (`card` / `visa`) misses its method key and lands on the tier blend
+        let landed = fallback_model_keys(&display, "card", "visa", "135")
+            .into_iter()
+            .find(|k| models.model_blend.contains_key(k));
+        assert_eq!(landed, Some(fine_key_model(&display, "", "", "", "135")));
     }
 
     #[test]
@@ -1609,6 +1868,14 @@ m1\tadyen\tvisa\tvisadebit\tdebit\tAE\tAED\tVisa UAE Consumer Debit\t100\t0\t20\
         // No add-on is the identity.
         assert_eq!(learned.with_addon(None).pct_bps, learned.pct_bps);
         assert_eq!(learned.with_addon(None).fixed, learned.fixed);
+    }
+
+    #[test]
+    fn decide_band_buckets_the_minor_unit_amount() {
+        assert_eq!(decide_band(100.0, "EUR"), "40", "100 EUR is 10000 cents");
+        assert_eq!(decide_band(100.0, "eur"), "40");
+        assert_eq!(decide_band(100.0, "JPY"), "20", "yen has no minor unit");
+        assert_eq!(decide_band(10.0, "KWD"), "40", "10 KWD is 10000 fils");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::types::card::txn_card_info::TxnCardInfo;
+use crate::types::payment_instrument::PaymentMethod;
 use crate::types::txn_details::types::TxnDetail;
 
 /// Merchant category code sent on every cost lookup. Fixed in code for now.
@@ -12,8 +13,13 @@ pub struct ClusterKey {
     pub amount: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transaction_currency: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payment_method_type: Option<String>,
+    /// The card's funding (`credit`, `debit`, `prepaid`), lowercased. Hypersense receives it as
+    /// `payment_method_type`.
+    #[serde(
+        rename = "payment_method_type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub card_funding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,6 +41,14 @@ pub struct ClusterKey {
     pub channel: Option<String>,
     #[serde(skip)]
     pub wallet: Option<String>,
+    /// The instrument's payment method and method type (`card` and `credit`, `wallet` and
+    /// `apple_pay`), lowercased. In-house fine-model key dims, matched against the cost tables'
+    /// `payment_method` and `payment_method_type`. Not sent to Hypersense, whose
+    /// `payment_method_type` is [`Self::card_funding`].
+    #[serde(skip)]
+    pub payment_method: Option<String>,
+    #[serde(skip)]
+    pub payment_method_type: Option<String>,
     pub psp_array: Vec<String>,
 }
 
@@ -42,7 +56,7 @@ pub fn derive_cluster_key(txn_detail: &TxnDetail, txn_card_info: &TxnCardInfo) -
     ClusterKey {
         amount: txn_detail.netAmount.as_ref().map(|m| m.to_double()),
         transaction_currency: Some(format!("{:?}", txn_detail.currency)),
-        payment_method_type: txn_card_info
+        card_funding: txn_card_info
             .card_type
             .as_ref()
             .map(|ct| format!("{:?}", ct).to_lowercase()),
@@ -89,6 +103,10 @@ pub fn derive_cluster_key(txn_detail: &TxnDetail, txn_card_info: &TxnCardInfo) -
             .and_then(|s| non_empty(s))
             .map(|s| s.trim().to_lowercase()),
         wallet: wallet_from_payment_method(&txn_card_info.instrument.method_type_code()),
+        payment_method: (!txn_card_info.instrument.is(PaymentMethod::Unknown))
+            .then(|| txn_card_info.instrument.method_code().to_lowercase()),
+        payment_method_type: non_empty(&txn_card_info.instrument.method_type_code())
+            .map(|s| s.to_lowercase()),
         // Cross-border = card issued outside the merchant's home region (here: anything that
         // normalizes to "intl"). Derived for completeness; pricing matches on the region.
         cross_border_flag: txn_card_info
@@ -106,7 +124,7 @@ pub fn derive_cluster_key(txn_detail: &TxnDetail, txn_card_info: &TxnCardInfo) -
 /// consumer interchange is capped, so those issuers share the cheap "eu" bucket; the US
 /// merchant's own region is "us"; everything else is cross-border "intl".
 ///
-/// `pub(crate)` so the in-house cost serving cache buckets `cost_fee_model`'s raw issuer
+/// `pub(crate)` so the in-house cost serving cache buckets `cost_model`'s raw issuer
 /// countries the *same* way decide-time does — otherwise the lookup key wouldn't match.
 pub(crate) fn issuer_region(raw: &str) -> String {
     const EU: &[&str] = &[
@@ -140,5 +158,28 @@ fn non_empty(s: &str) -> Option<String> {
         None
     } else {
         Some(s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hypersense_receives_the_funding_as_payment_method_type() {
+        let key = ClusterKey {
+            card_funding: Some("debit".to_string()),
+            payment_method: Some("wallet".to_string()),
+            payment_method_type: Some("apple_pay".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&key).expect("serializes");
+        assert_eq!(json["payment_method_type"], "debit");
+        assert!(json.get("card_funding").is_none());
+        assert!(json.get("payment_method").is_none());
+
+        let back: ClusterKey = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back.card_funding.as_deref(), Some("debit"));
+        assert_eq!(back.payment_method_type, None);
     }
 }

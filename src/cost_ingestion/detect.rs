@@ -1,10 +1,11 @@
 //! Fee-regime-change detection: surface clusters whose fitted price moved between snapshots.
 //!
 //! Because we refit on every ingestion, a connector changing its pricing (e.g. Adyen 2.40% + €0.22
-//! → 2.50% + €0.25) shows up as a step in a cluster's `pct_bps`/`fixed` from one `cost_fee_model`
-//! snapshot to the next. This diffs each cluster's two most recent fits and reports the material
-//! moves — a price-change timeline for the dashboard. The two-part model means we can say *which*
-//! part moved: the percentage (`pct_bps`) or the flat fee (`fixed`). See §10.
+//! → 2.50% + €0.25) shows up as a step in a cluster's percentage and fixed fee from one
+//! `cost_model` snapshot to the next. This diffs each cluster's two most recent fits and reports
+//! the material moves — a price-change timeline for the dashboard. The two-part model means we can
+//! say *which* part moved: the percentage (`percentage_fee_bps`) or the flat fee
+//! (`fixed_fee_amount`). See §10.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -14,12 +15,13 @@ use serde::Serialize;
 
 use crate::config::ClickHouseAnalyticsConfig;
 
-use super::types::IngestError;
+use super::types::{with_minor_unit_scale, IngestError};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Report a change only if the percentage moved more than this (basis points).
 const TOL_BPS: f64 = 3.0;
-/// …or the flat per-transaction fee moved more than this (settlement-currency units).
+/// …or the flat per-transaction fee moved more than this (settlement-currency major units, the
+/// query converts the stored minor units back).
 const TOL_FIXED: f64 = 0.01;
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,28 +45,34 @@ pub struct PriceChange {
 const CHANGES_SQL: &str = r#"
 WITH ranked AS (
     SELECT
-        connector, account, card_network, variant, funding, issuer_country, currency, ic_category,
-        report_date, pct_bps, fixed, verdict,
+        connector, account, card_network, variant, funding, issuer_country, currency,
+        interchange_category, payment_method, payment_method_type, bank, payment_method_product,
+        report_date, percentage_fee_bps, fixed_fee_amount / {minor_unit_scale} AS fixed_fee,
+        verdict,
         row_number() OVER (
-            PARTITION BY connector, account, card_network, variant, funding, issuer_country, currency, ic_category
+            PARTITION BY connector, account, card_network, variant, funding, issuer_country,
+                currency, interchange_category, payment_method, payment_method_type, bank,
+                payment_method_product
             ORDER BY report_date DESC
         ) AS rn
-    FROM __DB__.cost_fee_model FINAL
-    WHERE merchant_id = {merchant_id:String}
+    FROM __DB__.cost_model FINAL
+    WHERE model_type = 'FEE_MODEL' AND merchant_id = {merchant_id:String}
 )
 SELECT
     cur.connector, cur.account, cur.card_network, cur.variant, cur.funding,
-    cur.issuer_country, cur.currency, cur.ic_category,
-    prev.pct_bps AS old_pct, cur.pct_bps AS new_pct,
-    prev.fixed AS old_fixed, cur.fixed AS new_fixed,
+    cur.issuer_country, cur.currency, cur.interchange_category,
+    prev.percentage_fee_bps AS old_pct, cur.percentage_fee_bps AS new_pct,
+    prev.fixed_fee AS old_fixed, cur.fixed_fee AS new_fixed,
     toString(cur.report_date) AS changed_on
 FROM (SELECT * FROM ranked WHERE rn = 1) AS cur
 INNER JOIN (SELECT * FROM ranked WHERE rn = 2) AS prev
-    USING (connector, account, card_network, variant, funding, issuer_country, currency, ic_category)
+    USING (connector, account, card_network, variant, funding, issuer_country, currency,
+        interchange_category, payment_method, payment_method_type, bank, payment_method_product)
 WHERE cur.verdict = 'GOOD'
-  AND (abs(cur.pct_bps - prev.pct_bps) > {tol_bps:Float64}
-       OR abs(cur.fixed - prev.fixed) > {tol_fixed:Float64})
-ORDER BY abs(cur.pct_bps - prev.pct_bps) + abs(cur.fixed - prev.fixed) * 10000 DESC
+  AND (abs(cur.percentage_fee_bps - prev.percentage_fee_bps) > {tol_bps:Float64}
+       OR abs(cur.fixed_fee - prev.fixed_fee) > {tol_fixed:Float64})
+ORDER BY abs(cur.percentage_fee_bps - prev.percentage_fee_bps)
+    + abs(cur.fixed_fee - prev.fixed_fee) * 10000 DESC
 LIMIT 200
 FORMAT TSV
 "#;
@@ -74,7 +82,7 @@ pub async fn price_changes(
     cfg: &ClickHouseAnalyticsConfig,
     merchant_id: &str,
 ) -> Result<Vec<PriceChange>, IngestError> {
-    let sql = CHANGES_SQL.replace("__DB__", &cfg.database);
+    let sql = with_minor_unit_scale(CHANGES_SQL).replace("__DB__", &cfg.database);
     let mut req = super::ch_http::post(client(), &cfg.url)
         .query(&[
             ("param_merchant_id", merchant_id),

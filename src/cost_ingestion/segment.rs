@@ -16,7 +16,7 @@
 //! cluster is left uncut, and cuts land only at real cap/tier boundaries.
 
 /// Log-amount buckets per decade — the granularity of candidate breakpoints (matches the fit's
-/// `cost_daily_stats.band`).
+/// `cost_daily_stats.amount_band`).
 const BUCKETS_PER_DECADE: f64 = 10.0;
 /// Sample gate for a `GOOD` verdict on the strong path.
 const MIN_N: f64 = 200.0;

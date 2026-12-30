@@ -82,7 +82,7 @@ pub enum MultiObjectiveOutcome {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CostSource {
-    /// Fitted from the merchant's own settlement reports (`cost_fee_model`).
+    /// Fitted from the merchant's own settlement reports (`cost_model`).
     InHouse,
     /// Config seed table (simulator / offline).
     Seed,
