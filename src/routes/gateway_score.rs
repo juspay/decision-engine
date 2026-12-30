@@ -1,4 +1,5 @@
 use crate::custom_extractors::{Json, ScopedJson};
+#[cfg(not(feature = "mysql"))]
 use crate::types::service_configuration::MerchantConfig;
 use error_stack::ResultExt;
 use serde::{Deserialize, Serialize};
@@ -89,41 +90,74 @@ pub async fn reset_gateway_scores(
 /// Remove auto-calibrated (`source: autopilot`) sub-level overrides from the merchant's SR config,
 /// preserving human-authored entries. Best-effort: returns the count removed (0 on any miss/error).
 async fn clear_autopilot_sublevel_overrides(merchant_id: &str) -> usize {
-    use crate::types::service_configuration::{find_config_by_name, update_config};
+    fn is_autopilot(e: &serde_json::Value) -> bool {
+        e.get("source").and_then(|v| v.as_str())
+            == Some(crate::sr_auto_calibration::AUTOPILOT_SOURCE)
+    }
 
-    let name = crate::types::service_configuration::SrV3Input::name(merchant_id);
-    let value = match find_config_by_name(name.clone()).await {
-        Ok(Some(cfg)) => cfg.value,
-        _ => None,
-    };
-    let Some(value) = value else { return 0 };
-    let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&value) else {
-        return 0;
-    };
-    let Some(arr) = cfg
-        .get("subLevelInputConfig")
-        .and_then(|v| v.as_array())
-        .cloned()
-    else {
-        return 0;
-    };
-    let before = arr.len();
-    let kept: Vec<serde_json::Value> = arr
-        .into_iter()
-        .filter(|e| {
-            e.get("source").and_then(|v| v.as_str())
-                != Some(crate::sr_auto_calibration::AUTOPILOT_SOURCE)
-        })
-        .collect();
-    let removed = before - kept.len();
-    if removed == 0 {
-        return 0;
+    #[cfg(feature = "mysql")]
+    {
+        let routings =
+            crate::types::routings_config::load_routings_config_by_merchant_id(merchant_id).await;
+        let mut rj = match routings.and_then(|r| serde_json::to_value(&r).ok()) {
+            Some(v) => v,
+            None => return 0,
+        };
+        let mut total = 0usize;
+        if let Some(pmts) = rj
+            .pointer_mut("/strategies/srV3/paymentMethodTypes")
+            .and_then(|v| v.as_object_mut())
+        {
+            for pmt_val in pmts.values_mut() {
+                let arr = match pmt_val.get("subLevelInputConfig").and_then(|v| v.as_array()) {
+                    Some(a) if a.iter().any(is_autopilot) => a.clone(),
+                    _ => continue,
+                };
+                let before = arr.len();
+                let kept: Vec<_> = arr.into_iter().filter(|e| !is_autopilot(e)).collect();
+                total += before - kept.len();
+                pmt_val["subLevelInputConfig"] = serde_json::Value::Array(kept);
+            }
+        }
+        if total == 0 {
+            return 0;
+        }
+        match crate::types::routings_config::update_routings_config_value(
+            merchant_id,
+            &rj.to_string(),
+        )
+        .await
+        {
+            Ok(()) => total,
+            Err(_) => 0,
+        }
     }
-    cfg["subLevelInputConfig"] = serde_json::Value::Array(kept);
-    if update_config(name, Some(cfg.to_string())).await.is_err() {
-        return 0;
+    #[cfg(not(feature = "mysql"))]
+    {
+        use crate::types::service_configuration::{find_config_by_name, update_config};
+
+        let name = crate::types::service_configuration::SrV3Input::name(merchant_id);
+        let value = match find_config_by_name(name.clone()).await {
+            Ok(Some(cfg)) => cfg.value,
+            _ => None,
+        };
+        let Some(value) = value else { return 0 };
+        let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&value) else {
+            return 0;
+        };
+        let arr = match cfg.get("subLevelInputConfig").and_then(|v| v.as_array()) {
+            Some(a) if a.iter().any(is_autopilot) => a.clone(),
+            _ => return 0,
+        };
+        let before = arr.len();
+        let kept: Vec<_> = arr.into_iter().filter(|e| !is_autopilot(e)).collect();
+        let removed = before - kept.len();
+        cfg["subLevelInputConfig"] = serde_json::Value::Array(kept);
+        if update_config(name, Some(cfg.to_string())).await.is_err() {
+            return 0;
+        }
+        removed
     }
-    removed
 }
 
 // These requests name no payment.

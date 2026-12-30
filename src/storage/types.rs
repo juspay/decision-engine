@@ -403,6 +403,13 @@ pub struct MerchantConfig {
     pub last_updated: PrimitiveDateTime,
 }
 
+#[derive(AsChangeset, Debug)]
+#[diesel(table_name = schema::merchant_config)]
+pub struct MerchantConfigUpdate {
+    pub config_value: Option<String>,
+    pub last_updated: PrimitiveDateTime,
+}
+
 #[derive(Debug, Clone, Identifiable, Queryable)]
 #[diesel(table_name = schema::merchant_gateway_account)]
 pub struct MerchantGatewayAccount {
