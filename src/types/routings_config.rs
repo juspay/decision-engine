@@ -345,6 +345,51 @@ pub async fn load_routings_config_by_merchant_id(merchant_id: &str) -> Option<Ro
     load_routings_config(ma.id.0).await
 }
 
+/// Update the ROUTINGS `config_value` JSON in `merchant_config` for a given merchant.
+/// Looks up the merchant's numeric ID, then overwrites the existing row's `config_value`.
+/// Returns `Err` when the merchant or the ROUTINGS row cannot be found.
+pub async fn update_routings_config_value(
+    merchant_id: &str,
+    new_value: &str,
+) -> Result<(), String> {
+    use crate::generics::Repository;
+    use crate::storage::backend::schema::merchant_config::dsl;
+    use crate::storage::types::{MerchantConfig as DBMerchantConfig, MerchantConfigUpdate};
+    use diesel::{BoolExpressionMethods, ExpressionMethods};
+
+    let ma = crate::types::merchant::merchant_account::load_merchant_by_merchant_id(
+        merchant_id.to_string(),
+    )
+    .await
+    .ok_or_else(|| format!("merchant not found: {merchant_id}"))?;
+
+    let app_state = crate::app::get_tenant_app_state().await;
+    let now = time::OffsetDateTime::now_utc();
+    let now_pdt = time::PrimitiveDateTime::new(now.date(), now.time());
+
+    let updated = DBMerchantConfig::update_where(
+        &app_state.db,
+        dsl::merchant_account_id
+            .eq(ma.id.0)
+            .and(dsl::config_category.eq(CONFIG_CATEGORY))
+            .and(dsl::config_name.eq(CONFIG_NAME)),
+        MerchantConfigUpdate {
+            config_value: Some(new_value.to_string()),
+            last_updated: now_pdt,
+        },
+    )
+    .await
+    .map_err(|e| format!("merchant_config update failed: {e:?}"))?;
+
+    if updated == 0 {
+        return Err(format!(
+            "no ROUTINGS row found for merchant {merchant_id} (ma_id={})",
+            ma.id.0
+        ));
+    }
+    Ok(())
+}
+
 /// Convert ROUTINGS config into the existing `SrV3InputConfig` type used by the scoring
 /// pipeline. Each enabled PMT in ROUTINGS becomes a sub-level entry keyed by `paymentMethod`
 /// (the category: CARD, UPI) with `paymentMethodType` left unset. Top-level defaults are

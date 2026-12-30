@@ -7,6 +7,7 @@
 //! by the decider on the next decision. Bucket-size changes are non-destructive thanks to the
 //! resize-in-place window (LPUSH + LTRIM), so re-tuning never wipes accumulated history.
 
+#[cfg(not(feature = "mysql"))]
 use crate::types::service_configuration::MerchantConfig;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +20,14 @@ use crate::analytics::runtime::AnalyticsRuntime;
 use crate::analytics::store::{AnalyticsReadStore, SegmentTraffic};
 use crate::app::get_tenant_app_state;
 use crate::config::SrAutoCalibrationConfig;
+#[cfg(not(feature = "mysql"))]
 use crate::euclid::types::SrDimensionConfig;
 use crate::logger;
 #[cfg(not(feature = "mysql"))]
 use crate::types::merchant_config::types::FeatureConf;
-use crate::types::service_configuration::{find_config_by_name, upsert_config, AutopilotConfig};
+#[cfg(not(feature = "mysql"))]
+use crate::types::service_configuration::{find_config_by_name, upsert_config};
+use crate::types::service_configuration::AutopilotConfig;
 #[cfg(not(feature = "mysql"))]
 use crate::types::service_configuration::{list_all, Autopilot};
 
@@ -339,20 +343,51 @@ async fn calibrate_merchant(
         return Err("no segment with enough volume / PSPs".into());
     }
 
-    let name = crate::types::service_configuration::SrV3Input::name(merchant_id);
-    let existing = find_config_by_name(name.clone()).await.ok().flatten();
-    // Edit as raw JSON so fields we don't manage (defaults, margin, dimension-scoped sub-level
-    // entries…) are preserved verbatim.
-    let mut cfg: serde_json::Value = existing
-        .and_then(|c| c.value)
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    let mut entries = cfg
-        .get("subLevelInputConfig")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    // ── Read existing sub-level entries ──────────────────────────────────────
+    // mysql: from ROUTINGS in merchant_config (per-PMT nested arrays, flattened here).
+    // postgres: from SR_V3_INPUT_CONFIG_<merchant> in service_configuration (flat array).
+    #[cfg(feature = "mysql")]
+    let (mut routings_json, mut entries) = {
+        let rj = match crate::types::routings_config::load_routings_config_by_merchant_id(
+            merchant_id,
+        )
+        .await
+        {
+            Some(r) => serde_json::to_value(&r).unwrap_or_else(|_| serde_json::json!({})),
+            None => return Err("ROUTINGS config not found".into()),
+        };
+        let mut flat: Vec<serde_json::Value> = Vec::new();
+        if let Some(pmts) = rj
+            .pointer("/strategies/srV3/paymentMethodTypes")
+            .and_then(|v| v.as_object())
+        {
+            for (pmt_key, pmt_val) in pmts {
+                if let Some(arr) = pmt_val.get("subLevelInputConfig").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        let mut e = entry.clone();
+                        e["paymentMethod"] = serde_json::json!(pmt_key.to_ascii_uppercase());
+                        flat.push(e);
+                    }
+                }
+            }
+        }
+        (rj, flat)
+    };
+    #[cfg(not(feature = "mysql"))]
+    let (name, mut cfg, mut entries) = {
+        let n = crate::types::service_configuration::SrV3Input::name(merchant_id);
+        let existing = find_config_by_name(n.clone()).await.ok().flatten();
+        let c: serde_json::Value = existing
+            .and_then(|c| c.value)
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let e = c
+            .get("subLevelInputConfig")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        (n, c, e)
+    };
 
     let mut changed = 0usize;
     for seg in &qualifying {
@@ -405,39 +440,89 @@ async fn calibrate_merchant(
         return Ok(()); // every segment within deadband — skip the write to avoid churn
     }
 
-    cfg["subLevelInputConfig"] = serde_json::Value::Array(entries);
-    let serialized = cfg.to_string();
-
-    upsert_config(name, Some(serialized))
-        .await
-        .map_err(|e| format!("config write failed: {e:?}"))?;
+    // ── Write updated sub-level entries back ────────────────────────────────
+    #[cfg(feature = "mysql")]
+    {
+        // Redistribute flat entries back into per-PMT arrays in ROUTINGS JSON.
+        let mut per_pmt: std::collections::HashMap<String, Vec<serde_json::Value>> =
+            std::collections::HashMap::new();
+        for mut entry in entries {
+            let pmt = entry
+                .get("paymentMethod")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UNKNOWN")
+                .to_ascii_uppercase();
+            // Strip paymentMethod — it's implicit from the PMT key in ROUTINGS.
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("paymentMethod");
+            }
+            per_pmt.entry(pmt).or_default().push(entry);
+        }
+        if let Some(pmts) = routings_json
+            .pointer_mut("/strategies/srV3/paymentMethodTypes")
+            .and_then(|v| v.as_object_mut())
+        {
+            for (pmt_key, pmt_val) in pmts.iter_mut() {
+                let key = pmt_key.to_ascii_uppercase();
+                if let Some(arr) = per_pmt.remove(&key) {
+                    pmt_val["subLevelInputConfig"] = serde_json::Value::Array(arr);
+                }
+            }
+        }
+        let serialized = routings_json.to_string();
+        crate::types::routings_config::update_routings_config_value(merchant_id, &serialized)
+            .await?;
+    }
+    #[cfg(not(feature = "mysql"))]
+    {
+        cfg["subLevelInputConfig"] = serde_json::Value::Array(entries);
+        let serialized = cfg.to_string();
+        upsert_config(name, Some(serialized))
+            .await
+            .map_err(|e| format!("config write failed: {e:?}"))?;
+    }
 
     Ok(())
 }
 
 /// Low-cardinality dimensions the calibrator will cluster on (BIN/`card_is_in` excluded — it
 /// would explode into thousands of mostly sub-threshold clusters).
+#[cfg(not(feature = "mysql"))]
 const LOW_CARD_DIMS: [&str; 4] = ["card_network", "currency", "country", "auth_type"];
 
-/// The merchant's active SR dimensions, filtered to the low-cardinality set we calibrate on.
+/// The merchant's active SR dimensions used for calibration clustering.
+/// Under mysql: reads `routingDimensions` from ROUTINGS (all configured dimensions).
+/// Under postgres: reads from SC `SrDimensions`, filtered to the low-cardinality set.
 /// Empty when the merchant has no dimension config (then clustering is just (pmt, pm)).
 async fn active_low_card_dims(merchant_id: &str) -> Vec<String> {
-    let fields = match find_config_by_name(crate::types::service_configuration::SrDimensions::name(
-        merchant_id,
-    ))
-    .await
+    #[cfg(feature = "mysql")]
     {
-        Ok(Some(cfg)) => cfg
-            .value
-            .and_then(|v| serde_json::from_str::<SrDimensionConfig>(&v).ok())
-            .and_then(|c| c.paymentInfo.fields)
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    fields
-        .into_iter()
-        .filter(|f| LOW_CARD_DIMS.contains(&f.as_str()))
-        .collect()
+        match crate::types::routings_config::load_routings_config_by_merchant_id(merchant_id).await
+        {
+            Some(routings) => crate::types::routings_config::routing_dimensions(&routings),
+            None => Vec::new(),
+        }
+    }
+    #[cfg(not(feature = "mysql"))]
+    {
+        let fields =
+            match find_config_by_name(crate::types::service_configuration::SrDimensions::name(
+                merchant_id,
+            ))
+            .await
+            {
+                Ok(Some(cfg)) => cfg
+                    .value
+                    .and_then(|v| serde_json::from_str::<SrDimensionConfig>(&v).ok())
+                    .and_then(|c| c.paymentInfo.fields)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+        fields
+            .into_iter()
+            .filter(|f| LOW_CARD_DIMS.contains(&f.as_str()))
+            .collect()
+    }
 }
 
 /// Build a dimension-scoped sub-level entry for a cluster, setting only the dimensions present.
