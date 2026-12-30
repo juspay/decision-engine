@@ -108,7 +108,7 @@ pub(crate) fn tier_score(tier: &SeedCostTier, cluster: &ClusterKey) -> Option<u3
         tiebreak += 4;
     }
     if let Some(v) = &tier.payment_method_type {
-        if !v.eq_ignore_ascii_case(field(&cluster.payment_method_type)) {
+        if !v.eq_ignore_ascii_case(field(&cluster.card_funding)) {
             return None;
         }
         count += 1;
@@ -226,7 +226,7 @@ mod tests {
         ClusterKey {
             amount: Some(amount),
             card_network: Some(network.to_string()),
-            payment_method_type: Some(funding.to_string()),
+            card_funding: Some(funding.to_string()),
             card_type: Some(program.to_string()),
             transaction_currency: Some(currency.to_string()),
             ..Default::default()

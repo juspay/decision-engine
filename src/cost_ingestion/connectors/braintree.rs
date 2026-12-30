@@ -200,6 +200,9 @@ impl SettlementReportSource for BraintreeReportSource {
                     // Braintree's PAR carries no PAN, so this connector contributes no BIN
                     // observation (bin stays empty).
                     bin: String::new(),
+                    payment_method: String::new(),
+                    payment_method_type: String::new(),
+                    bank: String::new(),
                 }))
             },
             on_row,

@@ -1064,7 +1064,7 @@ pub struct SeedCostTier {
     #[serde(default)]
     pub card_network: Option<String>,
     /// Funding type, "credit" or "debit" (case-insensitive equality).
-    /// Matches `ClusterKey::payment_method_type`. `None` matches any.
+    /// Matches `ClusterKey::card_funding`. `None` matches any.
     #[serde(default)]
     pub payment_method_type: Option<String>,
     /// Card program / tier, e.g. "standard", "premium", "ultra_premium", "commercial"

@@ -74,7 +74,7 @@ const TIER_WORDS = [
  *  2. a tier word inside `ic_category` ("Visa UAE Consumer Credit Platinum" → "Platinum").
  *
  * Otherwise `—`: the report did not state a tier, which is NOT the same as the card having none.
- * `card_product` (the BIN's dominant interchange rate) is deliberately not a fallback here — it is a
+ * `payment_method_product` (the BIN's dominant interchange rate) is deliberately not a fallback here — it is a
  * rate, not a tier name, and putting it in this column made one row read "Platinum" and the next
  * "0.50% tier". It stays in the cell's tooltip, where a rate is unambiguous.
  */
@@ -103,8 +103,8 @@ function programOf(c: ClusterFee): string {
 
 /** Why the Program cell says what it says — the ladder is invisible otherwise. */
 function programTitle(c: ClusterFee): string | undefined {
-  const bps = Number(c.card_product)
-  if (!c.card_product || !Number.isFinite(bps) || bps <= 0) return undefined
+  const bps = Number(c.payment_method_product)
+  if (!c.payment_method_product || !Number.isFinite(bps) || bps <= 0) return undefined
   return `Issuer BIN's dominant interchange rate: ${(bps / 100).toFixed(2)}%`
 }
 

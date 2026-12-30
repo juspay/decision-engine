@@ -26,9 +26,10 @@ pub struct FeeOverride {
     pub updated_at: String,
 }
 
-/// The seven dimensions that identify one fitted cost segment (mirrors `cost_fee_model`'s cluster key
-/// and the serving `fine_key`). Includes `variant` (card program/tier) so an override targets exactly
-/// the product a merchant picked — two products in the same category are distinct override targets.
+/// The seven dimensions that identify one fitted cost segment (the display part of `cost_model`'s
+/// cluster key, and the serving `fine_key`). Includes `variant` (card program/tier) so an override
+/// targets exactly the product a merchant picked — two products in the same category are distinct
+/// override targets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClusterDims {
     pub connector: String,

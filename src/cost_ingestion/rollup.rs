@@ -7,6 +7,9 @@
 //! NON_LINEAR check — so summing buckets over any window reconstructs the exact same line the raw
 //! rows would give (see `scratch/settlement-table-removal-worked-example.md`).
 //!
+//! Amounts are converted to the currency's minor units before they are folded, so every stored sum
+//! and the amount band are in minor units.
+//!
 //! Peak memory is O(distinct buckets) for one `(connector, account, merchant)` report — clusters ×
 //! days × bands × channels, a few MB even for a multi-GB monthly file — not O(transactions).
 
@@ -15,11 +18,11 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 
-use super::types::{amount_band, SettledFeeRow};
+use super::types::{amount_band, minor_unit_scale, SettledFeeRow};
 
-/// Global BIN → dominant `card_product` map, canonical 6-digit BIN → interchange-rate tier. Loaded
-/// from `cost_bin_product` before a report streams and consulted per row to stamp the cluster's
-/// `card_product`. Shared (`Arc`) so cloning it into the accumulator is cheap.
+/// Global BIN → dominant `payment_method_product` map, canonical 6-digit BIN → interchange-rate
+/// tier. Loaded from `cost_bin_product` before a report streams and consulted per row to stamp the
+/// cluster's `payment_method_product`. Shared (`Arc`) so cloning it into the accumulator is cheap.
 pub type BinProductMap = Arc<HashMap<String, String>>;
 
 /// Guard only: rows with non-positive gross are skipped so the reciprocal terms (`1/gross`) can't
@@ -41,32 +44,37 @@ struct BucketKey {
     issuer_country: String,
     currency: String,
     ic_category: String,
+    payment_method: String,
+    payment_method_type: String,
+    bank: String,
     /// Resolved card-product tier — the issuer BIN's DOMINANT interchange rate (integer-bps string,
     /// `""` when blended/no-rate). Separates card products that share an `ic_category` but price at
     /// different rates (a fan). Resolved from the global BIN map (falling back to the row's own rate
     /// on a cold BIN) so the key is reproducible at decide time. See [`SettledFeeRow::ic_bps`].
-    card_product: String,
+    payment_method_product: String,
     channel: String,
     band: String,
 }
 
 /// Identity of one global BIN → card-product observation. Deliberately carries no merchant /
 /// connector / day — a card's product is universal, so this aggregate is global (architecture §7).
-/// `card_product` is the interchange rate this transaction settled at (integer-bps string, `""` when
-/// the row carried no rate); summed across all traffic, the dominant non-empty rate per BIN becomes
-/// the tier the fit keys on. `funding` is carried alongside for the co-badge resolver (Open Risk #4).
-/// `bin` is canonicalised to 6 digits ([`SettledFeeRow::bin_key`]) so it matches the decide side.
+/// `payment_method_product` is the interchange rate this transaction settled at (integer-bps
+/// string, `""` when the row carried no rate); summed across all traffic, the dominant non-empty
+/// rate per BIN becomes the tier the fit keys on. `funding` is carried alongside for the co-badge
+/// resolver (Open Risk #4). `bin` is canonicalised to 6 digits ([`SettledFeeRow::bin_key`]) so it
+/// matches the decide side.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BinKey {
     bin: String,
     card_network: String,
     issuer_country: String,
     funding: String,
-    card_product: String,
+    payment_method_product: String,
 }
 
 /// Additive sufficient statistics for the transactions in one bucket. Every field is a plain sum,
-/// so merging two buckets (or summing across days at fit time) is field-wise addition.
+/// so merging two buckets (or summing across days at fit time) is field-wise addition. `x` is the
+/// gross amount, `y` the fee and `u` is `1/x`, both amounts in minor units.
 #[derive(Debug, Clone, Copy, Default)]
 struct Stats {
     n: u64,
@@ -101,29 +109,33 @@ impl Stats {
     }
 }
 
-/// One fully-aggregated bucket, ready to insert into `cost_daily_stats`.
+/// One fully-aggregated bucket, ready to insert into `cost_daily_stats`. Field names match the
+/// table's columns and amounts are in minor units.
 pub struct DailyStatRow {
-    pub txn_date: NaiveDate,
+    pub transaction_date: NaiveDate,
     pub card_network: String,
     pub variant: String,
     pub funding: String,
     pub issuer_country: String,
     pub currency: String,
-    pub ic_category: String,
-    pub card_product: String,
+    pub interchange_category: String,
+    pub payment_method: String,
+    pub payment_method_type: String,
+    pub bank: String,
+    pub payment_method_product: String,
     pub channel: String,
-    pub band: String,
-    pub n: u64,
-    pub sx: f64,
-    pub sy: f64,
-    pub sxx: f64,
-    pub sxy: f64,
-    pub syy: f64,
-    pub su: f64,
-    pub suu: f64,
-    pub suy: f64,
-    pub suuy: f64,
-    pub syyuu: f64,
+    pub amount_band: String,
+    pub transaction_count: u64,
+    pub gross_amount_sum: f64,
+    pub fee_amount_sum: f64,
+    pub gross_amount_squared_sum: f64,
+    pub gross_times_fee_sum: f64,
+    pub fee_amount_squared_sum: f64,
+    pub inverse_gross_sum: f64,
+    pub inverse_gross_squared_sum: f64,
+    pub fee_rate_sum: f64,
+    pub fee_over_gross_squared_sum: f64,
+    pub fee_rate_squared_sum: f64,
 }
 
 /// One aggregated global BIN → card-product observation, ready to insert into `cost_bin_product`.
@@ -132,8 +144,8 @@ pub struct BinProductRow {
     pub card_network: String,
     pub issuer_country: String,
     pub funding: String,
-    pub card_product: String,
-    pub support_n: u64,
+    pub payment_method_product: String,
+    pub transaction_count: u64,
 }
 
 /// Accumulates a report's transactions into per-day sufficient statistics, and — in the same pass —
@@ -142,8 +154,9 @@ pub struct BinProductRow {
 pub struct RollupAccumulator {
     buckets: HashMap<BucketKey, Stats>,
     bins: HashMap<BinKey, u64>,
-    /// Global BIN → dominant `card_product`, loaded from `cost_bin_product` before the report
-    /// streams. Empty on a cold start (first ever ingest), where each row falls back to its own rate.
+    /// Global BIN → dominant `payment_method_product`, loaded from `cost_bin_product` before the
+    /// report streams. Empty on a cold start (first ever ingest), where each row falls back to its
+    /// own rate.
     bin_product: BinProductMap,
 }
 
@@ -152,19 +165,21 @@ impl RollupAccumulator {
         Self::default()
     }
 
-    /// Attach the global BIN → dominant-`card_product` map used to stamp each row's cluster
-    /// `card_product`. Builder form so the streaming pipeline can `new().with_bin_product(map)`;
-    /// tests that don't exercise resolution keep the empty-map cold-start path.
+    /// Attach the global BIN → dominant-`payment_method_product` map used to stamp each row's
+    /// cluster `payment_method_product`. Builder form so the streaming pipeline can
+    /// `new().with_bin_product(map)`; tests that don't exercise resolution keep the empty-map
+    /// cold-start path.
     pub fn with_bin_product(mut self, bin_product: BinProductMap) -> Self {
         self.bin_product = bin_product;
         self
     }
 
-    /// Resolve a row's cluster `card_product`: the BIN's DOMINANT rate from the global map when
-    /// known (stable across reports, consolidates a straddling BIN onto one tier), else the row's own
-    /// published rate (so a cold BIN still splits the fan on the first ingest), else `""` (blended /
-    /// no-rate → a single cluster). Keyed on the 6-digit BIN so ingest and decide agree.
-    fn resolve_card_product(&self, row: &SettledFeeRow) -> String {
+    /// Resolve a row's cluster `payment_method_product`: the BIN's DOMINANT rate from the global
+    /// map when known (stable across reports, consolidates a straddling BIN onto one tier), else
+    /// the row's own published rate (so a cold BIN still splits the fan on the first ingest), else
+    /// `""` (blended / no-rate → a single cluster). Keyed on the 6-digit BIN so ingest and decide
+    /// agree.
+    fn resolve_payment_method_product(&self, row: &SettledFeeRow) -> String {
         if !row.bin.is_empty() {
             if let Some(cp) = self
                 .bin_product
@@ -184,20 +199,23 @@ impl RollupAccumulator {
         // Fold the BIN observation first — a card's product doesn't depend on the amount, so we
         // capture it even for sub-floor rows (more BIN coverage). Recorded for every row with a PAN
         // (not only rate-bearing ones): the `funding` signal is valid even when the row carries no
-        // rate (`card_product` then `""`), and the rate reader filters those empties back out.
+        // rate (`payment_method_product` then `""`), and the rate reader filters those empties back
+        // out.
         if !row.bin.is_empty() {
             let bkey = BinKey {
                 bin: SettledFeeRow::bin_key(&row.bin),
                 card_network: row.card_network.clone(),
                 issuer_country: row.issuer_country.clone(),
                 funding: row.funding.clone(),
-                card_product: row.ic_bps.clone(),
+                payment_method_product: row.ic_bps.clone(),
             };
             *self.bins.entry(bkey).or_default() += 1;
         }
         if row.gross.is_nan() || row.gross <= MIN_GROSS {
             return;
         }
+        let scale = minor_unit_scale(&row.currency);
+        let (gross, fee) = (row.gross * scale, row.total_fee * scale);
         let key = BucketKey {
             txn_date: row.txn_date.unwrap_or(fallback_date),
             card_network: row.card_network.clone(),
@@ -206,14 +224,14 @@ impl RollupAccumulator {
             issuer_country: row.issuer_country.clone(),
             currency: row.currency.clone(),
             ic_category: row.ic_category.clone(),
-            card_product: self.resolve_card_product(row),
+            payment_method: row.payment_method.clone(),
+            payment_method_type: row.payment_method_type.clone(),
+            bank: row.bank.clone(),
+            payment_method_product: self.resolve_payment_method_product(row),
             channel: row.channel.clone(),
-            band: amount_band(row.gross),
+            band: amount_band(gross),
         };
-        self.buckets
-            .entry(key)
-            .or_default()
-            .add(row.gross, row.total_fee);
+        self.buckets.entry(key).or_default().add(gross, fee);
     }
 
     /// Number of distinct buckets accumulated (for capacity hints / diagnostics).
@@ -235,8 +253,8 @@ impl RollupAccumulator {
                 card_network: k.card_network.clone(),
                 issuer_country: k.issuer_country.clone(),
                 funding: k.funding.clone(),
-                card_product: k.card_product.clone(),
-                support_n: n,
+                payment_method_product: k.payment_method_product.clone(),
+                transaction_count: n,
             })
             .collect()
     }
@@ -246,27 +264,30 @@ impl RollupAccumulator {
         self.buckets
             .into_iter()
             .map(|(k, s)| DailyStatRow {
-                txn_date: k.txn_date,
+                transaction_date: k.txn_date,
                 card_network: k.card_network,
                 variant: k.variant,
                 funding: k.funding,
                 issuer_country: k.issuer_country,
                 currency: k.currency,
-                ic_category: k.ic_category,
-                card_product: k.card_product,
+                interchange_category: k.ic_category,
+                payment_method: k.payment_method,
+                payment_method_type: k.payment_method_type,
+                bank: k.bank,
+                payment_method_product: k.payment_method_product,
                 channel: k.channel,
-                band: k.band,
-                n: s.n,
-                sx: s.sx,
-                sy: s.sy,
-                sxx: s.sxx,
-                sxy: s.sxy,
-                syy: s.syy,
-                su: s.su,
-                suu: s.suu,
-                suy: s.suy,
-                suuy: s.suuy,
-                syyuu: s.syyuu,
+                amount_band: k.band,
+                transaction_count: s.n,
+                gross_amount_sum: s.sx,
+                fee_amount_sum: s.sy,
+                gross_amount_squared_sum: s.sxx,
+                gross_times_fee_sum: s.sxy,
+                fee_amount_squared_sum: s.syy,
+                inverse_gross_sum: s.su,
+                inverse_gross_squared_sum: s.suu,
+                fee_rate_sum: s.suy,
+                fee_over_gross_squared_sum: s.suuy,
+                fee_rate_squared_sum: s.syyuu,
             })
             .collect()
     }
@@ -295,6 +316,9 @@ mod tests {
             markup: 0.0,
             commission: 0.0,
             bin: String::new(),
+            payment_method: String::new(),
+            payment_method_type: String::new(),
+            bank: String::new(),
         }
     }
 
@@ -320,18 +344,47 @@ mod tests {
             acc.add_row(&row(g, f, "2026-06-28"), d);
         }
         // All three land in the same cluster/day; different bands, so expect per-band buckets that
-        // sum back to the doc's totals.
+        // sum back to the doc's totals, scaled to GBP pence.
         let rows = acc.into_rows();
-        let n: u64 = rows.iter().map(|r| r.n).sum();
-        let sx: f64 = rows.iter().map(|r| r.sx).sum();
-        let sy: f64 = rows.iter().map(|r| r.sy).sum();
-        let sxy: f64 = rows.iter().map(|r| r.sxy).sum();
-        let syy: f64 = rows.iter().map(|r| r.syy).sum();
+        let n: u64 = rows.iter().map(|r| r.transaction_count).sum();
+        let sx: f64 = rows.iter().map(|r| r.gross_amount_sum).sum();
+        let sy: f64 = rows.iter().map(|r| r.fee_amount_sum).sum();
+        let sxy: f64 = rows.iter().map(|r| r.gross_times_fee_sum).sum();
+        let syy: f64 = rows.iter().map(|r| r.fee_amount_squared_sum).sum();
+        let rate: f64 = rows.iter().map(|r| r.fee_rate_sum).sum();
         assert_eq!(n, 3);
-        assert!((sx - 600.0).abs() < 1e-9);
-        assert!((sy - 15.40).abs() < 1e-9);
-        assert!((sxy - 3560.0).abs() < 1e-9);
-        assert!((syy - 90.58).abs() < 1e-9);
+        assert!((sx - 60_000.0).abs() < 1e-6);
+        assert!((sy - 1_540.0).abs() < 1e-6);
+        assert!((sxy - 35_600_000.0).abs() < 1e-3);
+        assert!((syy - 905_800.0).abs() < 1e-3);
+        assert!(
+            (rate - (2.70 / 100.0 + 5.20 / 200.0 + 7.50 / 300.0)).abs() < 1e-12,
+            "a fee rate has no unit"
+        );
+    }
+
+    #[test]
+    fn amounts_are_stored_in_the_currencys_minor_units() {
+        let d = NaiveDate::parse_from_str("2026-06-28", "%Y-%m-%d").unwrap();
+        let mut acc = RollupAccumulator::new();
+        let mut yen = row(1000.0, 30.0, "2026-06-28");
+        yen.currency = "JPY".into();
+        let mut dinar = row(10.0, 0.25, "2026-06-28");
+        dinar.currency = "KWD".into();
+        acc.add_row(&yen, d);
+        acc.add_row(&dinar, d);
+        let mut rows = acc.into_rows();
+        rows.sort_by(|a, b| a.currency.cmp(&b.currency));
+        assert_eq!(
+            (rows[0].gross_amount_sum, rows[0].fee_amount_sum),
+            (1000.0, 30.0)
+        );
+        assert_eq!(rows[0].amount_band, "30", "1000 yen has no minor unit");
+        assert_eq!(
+            (rows[1].gross_amount_sum, rows[1].fee_amount_sum),
+            (10_000.0, 250.0)
+        );
+        assert_eq!(rows[1].amount_band, "40", "10 KWD is 10000 fils");
     }
 
     /// A commercial-card row carrying a BIN and the interchange rate it settled at (`ic_bps`), as
@@ -355,6 +408,9 @@ mod tests {
             markup: 0.0,
             commission: 0.0,
             bin: bin.into(),
+            payment_method: String::new(),
+            payment_method_type: String::new(),
+            bank: String::new(),
         }
     }
 
@@ -363,17 +419,23 @@ mod tests {
         let d = NaiveDate::parse_from_str("2026-06-28", "%Y-%m-%d").unwrap();
         let mut acc = RollupAccumulator::new();
         // Same BIN seen 3× settling at 135 bps, once at 180. Support accumulates per rate tier, so
-        // the reader can later pick 135 as this BIN's dominant card_product.
+        // the reader can later pick 135 as this BIN's dominant payment_method_product.
         acc.add_row(&card_row(50.0, "535563", "135"), d);
         acc.add_row(&card_row(80.0, "535563", "135"), d);
         acc.add_row(&card_row(120.0, "535563", "135"), d);
         acc.add_row(&card_row(200.0, "535563", "180"), d);
         let mut rows = acc.bin_rows();
-        rows.sort_by_key(|r| std::cmp::Reverse(r.support_n));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.transaction_count));
         assert_eq!(rows.len(), 2, "one row per distinct (bin, rate) tier");
         assert_eq!(rows[0].bin, "535563");
-        assert_eq!((&*rows[0].card_product, rows[0].support_n), ("135", 3));
-        assert_eq!((&*rows[1].card_product, rows[1].support_n), ("180", 1));
+        assert_eq!(
+            (&*rows[0].payment_method_product, rows[0].transaction_count),
+            ("135", 3)
+        );
+        assert_eq!(
+            (&*rows[1].payment_method_product, rows[1].transaction_count),
+            ("180", 1)
+        );
     }
 
     #[test]
@@ -386,7 +448,7 @@ mod tests {
         acc.add_row(&card_row(50.0, "535563", "135"), d);
         let rows = acc.bin_rows();
         assert_eq!(rows.len(), 1, "8- and 6-digit forms collapse to one key");
-        assert_eq!((&*rows[0].bin, rows[0].support_n), ("535563", 2));
+        assert_eq!((&*rows[0].bin, rows[0].transaction_count), ("535563", 2));
     }
 
     #[test]
@@ -399,7 +461,11 @@ mod tests {
         let rows = acc.bin_rows();
         assert_eq!(rows.len(), 1, "but its BIN observation is still captured");
         assert_eq!(
-            (&*rows[0].bin, &*rows[0].card_product, rows[0].support_n),
+            (
+                &*rows[0].bin,
+                &*rows[0].payment_method_product,
+                rows[0].transaction_count
+            ),
             ("513770", "180", 1)
         );
     }
@@ -417,23 +483,23 @@ mod tests {
     fn rateless_bin_row_still_records_funding_with_empty_product() {
         let d = NaiveDate::parse_from_str("2026-06-28", "%Y-%m-%d").unwrap();
         let mut acc = RollupAccumulator::new();
-        // A BIN with no published rate carries no rate to learn, but its `funding` (from the variant)
-        // is still a valid co-badge signal — recorded with an empty card_product, which the rate
-        // reader filters out but the funding reader keeps.
+        // A BIN with no published rate carries no rate to learn, but its `funding` (from the
+        // variant) is still a valid co-badge signal — recorded with an empty
+        // payment_method_product, which the rate reader filters out but the funding reader keeps.
         acc.add_row(&card_row(50.0, "535563", ""), d);
         let rows = acc.bin_rows();
         assert_eq!(rows.len(), 1, "the funding observation is still captured");
         assert_eq!(
-            (&*rows[0].funding, &*rows[0].card_product),
+            (&*rows[0].funding, &*rows[0].payment_method_product),
             ("commercial", ""),
-            "funding kept, card_product empty"
+            "funding kept, payment_method_product empty"
         );
     }
 
     #[test]
-    fn card_product_falls_back_to_row_rate_on_a_cold_bin() {
-        // Empty map (cold start): each row's cluster card_product is its own published rate, so the
-        // 135/180 fan splits on the very first ingest.
+    fn payment_method_product_falls_back_to_row_rate_on_a_cold_bin() {
+        // Empty map (cold start): each row's cluster payment_method_product is its own published
+        // rate, so the 135/180 fan splits on the very first ingest.
         let d = NaiveDate::parse_from_str("2026-06-28", "%Y-%m-%d").unwrap();
         let mut acc = RollupAccumulator::new();
         acc.add_row(&card_row(200.0, "535563", "135"), d);
@@ -441,14 +507,14 @@ mod tests {
         let mut products: Vec<String> = acc
             .into_rows()
             .into_iter()
-            .map(|r| r.card_product)
+            .map(|r| r.payment_method_product)
             .collect();
         products.sort();
         assert_eq!(products, vec!["135".to_string(), "180".to_string()]);
     }
 
     #[test]
-    fn card_product_prefers_the_maps_dominant_rate() {
+    fn payment_method_product_prefers_the_maps_dominant_rate() {
         // The global map pins BIN 535563 to its dominant 135, even though THIS row settled at 180
         // (a straddling transaction) — consolidating the BIN's volume onto one tier at fit time.
         let d = NaiveDate::parse_from_str("2026-06-28", "%Y-%m-%d").unwrap();
@@ -459,7 +525,7 @@ mod tests {
         let rows = acc.into_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            rows[0].card_product, "135",
+            rows[0].payment_method_product, "135",
             "map's dominant rate wins over the row's own"
         );
     }

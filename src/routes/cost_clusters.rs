@@ -74,7 +74,8 @@ fn key_of_dims(d: &ClusterDims) -> String {
     )
 }
 
-/// One recovered piece of a capped/tiered cluster on the wire (from `cost_fee_model_segment`).
+/// One recovered piece of a capped/tiered cluster on the wire (a `FEE_SEGMENT` row of
+/// `cost_model`).
 #[derive(Debug, Serialize)]
 pub struct ApiClusterSegment {
     pub seg_idx: u8,
@@ -143,7 +144,7 @@ pub struct ClusterFee {
     /// Card-program proxy: the issuer BIN's dominant interchange rate, integer bps as a string
     /// (`"115"`), or `""` when the report carried no PAN. Within one network+funding+country the
     /// rate tier is what separates Classic from Platinum from commercial.
-    pub card_product: String,
+    pub payment_method_product: String,
     /// Recovered per-segment rates for a capped/tiered cluster. Empty for an ordinary (GOOD) cluster
     /// priced by a single line. Display-only in Phase 1 — the decide path is not yet segment-aware.
     #[serde(default)]
@@ -348,7 +349,7 @@ pub async fn list_cost_clusters(
             effective_fixed,
             source: source.to_string(),
             verdict: c.verdict,
-            card_product: c.card_product,
+            payment_method_product: c.payment_method_product,
             segments: Vec::new(),
         });
     }
@@ -443,10 +444,10 @@ pub async fn list_cost_clusters(
             effective_pct_bps,
             effective_fixed,
             source: source.to_string(),
-            // Outside the fit pass's top-N, so no `cost_fee_model` row was read for it. Left blank
+            // Outside the fit pass's top-N, so no `FEE_MODEL` row was read for it. Left blank
             // rather than assumed — the "N tiers" pill already says a single line didn't price it.
             verdict: String::new(),
-            card_product: String::new(),
+            payment_method_product: String::new(),
             segments: sc
                 .segments
                 .into_iter()
@@ -486,7 +487,7 @@ pub async fn list_cost_clusters(
             source: "override".to_string(),
             // No fitted row behind this cluster at all — it exists only because it was overridden.
             verdict: String::new(),
-            card_product: String::new(),
+            payment_method_product: String::new(),
             segments: Vec::new(),
         });
     }

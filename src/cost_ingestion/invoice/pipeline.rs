@@ -9,7 +9,7 @@
 use masking::PeekInterface;
 
 use crate::config::ClickHouseAnalyticsConfig;
-use crate::cost_ingestion::types::IngestError;
+use crate::cost_ingestion::types::{with_minor_unit_scale, IngestError};
 
 use super::reduce::{reduce_to_addon, VolumeFallback};
 use super::source::InvoiceRegistry;
@@ -196,19 +196,21 @@ async fn settled_volume(
     account: &str,
     merchant_id: &str,
 ) -> Result<VolumeFallback, IngestError> {
-    // `sx` = Σ gross (turnover), `n` = transaction count. Account filter is optional: a blank
-    // `account` sums across every account under the merchant/connector.
+    // Turnover in major units (each row's minor-unit sum over its currency scale) and the
+    // transaction count. Account filter is optional: a blank `account` sums across every account
+    // under the merchant/connector.
     let account_pred = if account.is_empty() {
         String::new()
     } else {
         " AND account = {account:String}".to_string()
     };
-    let sql = format!(
-        "SELECT sum(sx), sum(n) FROM {db}.cost_daily_stats FINAL \
+    let sql = with_minor_unit_scale(&format!(
+        "SELECT sum(gross_amount_sum / {{minor_unit_scale}}), sum(transaction_count) \
+         FROM {db}.cost_daily_stats FINAL \
          WHERE connector = {{connector:String}} AND merchant_id = {{merchant_id:String}}{account_pred} \
          FORMAT TSV",
         db = cfg.database,
-    );
+    ));
     let mut params = vec![
         ("connector", connector.to_string()),
         ("merchant_id", merchant_id.to_string()),

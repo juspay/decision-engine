@@ -1,7 +1,7 @@
 //! Cost-model coverage summary for the dashboard health card.
 //!
 //! Answers "is cost estimation actually working for this merchant?" by aggregating the latest
-//! `cost_fee_model` snapshot: how many clusters are trustworthy (GOOD) and — more meaningfully —
+//! `cost_model` snapshot: how many clusters are trustworthy (GOOD) and — more meaningfully —
 //! what share of settled *volume* they cover. Everything else falls back to success-rate routing
 //! (§10), so `good_volume_pct` is the headline number.
 
@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::config::ClickHouseAnalyticsConfig;
 
-use super::types::IngestError;
+use super::types::{with_minor_unit_scale, IngestError};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -76,13 +76,15 @@ pub struct CoverageSummary {
 // refuses to serve a ladder whose every piece is untrusted. Both sides therefore agree on "usable".
 const SUMMARY_SQL: &str = r#"
 WITH (
-    SELECT max(report_date) FROM __DB__.cost_fee_model WHERE merchant_id = {merchant_id:String}
+    SELECT max(report_date) FROM __DB__.cost_model
+    WHERE model_type = 'FEE_MODEL' AND merchant_id = {merchant_id:String}
 ) AS rd,
 tiered AS (
     SELECT DISTINCT connector, account, card_network, variant, funding, issuer_country, currency,
-        ic_category, card_product
-    FROM __DB__.cost_fee_model_segment FINAL
-    WHERE merchant_id = {merchant_id:String} AND report_date = rd AND verdict = 'GOOD'
+        interchange_category, payment_method, payment_method_type, bank, payment_method_product
+    FROM __DB__.cost_model FINAL
+    WHERE model_type = 'FEE_SEGMENT' AND merchant_id = {merchant_id:String} AND report_date = rd
+      AND verdict = 'GOOD'
 )
 SELECT
     count() AS total_clusters,
@@ -90,29 +92,31 @@ SELECT
     countIf(is_tiered) AS tiered_clusters,
     countIf(is_thin) AS thin_clusters,
     countIf(is_poor) AS non_linear_clusters,
-    sum(n) AS total_txns,
-    sumIf(n, is_good) AS good_txns,
-    sumIf(n, is_tiered) AS tiered_txns,
-    sumIf(n, is_thin) AS thin_txns,
-    sumIf(n, is_poor) AS non_linear_txns,
-    sum(gross_sum) AS total_gross,
-    sumIf(gross_sum, is_good) AS good_gross,
-    sumIf(gross_sum, is_tiered) AS tiered_gross,
-    sumIf(gross_sum, is_thin) AS thin_gross,
-    sumIf(gross_sum, is_poor) AS non_linear_gross,
-    quantileIf(0.5)(bps_rmse, is_good) AS bps_rmse_p50,
-    quantileIf(0.9)(bps_rmse, is_good) AS bps_rmse_p90,
+    sum(transaction_count) AS total_txns,
+    sumIf(transaction_count, is_good) AS good_txns,
+    sumIf(transaction_count, is_tiered) AS tiered_txns,
+    sumIf(transaction_count, is_thin) AS thin_txns,
+    sumIf(transaction_count, is_poor) AS non_linear_txns,
+    sum(gross_amount) AS total_gross,
+    sumIf(gross_amount, is_good) AS good_gross,
+    sumIf(gross_amount, is_tiered) AS tiered_gross,
+    sumIf(gross_amount, is_thin) AS thin_gross,
+    sumIf(gross_amount, is_poor) AS non_linear_gross,
+    quantileIf(0.5)(root_mean_squared_error_bps, is_good) AS bps_rmse_p50,
+    quantileIf(0.9)(root_mean_squared_error_bps, is_good) AS bps_rmse_p90,
     toString(rd) AS report_date
 FROM (
-    SELECT n, gross_sum, bps_rmse,
+    SELECT transaction_count, gross_amount_sum / {minor_unit_scale} AS gross_amount,
+        root_mean_squared_error_bps,
         verdict = 'GOOD' AS is_good,
         -- Tiered is checked before THIN: a thin-but-recovered cluster is served, so "usable" wins.
         NOT is_good AND (connector, account, card_network, variant, funding, issuer_country,
-            currency, ic_category, card_product) IN (SELECT * FROM tiered) AS is_tiered,
+            currency, interchange_category, payment_method, payment_method_type, bank,
+            payment_method_product) IN (SELECT * FROM tiered) AS is_tiered,
         NOT is_good AND NOT is_tiered AND verdict = 'THIN' AS is_thin,
         NOT is_good AND NOT is_tiered AND NOT is_thin AS is_poor
-    FROM __DB__.cost_fee_model
-    WHERE merchant_id = {merchant_id:String} AND report_date = rd
+    FROM __DB__.cost_model
+    WHERE model_type = 'FEE_MODEL' AND merchant_id = {merchant_id:String} AND report_date = rd
 )
 FORMAT TSV
 "#;
@@ -127,7 +131,7 @@ pub async fn for_merchant(
     cfg: &ClickHouseAnalyticsConfig,
     merchant_id: &str,
 ) -> Result<CoverageSummary, IngestError> {
-    let sql = SUMMARY_SQL.replace("__DB__", &cfg.database);
+    let sql = with_minor_unit_scale(SUMMARY_SQL).replace("__DB__", &cfg.database);
     // The SQL goes in the request body (guarantees a Content-Length; ClickHouse rejects a
     // body-less POST with 411). Only the `{name:Type}` bindings ride in the query string.
     let mut req = super::ch_http::post(client(), &cfg.url)
